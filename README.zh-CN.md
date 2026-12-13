@@ -11,7 +11,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 深度和第三人称的环绕中心也来自游戏（这些都需要游戏走 Streamline，做了 DLSS 帧生成的游戏基本都是）。
 
 > [!IMPORTANT]
-> **实验性项目。** 目标是支持所有 D3D12 + DLSS 游戏，但目前只在**怪物猎人荒野**里测试过。欢迎反馈其他游戏的结果（能用不能用都行），请[提 issue](https://github.com/JeanueOW/reflex2warp/issues)。
+> **实验性项目。** 目标是支持所有 D3D12 + DLSS 游戏，但目前只在 **Monster Hunter Wilds: Ascendance Beta test**（怪物猎人荒野：凌越 测试版，不是普通版的怪物猎人荒野）里测试过。欢迎反馈其他游戏的结果（能用不能用都行），请[提 issue](https://github.com/JeanueOW/reflex2warp/issues)。
 
 > [!WARNING]
 > **只用于单机/离线游戏。** 插件会挂钩游戏的 NVIDIA 库（NGX、Streamline、NvAPI），在有反作弊的联网游戏里可能导致封号。
@@ -117,7 +117,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
   2. 在游戏开始画 HUD 之前拷一份：
      - 游戏把整幅画面画到后缓冲，然后开始 alpha 混合、无深度测试的绘制，就在第一笔之前拷；
      - 游戏在自己的纹理里合成最终画面再拷到后缓冲，就在那张纹理的第一笔 HUD 绘制前拷；
-     - 游戏把整幅画面画好后，再用 **compute shader 把 HUD 叠上去**（RE 引擎，比如怪物猎人荒野：画面纹理 渲染目标 → 着色器资源 → UAV）：
+     - 游戏把整幅画面画好后，再用 **compute shader 把 HUD 叠上去**（RE 引擎，比如 Monster Hunter Wilds: Ascendance Beta test：画面纹理 渲染目标 → 着色器资源 → UAV）：
        在它切换成 UAV 的那一刻拷；
   3. 很久以前打过的 HUD-less 标签（有的游戏只在创建纹理时打一次）。
   拷到的画面和成品画面差别太大（超过 Largest HUD share）时：这个来源之前正常分出过 HUD（占屏 0.5% 到上限之间），说明屏幕上是菜单之类的大界面，
@@ -143,7 +143,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 
 | 游戏 | 说明 |
 |---|---|
-| 怪物猎人荒野（Monster Hunter Wilds） | RE 引擎。无 HUD 画面在游戏开始画 HUD 之前拷下。无边框窗口，`nvngx_latewarp.dll` 310.7.0。在 Steam 的测试版（beta test）上测试。 |
+| Monster Hunter Wilds: Ascendance Beta test（怪物猎人荒野：凌越 测试版） | RE 引擎。无 HUD 画面在游戏开始画 HUD 之前拷下。无边框窗口，`nvngx_latewarp.dll` 310.7.0。没有在普通版的怪物猎人荒野上测试过。 |
 
 在别的游戏里试过？欢迎[提 issue](https://github.com/JeanueOW/reflex2warp/issues) 说一下结果，不能用也请说。
 

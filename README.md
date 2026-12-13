@@ -7,7 +7,7 @@ English | [简体中文](README.zh-CN.md)
 Reflex2Warp brings Frame Warp (NVIDIA's Latewarp runtime, the technology behind Reflex 2) to D3D12 games that use DLSS but never shipped with it. Instead of showing each game frame once, the add-on captures it and keeps re-warping it to the latest camera at your display's refresh rate. With the game capped at 30 fps, turning and moving still look as smooth as your monitor allows, whether you play with a mouse, a gamepad or the keyboard. When the HUD can be told apart from the 3D image, the HUD stays in place while the world turns.
 
 > [!IMPORTANT]
-> **Experimental.** The goal is to work in every D3D12 game with DLSS, but so far Reflex2Warp has only been tested in **Monster Hunter Wilds**. Results from other games, good or bad, are very welcome: please [open an issue](https://github.com/JeanueOW/reflex2warp/issues).
+> **Experimental.** The goal is to work in every D3D12 game with DLSS, but so far Reflex2Warp has only been tested in **Monster Hunter Wilds: Ascendance Beta test** (not the regular release of Monster Hunter Wilds). Results from other games, good or bad, are very welcome: please [open an issue](https://github.com/JeanueOW/reflex2warp/issues).
 
 > [!WARNING]
 > **Single-player and offline games only.** The add-on hooks the game's NVIDIA libraries (NGX, Streamline, NvAPI). In online games with anti-cheat this can get your account banned.
@@ -105,7 +105,7 @@ The details are in the commented source: [src/warp.cpp](src/warp.cpp) (capture, 
 
 | Game | Notes |
 |---|---|
-| Monster Hunter Wilds | RE Engine. The HUD-less picture is copied just before the game draws its HUD. Borderless window, `nvngx_latewarp.dll` 310.7.0. Tested on the Steam beta test build. |
+| Monster Hunter Wilds: Ascendance Beta test | RE Engine. The HUD-less picture is copied just before the game draws its HUD. Borderless window, `nvngx_latewarp.dll` 310.7.0. Not tested in the regular release of Monster Hunter Wilds. |
 
 Tried it in another game? Please [open an issue](https://github.com/JeanueOW/reflex2warp/issues) with the results, even if it did not work.
 
