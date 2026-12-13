@@ -5,7 +5,7 @@
 namespace r2w::shaders {
 
 #define R2W_CS_RS                                                                                          \
-    "#define RS \"RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=4)), " \
+    "#define RS \"RootConstants(num32BitConstants=32, b0), DescriptorTable(SRV(t0, numDescriptors=4)), " \
     "DescriptorTable(UAV(u0, numDescriptors=4))\"\n"
 
 // The game's depth (any depth format DLSS accepts) -> R32_FLOAT, recorded right after DLSS. Copies the
@@ -145,8 +145,93 @@ void main(uint3 id : SV_DispatchThreadID)
 }
 )hlsl";
 
+// A character carried along by a third-person camera does not have the motion of stationary scenery.
+// Compare current-to-previous UV motion with that predicted by the camera. At rest or without vectors,
+// look for a raised foreground silhouette. A floor or a flat wall at the pivot depth is not enough.
+constexpr const char* kCharacterMask = R2W_CS_RS R"hlsl(
+cbuffer Params : register(b0) {
+    uint2 size; float near_o; float far_o;
+    float pivot; float lin_a; float lin_b; uint radius;
+    uint2 mv_size; float2 mv_scale;
+    row_major float4x4 to_previous;
+};
+Texture2D<float> depth : register(t0);
+Texture2D<float2> motion : register(t1);
+RWTexture2D<float> mask : register(u0);
+float distance_at(int2 p)
+{
+    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    return near_o / max(1.0 - d * (1.0 - near_o / far_o), 1e-6);
+}
+float2 velocity(float2 uv)
+{
+    return motion.Load(int3(min(uint2(saturate(uv) * mv_size), mv_size - 1), 0)) * mv_scale;
+}
+bool foreground(int2 p, float z)
+{
+    float2 uv = (float2(p) + 0.5) / float2(size);
+
+    // Probe both sides at several distances so that a narrow limb and a broad torso both qualify.
+    int dx = max(1, int(size.y * 0.08));
+    float left = max(distance_at(p - int2(dx, 0)), distance_at(p - int2(3 * dx, 0)));
+    float right = max(distance_at(p + int2(dx, 0)), distance_at(p + int2(3 * dx, 0)));
+    left = max(left, distance_at(p - int2(6 * dx, 0)));
+    right = max(right, distance_at(p + int2(6 * dx, 0)));
+    bool silhouette = min(left, right) > z * 1.09;
+    [branch] if (mv_size.x != 0) {
+        float4 prev = mul(float4(uv * float2(2,-2) + float2(-1,1), lin_a + lin_b / z, 1), to_previous);
+        float2 sample_uv = velocity(uv);
+        if (prev.w > 1e-5 && all(abs(sample_uv) <= 1.0)) {
+            float2 expected = (prev.xy / prev.w * float2(0.5,-0.5) + 0.5 - uv) * size;
+            float2 actual = sample_uv * size;
+            float speed = length(expected);
+            float residual = length(actual - expected);
+            float noise = max(2.5, size.y * 0.0025);
+            if (speed > noise && residual < max(noise * 0.6, speed * 0.12)) silhouette = false;
+            else if (!silhouette && residual > max(noise, speed * 0.24)) {
+                // A zero-filled vector texture must not turn the entire floor into a stationary foreground.
+                float2 offset = float2(3 * dx, 0) / size;
+                float2 a = velocity(uv - offset), b = velocity(uv + offset);
+                bool neighbours = (all(abs(a) <= 1) && length((a - sample_uv) * size) > noise) ||
+                                  (all(abs(b) <= 1) && length((b - sample_uv) * size) > noise);
+                silhouette = neighbours && (length(actual) < speed * 0.8 || max(left, right) > z * 1.05);
+            }
+        }
+    }
+    return silhouette;
+}
+uint classify(int2 p)
+{
+    float2 offset = (float2(p) + 0.5 - float2(size) * 0.5) / size.y;
+    float z = distance_at(p);
+    bool keep = false;
+    [branch] if (abs(offset.x) <= 0.67 && offset.y >= -0.42 && z >= pivot * 0.25 && z <= pivot * 1.40 && z < far_o * 0.99)
+        keep = foreground(p, z);
+    return keep ? 1 : 0;
+}
+// Cover fine edges lost when upscaling depth. Include adjacent tiles so no seams appear at group boundaries.
+groupshared uint tile[20][20];
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+    for (uint i = gi; i < 400; i += 256) {
+        int2 k = int2(i % 20, i / 20);
+        int2 p = clamp(int2(group.xy * 16) + k - 2, int2(0, 0), int2(size) - 1);
+        tile[k.y][k.x] = classify(p);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (any(id.xy >= size)) return;
+    uint keep = 0;
+    for (uint y = 2 - radius; y <= 2 + radius; ++y)
+        for (uint x = 2 - radius; x <= 2 + radius; ++x)
+            keep |= tile[tid.y + y][tid.x + x];
+    mask[id.xy] = keep ? 1.0 : 0.0;
+}
+)hlsl";
+
 // Writes the warped picture into a back buffer (the game's, or the overlay's; any format), optionally
-// tinting the HUD coverage (magenta) or the weapon mask (green). `convert` turns the game's encoding into
+// tinting the HUD coverage (magenta) or the no-warp mask (green). `convert` turns the game's encoding into
 // the overlay's when the overlay could not use the game's colour space: 1 = HDR10 (PQ, BT.2020) to scRGB,
 // 2 = sRGB to scRGB.
 constexpr const char* kBlit = R"hlsl(

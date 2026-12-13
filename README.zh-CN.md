@@ -28,7 +28,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 ## 安装
 
 1. 用 ReShade 完整插件版安装程序把 ReShade 装到游戏 exe 上，API 选 DirectX 12。
-2. 从 [Releases](https://github.com/JeanueOW/reflex2warp/releases/latest) 下载 zip，把 `reflex2warp.addon64` 和 `reflex2warp_input.exe` 一起解压到游戏 exe 所在目录（ReShade 的 `dxgi.dll` 旁边）。
+2. 从 [Releases](https://github.com/JeanueOW/reflex2warp/releases) 下载最新的 `reflex2warp-v*.zip`，把 `reflex2warp.addon64` 和 `reflex2warp_input.exe` 一起解压到游戏 exe 所在目录（ReShade 的 `dxgi.dll` 旁边）。
 3. 把 `nvngx_latewarp.dll` 复制到游戏的 `nvngx_dlss.dll` 所在目录，然后**重启游戏**（NGX 只在启动时找功能 DLL）。
    不知道在哪：先进一次游戏、开 DLSS，打开 ReShade 菜单 → 插件页 → Reflex2Warp，"DLSS folder" 一行就是这个目录。
    虚幻引擎游戏通常在 `Engine\Plugins\...\DLSS\Binaries\ThirdParty\Win64` 一类的目录里。
@@ -68,8 +68,9 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | Largest correction | 单帧最大修正角，超过就截断 |
 | Advanced → Camera → Between frames, follow the game's camera | 默认开（独立呈现）：两帧之间跟着游戏自己的相机走（朝向 + 位置），手柄、键盘、角色走动都会平滑；关掉后两帧之间只按鼠标转，绕估出的环绕中心 |
 | … and its movement (warp for movement) | 默认开：也跟着相机的位置走。关掉后只跟转动，第三人称镜头绕估出的环绕中心转 |
-| … also with a third-person camera | 默认关：第三人称镜头在两帧之间只绕角色（估出的环绕中心）转，角色停在画面里原来的位置。打开后连相机的移动也 warp：跑动时场景更顺，但角色会来回滑（见"限制"） |
-| Use the game's depth / Third-person pivot | 用游戏深度做视差；第三人称镜头绕角色转，环绕中心距离从相机位置变化里估出来（鼠标、手柄的转动都能测）。跟随游戏相机时相机位置本身就带着绕转，环绕中心只用在"鼠标超出最新一帧"的那段转动上 |
+| … also with a third-person camera | 默认关。关闭时两帧之间只绕角色转动。开启后额外跟随相机平移，跑动时背景移动更连贯。 |
+| Protect third-person character | 默认开。在独立呈现模式下开启第三人称平移并使用游戏深度时，尽量让角色保持在当前画面里的位置。开关帧生成均可使用。手动开启第一人称武器遮罩时优先使用该遮罩。 |
+| Use the game's depth / Third-person pivot | 用游戏深度做视差。用鼠标或手柄转动镜头即可估计环绕中心距离，也可以手动指定。人物遮罩会用这个距离判断前景范围。 |
 | Use Reflex markers | 游戏发 Reflex 标记时，用"这一帧读输入那一刻"的鼠标位置当基准；否则按"几帧之前"估计 |
 | Keep the HUD in place | HUD 分离总开关 |
 | HUD colour difference / border / largest share | HUD 判定阈值、外扩像素、HUD 占屏上限。超过上限时：这个无 HUD 画面之前正常分出过 HUD，就当作开了菜单之类的大界面，暂停 Frame Warp；否则认为画面拿错了，整帧（含 HUD）一起转 |
@@ -77,9 +78,9 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | Advanced → Frame generation and artefacts → Warp with DLSS Frame Generation on | 默认开：帧生成显示的每一张画面都 warp，它在两个游戏帧之间生成的画面用这两帧之间按比例插出的相机。关掉后帧生成运行时 Frame Warp 暂停 |
 | … Edge blur | 默认 1.0（0 关，最大 2）：沿转动方向模糊屏幕边缘那条要靠 warp 补出来的区域 |
 | … First-person near exclusion | 默认 0.75 个游戏单位（一般是米，0 关）：只对第一人称镜头，比这更近的东西（手、武器）不 warp |
-| Show (Debug) | 洋红色标出被当作 HUD 的像素 / 绿色标出武器遮罩 |
+| Show (Debug) | 洋红色标出 HUD，绿色标出人物或武器遮罩。选好后关掉 ReShade 菜单查看。 |
 
-`Reflex2Warp.ini` 里还有 `PresentMode`（1 独立呈现 / 0 游戏帧内）、`PresentFpsCap`、`PresentLowLatencyQueue`、`PresentQueuedFrames`（1–3）、`LatencyReduction`（0–1）、`FollowGameCamera`、`WarpMovement`（1/0）、`WarpMovementThirdPerson`（1/0）、`FrameGenerationSupport`（1/0）、`EdgeBlur`（0–2）、`NearExclusion`、`SensitivityAuto`、`TraceKey`（默认 121 = F10）。
+`Reflex2Warp.ini` 里还有 `PresentMode`（1 独立呈现 / 0 游戏帧内）、`PresentFpsCap`、`PresentLowLatencyQueue`、`PresentQueuedFrames`（1–3）、`LatencyReduction`（0–1）、`FollowGameCamera`、`WarpMovement`（1/0）、`WarpMovementThirdPerson`（1/0）、`ProtectCharacter`（1/0，默认 1）、`FrameGenerationSupport`（1/0）、`EdgeBlur`（0–2）、`NearExclusion`、`SensitivityAuto`、`TraceKey`（默认 121 = F10）。
 
 ## 它怎么工作
 
@@ -88,8 +89,8 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 - **D3D 对象跟 NGX 用同一个设备**：ReShade 完整插件版会包装 D3D12 设备和描述符堆，插件的命令列表、堆、管线都从
   "游戏交给 NGX 的命令列表"所属的设备创建，通过 ReShade 的代理录制，再在原生队列上执行。
 - **独立呈现**：
-  1. 游戏每次 Present 时（在 ReShade 的特效和菜单画完之后），插件在游戏的队列上抓下这一帧：成品画面或无 HUD 画面、HUD 层、武器遮罩，
-     放进 5 组轮换的纹理里。不锁帧时游戏会比 GPU 领先几帧，最后提交的那帧往往还在渲染，所以 GPU 还没做完的帧也各占一组，不会被新帧覆盖。
+  1. 游戏每次 Present 时，插件在游戏队列上抓取成品画面或无 HUD 画面、HUD 层、可选的人物或武器遮罩、深度和相机数据。
+     插件轮换使用多组纹理，让呈现线程能在 GPU 渲染下一帧时继续读取当前画面。
   2. 插件自己的呈现线程有一个**独立的高优先级 D3D12 队列**和一个盖在游戏客户区上的**透明、点击穿透的置顶窗口**
      （DirectComposition + 合成交换链，格式和色彩空间跟游戏一致，HDR10 不支持时用 scRGB 换算）。
   3. 呈现线程每次显示器刷新：取 GPU 已经做完的帧里最新的一帧（开帧生成时按顺序一张张显示）→ Latewarp 转到目标视角 → 画到覆盖层 → Present。
@@ -137,7 +138,9 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 - 修正的是**相机**：独立呈现时转动和走动都修正（鼠标、手柄、键盘），游戏帧内模式只修正鼠标转动。
   游戏里的物体和角色动画仍然是游戏帧率（开帧生成时是帧生成的画面速率），走动时近处物体边缘会有补洞的痕迹。
   第三人称角色跟着相机一起跑，如果按相机的移动 warp，角色会被当成不动的场景：两帧之间往反方向滑一点，新帧出来再跳回去（横向跑动最明显）。
-  所以第三人称镜头在两帧之间默认只绕角色转，跑动时场景的移动保持游戏帧率；想要场景更顺、能接受角色来回滑的话，打开 also with a third-person camera。
+  开启 **… also with a third-person camera** 后，**Protect third-person character** 会根据环绕距离、深度轮廓和同帧可用的运动矢量估计人物范围。
+  自动估计环绕距离需要先转动几次镜头。缺少匹配的运动矢量时只用深度，附近的物体可能一起被固定，细发和被遮挡的部分也可能漏掉。
+  这项保护只减少平移带来的重影，角色动作依然按游戏或帧生成实际提供的画面更新。
   手柄和走动没有"低延迟"效果：它们跟的是游戏已经算出的相机，Latency reduction 对它们只能往前推最多一帧；只有鼠标能对准最新输入。
 - 开着 DLSS 帧生成时，覆盖层只能按整次刷新显示它的每张画面。游戏帧率 × 倍数低于刷新率时，每张画面交替显示 1 次或 2 次刷新
   （240Hz 上 30 帧 × 6 = 每秒 180 张），所以动画（比如第三人称角色）看起来不如在可变刷新率显示器上只开帧生成时均匀。

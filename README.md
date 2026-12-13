@@ -33,7 +33,7 @@ The automatic camera, field of view and depth come from NVIDIA Streamline, which
 ## Installation
 
 1. Install ReShade **with full add-on support** for the game's executable and choose DirectX 12.
-2. Download the zip from the [latest release](https://github.com/JeanueOW/reflex2warp/releases/latest) and extract `reflex2warp.addon64` and `reflex2warp_input.exe` next to the game's executable (where ReShade's `dxgi.dll` is).
+2. Download the latest `reflex2warp-v*.zip` from [Releases](https://github.com/JeanueOW/reflex2warp/releases) and extract `reflex2warp.addon64` and `reflex2warp_input.exe` next to the game's executable (where ReShade's `dxgi.dll` is).
 3. Copy `nvngx_latewarp.dll` into the folder that holds the game's `nvngx_dlss.dll`, then **restart the game**. NGX looks for feature DLLs only when the game starts.
    - Not sure which folder? Start the game once with DLSS on and open the ReShade menu → **Add-ons** → **Reflex2Warp**: the *DLSS folder* line shows it.
    - Unreal Engine games usually keep it somewhere like `Engine\Plugins\...\DLSS\Binaries\ThirdParty\Win64`.
@@ -69,10 +69,11 @@ The automatic camera, field of view and depth come from NVIDIA Streamline, which
 | Advanced → Camera → Measure the sensitivity from the game's camera | On by default. Turn it off to type the sensitivity in, or calibrate it with F9 (which turns this off). |
 | … Between frames, follow the game's camera | On by default (own presentation). Between game frames the view follows the game's camera, rotation and position, so gamepad, keyboard and character movement are smoothed too. Off: only mouse turns are followed, around the estimated orbit pivot. |
 | … and its movement (warp for movement) | On by default. Also follows the camera's position. Off: rotation only, and a third-person camera orbits the estimated pivot. |
-| … also with a third-person camera | Off by default: between frames a third-person camera only turns around its character (the estimated orbit pivot), so the character stays where the frame has it. On: the camera's movement is warped too, which smooths the scenery while running but makes the character slide back and forth (see [Limitations](#limitations)). |
+| … also with a third-person camera | Off by default. The camera orbits the character between pictures. Turn this on to follow camera translation as well, for smoother scenery while running. |
+| Protect third-person character | On by default. With own presentation, third-person movement and game depth, holds the estimated character region in place. Works with or without Frame Generation. The manual first-person weapon mask takes precedence. |
 | … Field of view from the game (Streamline) | Uses the game's projection when the game uses Streamline; the manual field of view is greyed out then. Otherwise the manual value is used (default 90° horizontal). |
 | … Largest correction | The largest correction per frame; larger ones are clamped. |
-| … Use the game's depth / Third-person pivot | Uses the game's depth for parallax. A third-person camera orbits the character; the pivot distance is estimated from how the camera position changes, for mouse and gamepad turns alike. While the view follows the game's camera, the camera position already carries the orbit, and the pivot is only used for mouse turns beyond the newest frame. |
+| … Use the game's depth / Third-person pivot | Uses the game's depth for parallax. Turn the camera with a mouse or gamepad to estimate the orbit distance, or set it manually. The character mask uses this distance to locate the foreground. |
 | … Use Reflex markers for the frame's mouse position | When the game sends Reflex markers, uses the mouse position at the moment the frame read its input; otherwise assumes the input was read a set number of frames ago. |
 | Advanced → HUD and weapon → Keep the HUD in place | Master switch for HUD separation. *HUD-less picture from Streamline* and *Copy the picture before the HUD is drawn* choose which sources may be used. |
 | … HUD colour difference / HUD border / Largest HUD share of the screen | The HUD detection threshold, how many pixels the HUD mask grows by, and the largest share of the screen the HUD may cover. Above that share: if this HUD-less source separated the HUD correctly before, the screen shows a menu or another large UI and Frame Warp pauses; otherwise the picture is assumed to be wrong and the whole frame, HUD included, is warped. |
@@ -81,16 +82,16 @@ The automatic camera, field of view and depth come from NVIDIA Streamline, which
 | Advanced → Frame generation and artefacts → Warp with DLSS Frame Generation on | On by default. Every picture Frame Generation shows is warped; the ones it makes between two game frames get a camera part of the way between them. Off: Frame Warp pauses while Frame Generation runs. |
 | … Edge blur | Default 1.0 (0 off, up to 2). Smears the strip at the screen's edges that the warp has to make up, along the turn. |
 | … First-person near exclusion | Default 0.75 game units (usually metres; 0 off). First-person cameras only: what is nearer, such as hands and weapon, is not warped. |
-| Advanced → Debug → Show | Shows the pixels treated as HUD in magenta and the weapon mask in green. |
+| Advanced → Debug → Show | Shows HUD coverage in magenta or the character or weapon mask in green. Close the ReShade menu to see the overlay. |
 
-`Reflex2Warp.ini` also has `PresentMode` (1 own presentation, 0 in the game's frames), `PresentFpsCap`, `PresentLowLatencyQueue`, `PresentQueuedFrames` (1–3), `LatencyReduction` (0–1), `FollowGameCamera`, `WarpMovement` (1/0), `WarpMovementThirdPerson` (1/0), `FrameGenerationSupport` (1/0), `EdgeBlur` (0–2), `NearExclusion`, `SensitivityAuto` and `TraceKey` (default 121 = F10).
+`Reflex2Warp.ini` also has `PresentMode` (1 own presentation, 0 in the game's frames), `PresentFpsCap`, `PresentLowLatencyQueue`, `PresentQueuedFrames` (1–3), `LatencyReduction` (0–1), `FollowGameCamera`, `WarpMovement` (1/0), `WarpMovementThirdPerson` (1/0), `ProtectCharacter` (1/0, default 1), `FrameGenerationSupport` (1/0), `EdgeBlur` (0–2), `NearExclusion`, `SensitivityAuto` and `TraceKey` (default 121 = F10).
 
 ## How it works
 
 In short:
 
 1. Reflex2Warp hooks the game's NGX (`_nvngx.dll`) and creates Latewarp (NGX feature 15) inside the game's own NGX context, on the same D3D12 device. It never initialises NGX itself, which is why `nvngx_latewarp.dll` has to sit next to `nvngx_dlss.dll`.
-2. At every game `Present` it captures the frame: the finished image or a HUD-less one, the HUD layer, a weapon mask, the depth and the camera from Streamline's constants. With DLSS Frame Generation every picture it presents is captured: the presents between two of the game's Reflex present markers form one group, and the pictures Frame Generation made get a camera part of the way from the game's previous frame to their own.
+2. At every game `Present` it captures the finished or HUD-less image, the HUD layer, the optional character or weapon mask, the depth and the camera from Streamline's constants. With DLSS Frame Generation, the pictures between two Reflex present markers form one group. Each generated picture gets a camera part of the way between the previous game frame and the current one.
 3. A presenter thread with its own high-priority D3D12 queue warps the newest finished frame (with Frame Generation: each picture in turn) to the target camera on every display refresh, and presents it in a transparent, click-through, topmost DirectComposition window over the game.
 4. Between game frames the target is the game's own camera one frame-delay ago, interpolated between frames the game has already computed. *Latency reduction* moves it towards the newest mouse input, which `reflex2warp_input.exe` reads with Raw Input.
 
@@ -99,7 +100,7 @@ The details are in the commented source: [src/warp.cpp](src/warp.cpp) (capture, 
 ## Limitations
 
 - It corrects the **camera**. With own presentation both turning and movement are corrected (mouse, gamepad, keyboard); *In the game's frames* corrects mouse turns only. Objects and animations still update at the game's frame rate (with Frame Generation: at the rate of its pictures), and the edges of near objects show filled-in gaps while you move.
-- A third-person character moves with the camera, but a warp for the camera's movement treats it as static scenery: between frames the character would slide back a little and jump forward when the next frame arrives (most visible when running sideways). So with a third-person camera the view only turns around the character between frames, and the scenery's movement while running stays at the game's frame rate. *… also with a third-person camera* warps the movement too, if you prefer smoother scenery over a steady character.
+- A third-person character moves with the camera. Applying the camera's translation to the character as static scenery can cause sliding and ghosting, especially when running sideways. **Protect third-person character** estimates the silhouette from the orbit distance, depth and matching motion vectors when available. Turn the camera a few times for the automatic pivot estimate. Depth alone can also hold nearby objects in place, and fine or obscured details may be missed. Protection does not generate new animation frames.
 - Gamepad and movement get no latency reduction. They follow the camera the game has already computed, which *Latency reduction* can extrapolate by at most one frame. Only the mouse can be aimed at the newest input.
 - With DLSS Frame Generation, the overlay shows each of its pictures for whole refreshes. When the game's frame rate × the multiplier is below the refresh rate, pictures stay on screen for one or two refreshes in turn (30 fps × 6 = 180 pictures a second at 240 Hz), so animation, such as a third-person character, looks less even than with Frame Generation alone on a variable-refresh display. Cap the game so that the product matches the refresh rate (40 fps × 6 at 240 Hz), or set the display to that refresh rate.
 - D3D12 only, and DLSS must be on.

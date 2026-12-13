@@ -38,7 +38,7 @@ enum class DepthSource : int { none = 0, streamline = 1, dlss = 2 };
 
 // A resource the game tagged for Streamline (slSetTag / slSetTagForFrame).
 struct SlTag {
-    uint32_t type = 0;                          // sl::BufferType: 0 depth, 2 HUD-less, 23 UI colour/alpha, 69 UI alpha
+    uint32_t type = 0;                          // sl::BufferType: 0 depth, 1 motion, 2 HUD-less, 23 UI colour/alpha, 69 UI alpha
     ID3D12GraphicsCommandList* list = nullptr;  // the command list handed over with the tag, if any
     ID3D12Resource* resource = nullptr;
     uint32_t state = 0;                         // D3D12_RESOURCE_STATES the resource is in when it is used
@@ -71,6 +71,7 @@ struct WarpStatus {
     char calibration_result[128] = "";
     bool depth_seen = false;        // a DLSS depth copy is available (weapon mask)
     DepthSource depth_source = DepthSource::none;  // the depth this frame's warp used (none: rotation only)
+    bool character_mask = false, character_motion = false;
     int hud_match = 0, depth_match = 0, camera_match = 0;  // 2: the presented frame's own, 1: the newest, 0: none
     bool hud_stale = false;         // the Streamline HUD-less tag used was not tagged for this frame
     float pivot = 0.0f;             // the camera turns around a point this far in front of it (0: around itself)

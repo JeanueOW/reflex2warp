@@ -1,6 +1,7 @@
 #include "hooks.h"
 #include "camera.h"
 #include "input_client.h"
+#include "settings.h"
 #include "warp.h"
 #include <MinHook.h>
 #include <d3d11.h>
@@ -223,6 +224,7 @@ PfnSetTagForFrame g_set_tag_frame_orig = nullptr;
 PfnSetConstants g_set_constants_orig = nullptr;
 
 constexpr uint32_t kBufferTypeDepth = 0;        // sl::kBufferTypeDepth
+constexpr uint32_t kBufferTypeMotion = 1;       // sl::kBufferTypeMotionVectors
 constexpr uint32_t kBufferTypeHudless = 2;      // sl::kBufferTypeHUDLessColor
 constexpr uint32_t kBufferTypeUi = 23;          // sl::kBufferTypeUIColorAndAlpha
 constexpr uint32_t kBufferTypeUiAlpha = 69;     // sl::kBufferTypeUIAlpha
@@ -340,7 +342,8 @@ void handle_tags(const void* tags, uint32_t count, void* cmd, bool has_index, ui
         if (!safe_read(tag + 32, &res, 8) || !safe_read(tag + 40, &type, 4) || !safe_read(tag + 44, &lifecycle, 4)) continue;
         if (!res || !guid_is(res, 0x3a9d70cf, 0x2418, 0x4b72, kResourceD4)) continue;
         const bool first = first_tag_of_type(type);
-        const bool wanted = type == kBufferTypeHudless || type == kBufferTypeDepth || type == kBufferTypeUi || type == kBufferTypeUiAlpha;
+        const bool wanted = type == kBufferTypeHudless || type == kBufferTypeDepth || type == kBufferTypeUi || type == kBufferTypeUiAlpha ||
+                            (type == kBufferTypeMotion && g_settings.protect_character && g_settings.warp_movement_third_person);
         if (!wanted && !first) continue;
         uint8_t rtype = 0xFF;
         void* native = nullptr;
@@ -448,7 +451,7 @@ bool unit(float* v) {
 
 std::atomic<uint32_t> g_main_viewport{~0u};
 
-// sl::Constants (Streamline 2.x): BaseStructure (32 bytes), cameraViewToClip +32 (row-major), cameraPos +376,
+// sl::Constants (Streamline 2.x): BaseStructure (32 bytes), cameraViewToClip +32, clipToPrevClip +224, mvecScale +360, cameraPos +376,
 // cameraUp +388, cameraRight +400, cameraFwd +412, cameraNear +424, cameraFar +428, depthInverted (char) +444.
 void handle_constants(const void* values, const void* frame, const void* viewport) {
     const auto* b = static_cast<const uint8_t*>(values);
@@ -484,6 +487,15 @@ void handle_constants(const void* values, const void* frame, const void* viewpor
         g_info.sl_depth_inverted = inverted;
     }
     c.depth_ok = linearization(proj, planes[0], planes[1], c.inverted, c.lin_a, c.lin_b);
+    // Only use 2D, current-to-previous vectors with camera motion, outside a history reset.
+    uint8_t flags[3]{};  // cameraMotionIncluded, motionVectors3D, reset
+    if (g_settings.protect_character && g_settings.warp_movement_third_person && c.has_index && c.inverted >= 0 &&
+        safe_read(b + 445, flags, sizeof(flags)) && flags[0] == 1 && flags[1] == 0 && flags[2] == 0 &&
+        safe_read(b + 224, c.clip_to_prev, sizeof(c.clip_to_prev)) && safe_read(b + 360, c.mv_scale, sizeof(c.mv_scale))) {
+        c.motion_ok = true;
+        for (float v : c.clip_to_prev) c.motion_ok &= ok(v);
+        for (float s : c.mv_scale) c.motion_ok &= ok(s) && std::fabs(s) > 1e-8f && std::fabs(s) <= 4.0f;
+    }
     if (c.depth_ok) {
         const auto dist = [&](float d) {
             const float w = std::fabs(c.lin_b / (d - c.lin_a));

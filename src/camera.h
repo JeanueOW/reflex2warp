@@ -27,6 +27,9 @@ struct FrameCam {
     float lin_a = 0.0f, lin_b = 0.0f;
     float near_dist = 0.0f;  // view distance of the near plane
     int inverted = -1;       // the game's depth is reversed (-1 unknown)
+    // Compare the game's motion vectors to static scenery projected into the previous frame.
+    bool motion_ok = false;
+    float clip_to_prev[16] = {}, mv_scale[2] = {};
 };
 
 // Hook side (a game thread).

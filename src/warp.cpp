@@ -78,9 +78,9 @@ constexpr UINT kStatsBytes = 256;
 enum : UINT {
     kCovSrv = 0,    // t0 finished frame, t1 HUD-less, t2 tagged UI
     kCovUav = 4,    // u0 UI layer, u1 statistics
-    kMaskSrv = 8,   // t0 depth copy
-    kMaskUav = 12,  // u0 weapon mask
-    kBlitSrv = 16,  // t0 warped, t1 UI layer, t2 weapon mask
+    kMaskSrv = 8,   // t0 depth, t1 optional motion
+    kMaskUav = 12,  // u0 no-warp mask
+    kBlitSrv = 16,  // t0 warped, t1 UI layer, t2 no-warp mask
     kFillUav = 20,  // u0 the warp's depth (filled with the far plane)
     kConvSrv = 24,  // t0 the game's depth
     kConvUav = 28,  // u0 the warp's depth (converted)
@@ -213,7 +213,7 @@ using PfnD3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER
                                        ID3DBlob**, ID3DBlob**);
 
 struct Blobs {
-    ComPtr<ID3DBlob> depth_copy, depth_convert, fill, coverage, mask, near_mask, blit_vs, blit_ps, compose_ps;
+    ComPtr<ID3DBlob> depth_copy, depth_convert, fill, coverage, mask, near_mask, character_mask, blit_vs, blit_ps, compose_ps;
     int state = 0;  // 0 not tried, 1 ready, -1 failed
 } g_blobs;
 
@@ -243,6 +243,7 @@ bool compile_shaders() {
                     one(shaders::kCoverage, "coverage", "main", "cs_5_1", g_blobs.coverage) &&
                     one(shaders::kMask, "mask", "main", "cs_5_1", g_blobs.mask) &&
                     one(shaders::kNearMask, "near_mask", "main", "cs_5_1", g_blobs.near_mask) &&
+                    one(shaders::kCharacterMask, "character_mask", "main", "cs_5_1", g_blobs.character_mask) &&
                     one(shaders::kBlit, "blit_vs", "vs_main", "vs_5_1", g_blobs.blit_vs) &&
                     one(shaders::kBlit, "blit_ps", "ps_main", "ps_5_1", g_blobs.blit_ps) &&
                     one(shaders::kBlit, "compose_ps", "ps_compose", "ps_5_1", g_blobs.compose_ps);
@@ -369,7 +370,7 @@ struct Slot {
     uint32_t stats_index = 0;
     bool stats_native = false;
     HudSource stats_source = HudSource::none;  // where the measured frame's HUD-less picture came from
-    ComPtr<ID3D12Resource> held[5];           // game resources this slot's list reads
+    ComPtr<ID3D12Resource> held[6];           // game resources this slot's list reads
     std::mutex cam_mutex;
     CamParams cam;
     std::atomic<bool> active{false};          // the latch thread keeps the matrix current
@@ -390,6 +391,7 @@ struct Dev {
     UINT rtv_inc = 0;
     ComPtr<ID3D12RootSignature> cs_rs, gfx_rs;
     ComPtr<ID3D12PipelineState> pso_depth_copy, pso_depth_convert, pso_fill, pso_coverage, pso_mask, pso_near_mask, pso_blit, pso_compose;
+    ComPtr<ID3D12PipelineState> pso_character_mask;
     DXGI_FORMAT blit_format = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT compose_format = DXGI_FORMAT_UNKNOWN;  // (pso_compose was made for it; null when it could not be)
     ComPtr<ID3D12Resource> zeros;
@@ -422,6 +424,8 @@ struct Frame {
     // Snapshots shared only by the pictures of a single FG group. The difference
     // mask can also be used for the following group's interpolated pictures.
     ComPtr<ID3D12Resource> fg_color, fg_depth, last_ui, mask_count;
+    ComPtr<ID3D12Resource> fg_character;  // computed with fg_depth before the game's motion texture can be reused
+    bool character_ok = false, character_motion = false;
     bool color_ok = false, depth_ok = false, last_ui_ok = false, native_ui = false;
     uint32_t color_index = 0, depth_index = 0, mask_index = 0;  // the game frame each snapshot belongs to
     float depth_near = 0, depth_far = 0;
@@ -453,7 +457,7 @@ struct TagRing {
     int next = 0;
 };
 std::mutex g_tags_mutex;
-TagRing g_tags_hudless, g_tags_depth, g_tags_ui, g_tags_alpha;
+TagRing g_tags_hudless, g_tags_depth, g_tags_motion, g_tags_ui, g_tags_alpha;
 std::atomic<int64_t> g_sl_depth_qpc{0};
 
 struct DepthEntry {
@@ -620,7 +624,7 @@ void track_fg() {
         if (!on) {
             // Retain fresh game tags that arrived during the NGX activity timeout.
             std::lock_guard<std::mutex> lock(g_tags_mutex);
-            for (auto* ring : {&g_tags_hudless, &g_tags_depth, &g_tags_ui, &g_tags_alpha})
+            for (auto* ring : {&g_tags_hudless, &g_tags_depth, &g_tags_motion, &g_tags_ui, &g_tags_alpha})
                 for (auto& e : ring->e)
                     if (e.qpc <= last_fg || ms_since(e.qpc) > 100.0) e = {};
         }
@@ -628,7 +632,7 @@ void track_fg() {
         g_fg.on = on;
         g_big_ui_until = g_hud_untrusted_until = 0;
         g_last_coverage = -1.0f;
-        g_frame.color_ok = g_frame.depth_ok = g_frame.last_ui_ok = false;
+        g_frame.color_ok = g_frame.depth_ok = g_frame.character_ok = g_frame.last_ui_ok = false;
         std::fill_n(g_hud_proven, 4, false);
         for (Slot& s : g_dev.slots) s.stats_pending = false;
         logf(Log::info, "frame generation: interpolation evaluations %s", on ? "active" : "stopped");
@@ -1172,6 +1176,7 @@ void teardown() {
         std::lock_guard<std::mutex> lock(g_tags_mutex);
         g_tags_hudless = TagRing{};
         g_tags_depth = TagRing{};
+        g_tags_motion = TagRing{};
         g_tags_ui = TagRing{};
         g_tags_alpha = TagRing{};
     }
@@ -1207,6 +1212,7 @@ void teardown() {
     g_dev.pso_blit.Reset();
     g_dev.pso_compose.Reset();
     g_dev.pso_near_mask.Reset();
+    g_dev.pso_character_mask.Reset();
     g_dev.compose_format = DXGI_FORMAT_UNKNOWN;
     g_dev.blit_format = DXGI_FORMAT_UNKNOWN;
     g_dev.cs_rs.Reset();
@@ -1311,6 +1317,8 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
     if (FAILED(hr = compute_pso(g_blobs.coverage.Get(), g_dev.pso_coverage))) return fail("CreateComputePipelineState (coverage)", hr);
     if (FAILED(hr = compute_pso(g_blobs.mask.Get(), g_dev.pso_mask))) return fail("CreateComputePipelineState (mask)", hr);
     if (FAILED(hr = compute_pso(g_blobs.near_mask.Get(), g_dev.pso_near_mask))) return fail("CreateComputePipelineState (near mask)", hr);
+    if (FAILED(hr = compute_pso(g_blobs.character_mask.Get(), g_dev.pso_character_mask)))
+        return fail("CreateComputePipelineState (character mask)", hr);
 
     for (Slot& s : g_dev.slots) {
         if (FAILED(hr = dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.allocator))))
@@ -1504,16 +1512,16 @@ bool ensure_sets() {
     return true;
 }
 
-// Records a copy of subresource 0 of `src` (in `state`) into `dst` (resting in NON_PIXEL_SHADER_RESOURCE).
+// Records a copy of subresource 0 of `src` (in `state`) into `dst`, restoring both states.
 void record_copy(ID3D12GraphicsCommandList* list, ID3D12Resource* src, D3D12_RESOURCE_STATES state, ID3D12Resource* dst,
-                 const D3D12_BOX* box = nullptr) {
+                 const D3D12_BOX* box = nullptr, D3D12_RESOURCE_STATES dst_state = kNpsr) {
     const bool was_own = t_own_commands;
     t_own_commands = true;
     const bool readable = (state & D3D12_RESOURCE_STATE_COPY_SOURCE) != 0;
     D3D12_RESOURCE_BARRIER b[2];
     UINT n = 0;
     if (!readable) b[n++] = transition(src, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    b[n++] = transition(dst, kNpsr, D3D12_RESOURCE_STATE_COPY_DEST);
+    b[n++] = transition(dst, dst_state, D3D12_RESOURCE_STATE_COPY_DEST);
     list->ResourceBarrier(n, b);
     D3D12_TEXTURE_COPY_LOCATION d{};
     d.pResource = dst;
@@ -1526,7 +1534,7 @@ void record_copy(ID3D12GraphicsCommandList* list, ID3D12Resource* src, D3D12_RES
     list->CopyTextureRegion(&d, 0, 0, 0, &s, box);
     n = 0;
     if (!readable) b[n++] = transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
-    b[n++] = transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, kNpsr);
+    b[n++] = transition(dst, D3D12_RESOURCE_STATE_COPY_DEST, dst_state);
     list->ResourceBarrier(n, b);
     t_own_commands = was_own;
 }
@@ -1688,6 +1696,7 @@ struct Prep {
     uint32_t sl_index = 0;
     HudCopy sl_copy;                // which part of it
     bool hud_measured = false, hud_used = false, masked = false;
+    bool character_mask = false, character_motion = false;
     TagEntry sl_ui;
     DXGI_FORMAT ui_format = DXGI_FORMAT_UNKNOWN;
     bool alpha_only = false;
@@ -2069,7 +2078,87 @@ bool begin_frame(Prep& p, WarpStatus& st) {
     return true;
 }
 
-// Frame copy, HUD-less copy, the warp's depth (into `depth_target`), HUD layer (into `ui_target`) and weapon
+// Consume a vector texture only while the matching depth can also be read. Do not transition a game texture
+// with an unknown state or interpret a packed/biased vector format as floating point motion.
+bool character_motion(const Prep& p, TagEntry& tag, uint32_t& width, uint32_t& height) {
+    if (!p.cam.motion_ok || p.depth_source != DepthSource::streamline || p.depth_match != 2 || p.fg_depth_cached ||
+        !p.by_index || !p.cam.has_index || p.cam.index != p.present_index) return false;
+    if (g_fg.on) {
+        const FgTag got = pick_fg_tag(g_tags_motion, p.present_index, g_fg.cadence.place, tag);
+        if (got != FgTag::found && got != FgTag::late) return false;
+    } else if (pick_tag(g_tags_motion, p.frame, true, p.present_index, tag) != 2) {
+        return false;
+    }
+    const auto d = tag.res->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 || d.SampleDesc.Count != 1 ||
+        (d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) || !(tag.state & kNpsr) ||
+        (d.Format != DXGI_FORMAT_R16G16_FLOAT && d.Format != DXGI_FORMAT_R32G32_FLOAT) || tag.extent[0] || tag.extent[1])
+        return false;
+    const uint32_t w = tag.extent[2] ? tag.extent[2] : uint32_t(d.Width);
+    const uint32_t h = tag.extent[3] ? tag.extent[3] : d.Height;
+    if (w > d.Width || h > d.Height || !w || !h) return false;
+    width = w;
+    height = h;
+    return true;
+}
+
+// Shared by ordinary and generated pictures. The presenter reuses this mask for each warp of the captured colour.
+void record_character_mask(Prep& p, ID3D12Resource* depth, ID3D12Resource* mask) {
+    if (!g_overlay_mode || !g_settings.protect_character || !g_settings.warp_movement_third_person ||
+        !g_settings.follow_game_camera || !g_settings.warp_movement || !g_settings.use_depth || g_settings.weapon_mask ||
+        p.cam_match != 2 || p.depth_source == DepthSource::none || !(p.orbit >= 0.3f)) return;
+    Frame& f = g_frame;
+    auto* L = p.L;
+    p.masked = p.character_mask = true;
+    const bool own_snapshot = g_fg.on && f.depth_ok && f.depth_index == p.present_index;
+    if (p.fg_depth_cached && own_snapshot && f.character_ok) {
+        record_copy(L, f.fg_character.Get(), kNpsr, mask, nullptr, kAllSrv);
+        p.character_motion = f.character_motion;
+        return;
+    }
+
+    struct {
+        uint32_t w, h;
+        float near_o, far_o, pivot, lin_a, lin_b;
+        uint32_t radius, mv_w, mv_h;
+        float scale[2], to_previous[16];
+    } c{p.w, p.h, p.near_o, p.far_o, p.orbit, p.cam.lin_a, p.cam.lin_b, p.h >= 1080 ? 2u : 1u};
+    static_assert(sizeof(c) == 28 * sizeof(uint32_t));
+    TagEntry tag;
+    p.character_motion = character_motion(p, tag, c.mv_w, c.mv_h);
+    if (p.character_motion) {
+        std::memcpy(c.scale, p.cam.mv_scale, sizeof(c.scale));
+        std::memcpy(c.to_previous, p.cam.clip_to_prev, sizeof(c.to_previous));
+        p.slot->held[5] = tag.res;
+    }
+    write_srv(p.base + kMaskSrv, depth, kWarpDepthFormat);
+    write_srv(p.base + kMaskSrv + 1, p.character_motion ? tag.res.Get() : nullptr,
+              p.character_motion ? tag.res->GetDesc().Format : DXGI_FORMAT_R16G16_FLOAT);
+    L->SetPipelineState(g_dev.pso_character_mask.Get());
+    L->SetComputeRoot32BitConstants(0, 28, &c, 0);
+    L->SetComputeRootDescriptorTable(1, gpu_at(p.base + kMaskSrv));
+    L->SetComputeRootDescriptorTable(2, gpu_at(p.base + kMaskUav));
+    barrier(L, mask, kAllSrv, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    L->Dispatch((p.w + 15) / 16, (p.h + 15) / 16, 1);
+    barrier(L, mask, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kAllSrv);
+    if (own_snapshot && p.depth_source == DepthSource::streamline) {
+        if (!f.fg_character) f.fg_character = make_texture(p.w, p.h, kMaskFormat, D3D12_RESOURCE_FLAG_NONE, kNpsr,
+                                                          L"Reflex2Warp FG character mask");
+        if (f.fg_character) {
+            record_copy(L, mask, kAllSrv, f.fg_character.Get());
+            f.character_ok = true;
+            f.character_motion = p.character_motion;
+        }
+    }
+    static int64_t last_log = 0;
+    if (ms_since(last_log) > 10000.0) {
+        logf(Log::info, "third-person protection: frame %u, pivot %.2f, depth match %d, motion %ux%u, scale %g,%g, FG %d",
+             p.present_index, p.orbit, p.depth_match, c.mv_w, c.mv_h, c.scale[0], c.scale[1], int(g_fg.on));
+        last_log = qpc_now();
+    }
+}
+
+// Frame copy, HUD-less copy, the warp's depth (into `depth_target`), HUD layer (into `ui_target`) and no-warp
 // mask (into `mask_target`). The back buffer goes from PRESENT to `bb_after`.
 void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_target, ID3D12Resource* depth_target,
                    D3D12_RESOURCE_STATES bb_after) {
@@ -2086,6 +2175,8 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
     write_uav(base + kCovUav + 0, g_fg.on ? nullptr : ui_target, kWarpFormat);
     write_uav_raw(base + kCovUav + 1, s.stats.Get(), kStatsBytes);
     if (p.depth_tex) write_srv(base + kMaskSrv + 0, p.depth_tex.Get(), kDepthCopyFormat);
+    // The first-person passes bind the same table. Drop a previous capture's motion SRV when the slot is reused.
+    write_srv(base + kMaskSrv + 1, nullptr, DXGI_FORMAT_R16G16_FLOAT);
     write_uav(base + kMaskUav + 0, mask_target, kMaskFormat);
     write_uav(base + kFillUav + 0, depth_target, kWarpDepthFormat);
 
@@ -2189,6 +2280,7 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
                         f.depth_near = p.near_o;
                         f.depth_far = p.far_o;
                         f.depth_ok = true;
+                        f.character_ok = false;
                         f.depth_index = p.present_index;
                     }
                 }
@@ -2301,6 +2393,7 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
         barrier(L, mask_target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kAllSrv);
         p.masked = true;
     }
+    if (!p.masked) record_character_mask(p, depth_target, mask_target);
 }
 
 // The frame's camera model: the mouse position it was rendered with, how the game's camera turns, and the
@@ -2356,6 +2449,8 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
     st.hud_stale = p.sl_stale;
     st.depth_match = p.depth_match;
     st.camera_match = p.cam_match;
+    st.character_mask = p.character_mask;
+    st.character_motion = p.character_motion;
     return c;
 }
 
@@ -3542,6 +3637,10 @@ void Warp::on_sl_tag(const SlTag& t) {
     } else if (t.type == 23 || t.type == 69) {
         if (t.until_present && t.has_index && g_settings.hud_enable && g_settings.hud_streamline)
             store_tag(t.type == 69 ? g_tags_alpha : g_tags_ui, t);
+    } else if (t.type == 1) {  // motion vectors, only read together with this frame's depth
+        if (t.until_present && t.has_index && g_settings.use_depth && g_settings.protect_character && g_settings.warp_movement_third_person &&
+            g_settings.follow_game_camera && g_settings.warp_movement && g_settings.present_mode && !g_settings.weapon_mask)
+            store_tag(g_tags_motion, t);
     } else if (t.type == 0) {  // depth (only one that is valid until present; otherwise the DLSS copy)
         if (!g_settings.use_depth || !t.until_present) return;
         store_tag(g_tags_depth, t);
@@ -3702,6 +3801,12 @@ void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchai
 
     if (const char* skip = skip_reason(foreground)) {
         if (overlay_mode) hide_overlay(skip);
+        // Opening ReShade pauses capture. Keep the last mask source visible in its settings panel.
+        if (overlay_mode && g_settings.enabled && g_settings.protect_character && g_settings.warp_movement_third_person) {
+            std::lock_guard<std::mutex> lock(g_status_mutex);
+            st.character_mask = g_status.character_mask;
+            st.character_motion = g_status.character_motion;
+        }
         std::snprintf(st.state, sizeof(st.state), "%s", skip);
         publish(st, frame);
         return;

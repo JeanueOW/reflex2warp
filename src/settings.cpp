@@ -28,6 +28,7 @@ void each(Settings& s, F&& f) {
     f("FollowGameCamera", s.follow_game_camera);
     f("WarpMovement", s.warp_movement);
     f("WarpMovementThirdPerson", s.warp_movement_third_person);
+    f("ProtectCharacter", s.protect_character);
     f("SensitivityAuto", s.sens_auto);
     f("SensitivityYaw", s.sens_yaw);
     f("SensitivityPitch", s.sens_pitch);

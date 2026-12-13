@@ -32,6 +32,7 @@ struct Settings {
     // the game's pictures. The character moves with the camera, and a warp for the camera's movement would treat it as
     // scenery: it would slide back between pictures and jump forward with each new one.
     bool warp_movement_third_person = false;
+    bool protect_character = true;  // keep the moving third-person foreground out of the camera translation
 
     // Camera model: how far the game's camera turns per raw mouse count.
     bool sens_auto = true;      // measured from the game's camera (Streamline constants); the values below are then
@@ -79,7 +80,7 @@ struct Settings {
     float near_exclude = 0.75f;  // first-person cameras: nearer than this (game units, usually metres) is not warped (0 off)
 
     // Debugging.
-    int debug_view = 0;      // 0 off, 1 HUD coverage, 2 weapon mask
+    int debug_view = 0;      // 0 off, 1 HUD coverage, 2 no-warp mask
     float test_yaw = 0.0f;   // degrees added to every warp (to see the warp and the HUD handling work)
 };
 

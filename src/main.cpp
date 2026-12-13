@@ -331,6 +331,17 @@ void draw_overlay(reshade::api::effect_runtime*) {
         changed(ImGui::Checkbox("  ...and its movement (warp for movement)", &s.warp_movement));
         ImGui::BeginDisabled(!s.warp_movement);
         changed(ImGui::Checkbox("    ...also with a third-person camera", &s.warp_movement_third_person));
+        ImGui::BeginDisabled(!s.warp_movement_third_person || !s.present_mode || !s.use_depth || s.weapon_mask);
+        changed(ImGui::Checkbox("      Protect third-person character", &s.protect_character));
+        ImGui::EndDisabled();
+        if (s.follow_game_camera && s.warp_movement && s.warp_movement_third_person && s.protect_character && s.present_mode) {
+            if (!s.use_depth || s.weapon_mask)
+                ImGui::TextDisabled("      Character mask unavailable with these depth or mask settings.");
+            else if (st.character_mask)
+                ImGui::TextDisabled("      Last character mask  %s", st.character_motion ? "depth + motion vectors" : "depth only");
+            else
+                ImGui::TextDisabled("      Waiting for a third-person pivot, camera and depth.");
+        }
         ImGui::EndDisabled();
         ImGui::EndDisabled();
         if (s.follow_game_camera && !s.warp_movement)
@@ -381,7 +392,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
     }
 
     if (ImGui::CollapsingHeader("Debug", 0)) {
-        const char* views[] = {"Off", "Tint the HUD (magenta)", "Tint the weapon mask (green)"};
+        const char* views[] = {"Off", "Tint the HUD (magenta)", "Tint the character or weapon mask (green)"};
         ImGui::Combo("Show", &s.debug_view, views, 3, -1);
         ImGui::SliderFloat("Test turn", &s.test_yaw, -10.0f, 10.0f, "%.1f deg", 0);
         ImGui::TextWrapped("The test turn is added to every frame (also while the overlay is open) to check the warp and the HUD handling. "
