@@ -1,0 +1,78 @@
+#pragma once
+// User settings, stored in Reflex2Warp.ini next to the add-on (read from the game's ReShade.ini [Reflex2Warp]
+// when that file does not exist yet, as earlier versions saved them there).
+
+namespace r2w {
+
+struct Settings {
+    bool enabled = true;
+    int toggle_key = 0x77;     // VK_F8: Frame Warp on/off
+    int calibrate_key = 0x78;  // VK_F9: start / finish the 360 degree turn calibration
+    int trace_key = 0x79;      // VK_F10: write one frame's drawing steps to ReShade.log (HUD diagnostics)
+
+    // How warped frames are shown.
+    int present_mode = 1;      // 1: own presentation in an overlay, at the display's refresh rate; 0: in the game's frames
+    int present_fps_cap = 0;   // own presentation: frames per second (0 = every display refresh)
+    // Own presentation: 0 = the camera moves smoothly between the game's frames with the game's own delay (small
+    // warps); 1 = aimed at the newest mouse position (Reflex 2 style lowest latency, larger warps at low frame rates).
+    float latency_reduction = 0.0f;
+    bool out_of_band_queue = true;  // tell NVIDIA's driver the presenter's queue runs outside the game's frames
+    // Own presentation: create the presenter's queue after NVIDIA's low-latency queue hint (a driver call made for
+    // DLSS Frame Generation's queues), so that its short frames get through while the game keeps the GPU busy.
+    bool present_low_latency_queue = true;
+    // Own presentation: frames handed to the GPU ahead of the display (1-3). More absorb the GPU getting to the
+    // presenter late while the game keeps it busy; each one shows the game's new frames one refresh later.
+    int present_queued_frames = 2;
+    // Own presentation: while the mouse rests, turns between the game's frames follow the game's own camera
+    // (Streamline constants): a gamepad, keys, or the game turning the camera itself.
+    bool follow_game_camera = true;
+    // ...its position too (warp for movement). Off: turning only, a third-person camera orbiting the estimated pivot.
+    bool warp_movement = true;
+
+    // Camera model: how far the game's camera turns per raw mouse count.
+    bool sens_auto = true;      // measured from the game's camera (Streamline constants); the values below are then
+                                // the last measurement, kept for the next start
+    float sens_yaw = 0.022f;    // degrees per count
+    float sens_pitch = 0.022f;  // degrees per count
+    bool invert_y = false;
+    bool auto_fov = true;  // use the game's projection when it sends Streamline constants
+    float fov = 90.0f;     // degrees
+    bool fov_horizontal = true;
+    float max_angle = 20.0f;  // degrees; larger predicted turns are clamped
+
+    // Depth and third-person cameras (need the game's Streamline camera constants).
+    bool use_depth = true;        // warp with the game's depth (parallax), not as if everything were far away
+    int pivot_mode = 0;           // 0: estimated from the game's camera; 1: off (first person, turn around the camera); 2: manual
+    float pivot_distance = 3.0f;  // manual: the camera turns around a point this far in front of it (game units)
+
+    // Which mouse position the finished frame was rendered with.
+    bool use_markers = true;  // NVIDIA Reflex latency markers (simulation start / input sample), when the game sends them
+    int presents_ago = 1;     // without markers: the frame read its input this many presents ago
+
+    // When not to warp.
+    bool skip_when_cursor = true;   // a visible mouse cursor means a menu: the mouse does not turn the camera
+    bool skip_when_camera_still = true;  // the mouse moves but the game's camera does not turn (menus with the game's own cursor)
+    bool skip_when_no_dlss = false; // only warp frames in which DLSS ran
+
+    // HUD handling.
+    bool hud_enable = true;
+    bool hud_streamline = true;  // the HUD-less picture the game hands to Streamline (frame generation integrations)
+    bool hud_patterns = true;    // a copy of the picture taken right before the game draws its HUD
+    float hud_threshold = 0.03f; // colour difference that counts as HUD
+    int hud_dilate = 1;          // pixels added around the HUD
+    float hud_max_coverage = 0.40f;  // a "HUD" covering more of the screen than this is not trusted
+
+    // First-person weapon / hands: kept where they are (depth from DLSS).
+    bool weapon_mask = false;
+    float weapon_depth = 0.10f;  // raw depth threshold (reversed-Z: nearer than this = weapon)
+
+    // Debugging.
+    int debug_view = 0;      // 0 off, 1 HUD coverage, 2 weapon mask
+    float test_yaw = 0.0f;   // degrees added to every warp (to see the warp and the HUD handling work)
+};
+
+extern Settings g_settings;
+void load_settings();
+void save_settings();
+
+}  // namespace r2w

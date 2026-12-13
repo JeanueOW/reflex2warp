@@ -1,0 +1,187 @@
+# Reflex2Warp：ReShade 插件版 Reflex 2 Frame Warp
+
+[English](README.md) | 简体中文
+
+在 D3D12 + DLSS 的单机游戏里，用 NVIDIA 的 Latewarp（Reflex 2 Frame Warp）转动画面。
+默认是**独立呈现**：插件把游戏每一帧抓下来，再按**显示器刷新率**一遍遍重新 warp，显示在盖住游戏窗口的透明覆盖层上。
+游戏锁 30 帧时，转视角和走动也能有显示器刷新率那么流畅（和 warp-lab 的 presented fps、warp for movement 一样的思路），鼠标、手柄、键盘都算。
+HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
+
+默认不用设置什么：灵敏度（每个鼠标计数转多少度）从游戏每帧的相机朝向自动测出来，视野（FOV）直接用游戏的投影矩阵，
+深度和第三人称的环绕中心也来自游戏（这些都需要游戏走 Streamline，做了 DLSS 帧生成的游戏基本都是）。
+
+> [!IMPORTANT]
+> **实验性项目。** 目标是支持所有 D3D12 + DLSS 游戏，但目前只在**怪物猎人荒野**里测试过。欢迎反馈其他游戏的结果（能用不能用都行），请[提 issue](https://github.com/JeanueOW/reflex2warp/issues)。
+
+> [!WARNING]
+> **只用于单机/离线游戏。** 插件会挂钩游戏的 NVIDIA 库（NGX、Streamline、NvAPI），在有反作弊的联网游戏里可能导致封号。
+
+## 需要什么
+
+- NVIDIA RTX 显卡和较新的驱动（和 warp-lab 一样，驱动里要有 Frame Warp 支持）。
+- [ReShade](https://reshade.me) 6.x **完整插件版**（with full add-on support），用最新版（插件用 ReShade API 20）。
+- 游戏：D3D12，**DLSS 超分开启**，**DLSS 帧生成关闭**。独立呈现模式下游戏用**无边框窗口**或窗口模式。
+- `nvngx_latewarp.dll`：本插件不附带。支持 Reflex 2 Frame Warp 的游戏（比如 THE FINALS）里有这个文件，
+  [Warp Lab 的 README](https://github.com/chasmlol/reflex2-warp-lab#1-get-the-reflex-2-files-from-the-finals) 写了怎么只从你自己的 Steam 账号下载 NVIDIA 的那几个文件。测试用的是 310.7.0 版。
+
+## 安装
+
+1. 用 ReShade 完整插件版安装程序把 ReShade 装到游戏 exe 上，API 选 DirectX 12。
+2. 从 [Releases](https://github.com/JeanueOW/reflex2warp/releases/latest) 下载 zip，把 `reflex2warp.addon64` 和 `reflex2warp_input.exe` 一起解压到游戏 exe 所在目录（ReShade 的 `dxgi.dll` 旁边）。
+3. 把 `nvngx_latewarp.dll` 复制到游戏的 `nvngx_dlss.dll` 所在目录，然后**重启游戏**（NGX 只在启动时找功能 DLL）。
+   不知道在哪：先进一次游戏、开 DLSS，打开 ReShade 菜单 → 插件页 → Reflex2Warp，"DLSS folder" 一行就是这个目录。
+   虚幻引擎游戏通常在 `Engine\Plugins\...\DLSS\Binaries\ThirdParty\Win64` 一类的目录里。
+4. 进游戏，确认 DLSS 开、帧生成关、显示模式是无边框窗口。
+
+## 使用
+
+- **F8**：开/关 Frame Warp。
+- 进游戏后**用鼠标转几下镜头**：插件在转动中测出灵敏度（面板 Status 里的 Sensitivity 一行，括号里写着来源），测好后保存，下次启动直接用。
+- **Latency reduction**（主面板滑块）：
+  - **0%（默认，最平滑）**：镜头在游戏帧之间按显示器刷新率平滑移动，延迟和游戏本身一样；warp 只补"两帧之间"的那点转动和移动，角度小，边缘补洞和拉伸少。
+  - **100%**：像 Reflex 2 一样直接对准最新的鼠标位置，延迟最低；但帧率低时每次要补整段输入延迟的转动，角度大，屏幕边缘和 HUD 附近拉伸明显。
+    只有鼠标能这样对准最新输入；手柄和走动跟的是游戏已经算出的相机，最多往前推一帧。
+- 游戏里打开菜单（游戏自己画的光标、镜头不跟鼠标转）时，插件会发现"鼠标在动、镜头不动"，自动暂停并隐藏覆盖层。
+  用手柄打开的菜单没有这个信号：菜单占屏幕超过 Largest HUD share（默认 40%），而且这个无 HUD 画面之前正常分出过 HUD 时，也自动暂停；
+  小一些的菜单当作 HUD 保持不动（半透明面板后面的画面也不动）。
+- **F9**：开始/结束灵敏度校准：按一下，镜头正好转一整圈（360 度），再按一下（会自动切到手动灵敏度）。
+- **F10**：把接下来两帧里游戏对"屏幕大小的纹理"做的事（绘制、compute、屏障、拷贝、清屏）写进 `ReShade.log`。
+  HUD 没有分离成功时，用它看游戏的 HUD 是怎么画的。
+- ReShade 菜单（Home 键）→ 插件（Add-ons）页 → Reflex2Warp：主面板是开关、呈现方式、延迟滑块和状态；其余都在 **Advanced** 里。
+  菜单打开时鼠标光标可见，插件默认暂停（覆盖层隐藏）；Advanced → Debug 里的 **Test turn** 会给每帧加一个固定转角，菜单开着也生效，用来确认 warp 和 HUD 处理是否正常。
+- 设置保存在插件旁边的 `Reflex2Warp.ini`（没有这个文件时，会读一次旧版本存在 `ReShade.ini` `[Reflex2Warp]` 段里的设置）。
+
+### 设置说明
+
+| 设置 | 作用 |
+|---|---|
+| Presentation | **Own presentation**（默认）：独立呈现，按显示器刷新率显示 warp 后的画面；**In the game's frames**：旧方式，每个游戏帧只 warp 一次（流畅度等于游戏帧率，只降低延迟） |
+| Latency reduction | 见上面"使用"：0% 最平滑、warp 最小；100% 延迟最低、warp 最大 |
+| Advanced → Presentation | 独立呈现的帧率上限（0 = 每次显示器刷新都呈现）；是否告诉 NVIDIA 驱动呈现队列是"带外"队列（像 DLSS 帧生成那样，Reflex 不把它算进游戏的帧） |
+| … NVIDIA low-latency queue | 默认开：建呈现队列前调用 NVIDIA 的低延迟队列提示（`NvAPI_D3D12_SetCreateCommandQueueLowLatencyHint`，驱动给 DLSS 帧生成的队列用的保留接口），让呈现线程的 GPU 工作在游戏占满 GPU 时更容易排上。改了立刻重建队列 |
+| … Frames queued ahead | 默认 2：呈现线程提前几帧把画面交给 GPU（1–3）。GPU 晚一点轮到它也不会错过刷新；每多一帧，游戏的新画面晚一次刷新（240 Hz 时约 4 ms）出现。1 延迟最低 |
+| Advanced → Camera → Measure the sensitivity | 默认开：从游戏相机自动测灵敏度。关掉后可以手填或用 F9 转一整圈校准（F9 校准会自动切到手动） |
+| Advanced → Camera → Field of view from the game | 游戏走 Streamline 时直接用游戏的投影（这时手填的 FOV 不起作用、显示为灰色）；否则用手填的 FOV（默认 90° 水平） |
+| Largest correction | 单帧最大修正角，超过就截断 |
+| Advanced → Camera → Between frames, follow the game's camera | 默认开（独立呈现）：两帧之间跟着游戏自己的相机走（朝向 + 位置），手柄、键盘、角色走动都会平滑；关掉后两帧之间只按鼠标转，绕估出的环绕中心 |
+| … and its movement (warp for movement) | 默认开：也跟着相机的位置走。关掉后只跟转动，第三人称镜头绕估出的环绕中心转；第三人称游戏里如果跑动时角色在抖，可以关掉对比（见"限制"） |
+| Use the game's depth / Third-person pivot | 用游戏深度做视差；第三人称镜头绕角色转，环绕中心距离从相机位置变化里估出来（鼠标、手柄的转动都能测）。跟随游戏相机时相机位置本身就带着绕转，环绕中心只用在"鼠标超出最新一帧"的那段转动上 |
+| Use Reflex markers | 游戏发 Reflex 标记时，用"这一帧读输入那一刻"的鼠标位置当基准；否则按"几帧之前"估计 |
+| Keep the HUD in place | HUD 分离总开关 |
+| HUD colour difference / border / largest share | HUD 判定阈值、外扩像素、HUD 占屏上限。超过上限时：这个无 HUD 画面之前正常分出过 HUD，就当作开了菜单之类的大界面，暂停 Frame Warp；否则认为画面拿错了，整帧（含 HUD）一起转 |
+| Keep the first-person weapon in place | 用 DLSS 的深度把近处（武器/手）标成不转动，默认关，需要调 Weapon depth |
+| Show (Debug) | 洋红色标出被当作 HUD 的像素 / 绿色标出武器遮罩 |
+
+`Reflex2Warp.ini` 里还有 `PresentMode`（1 独立呈现 / 0 游戏帧内）、`PresentFpsCap`、`PresentLowLatencyQueue`、`PresentQueuedFrames`（1–3）、`LatencyReduction`（0–1）、`FollowGameCamera`、`WarpMovement`（1/0）、`SensitivityAuto`、`TraceKey`（默认 121 = F10）。
+
+## 它怎么工作
+
+- **Latewarp 走游戏自己的 NGX**：挂钩 `_nvngx.dll`，在游戏的 NGX 上下文里直接创建 Latewarp（功能 15）并调用，
+  插件不自己初始化 NGX。所以 `nvngx_latewarp.dll` 必须在游戏 NGX 的搜索路径里（`nvngx_dlss.dll` 旁边）。
+- **D3D 对象跟 NGX 用同一个设备**：ReShade 完整插件版会包装 D3D12 设备和描述符堆，插件的命令列表、堆、管线都从
+  "游戏交给 NGX 的命令列表"所属的设备创建，通过 ReShade 的代理录制，再在原生队列上执行。
+- **独立呈现**：
+  1. 游戏每次 Present 时（在 ReShade 的特效和菜单画完之后），插件在游戏的队列上抓下这一帧：成品画面或无 HUD 画面、HUD 层、武器遮罩，
+     放进 5 组轮换的纹理里。不锁帧时游戏会比 GPU 领先几帧，最后提交的那帧往往还在渲染，所以 GPU 还没做完的帧也各占一组，不会被新帧覆盖。
+  2. 插件自己的呈现线程有一个**独立的高优先级 D3D12 队列**和一个盖在游戏客户区上的**透明、点击穿透的置顶窗口**
+     （DirectComposition + 合成交换链，格式和色彩空间跟游戏一致，HDR10 不支持时用 scRGB 换算）。
+  3. 呈现线程每次显示器刷新：取 GPU 已经做完的帧里最新的一帧 → Latewarp 转到目标视角 → 画到覆盖层 → Present。
+     面板里的 game frames shown 是每秒换上的新游戏帧数，正常应接近游戏帧率（最多等于刷新率）。
+     目标视角默认是"一个帧延迟之前"游戏相机的朝向和位置（见下面"两帧之间跟着游戏的相机走"）：插件测出游戏一帧从读输入到被显示的平均时间（面板里的 frame delay），
+     新帧出现时正好不需要 warp，两帧之间 warp 只补这段时间里的转动和移动；Latency reduction 把这段延迟按比例拿回来。
+     游戏不在前台、出现鼠标光标、游戏镜头不跟鼠标转（菜单）、1 秒没有新帧时，覆盖层自动隐藏，看到的就是游戏原本的画面。
+  4. 呈现队列先尝试"全局实时"GPU 优先级（Windows 只允许以管理员身份运行的进程用），不行就用"高"；建队列前调用 NVIDIA 的低延迟队列提示，
+     建好后通过 NvAPI 告诉驱动它是带外队列；呈现线程用 MMCSS（Games）调度。
+     呈现线程默认提前 2 帧把画面交给 GPU（Frames queued ahead），每一帧的视角按它"预计显示的时刻"算，
+     所以 GPU 把排着的几帧一口气做完时，它们还是各自显示自己那一刻的画面。
+     面板里的 late frames 是"比一次刷新来得晚"的帧的比例，游戏把 GPU 占满时会升高；
+     presenter GPU work 一行是用 GPU 时间戳测的：呈现线程的工作提交后过多久 GPU 才开始做（中位数和 90% 分位）、做了多久。
+- **两帧之间跟着游戏的相机走**（只在独立呈现里；鼠标、手柄、键盘、角色走动都一样）：
+  插件记着最近 16 帧的相机（Streamline 常量里的朝向和位置）和每帧读输入的时刻，把画面 warp 到"一个帧延迟之前"相机的朝向和位置。
+  这个时刻的相机游戏一般已经算好了（它比屏幕上那帧领先几帧），所以是在两个已知相机之间插值，不用知道摇杆的灵敏度和曲线；
+  第三人称镜头绕角色转时，相机位置本身就带着绕转，所以不需要先测出环绕中心。
+  还没算到时按最后的速度往前推最多一帧（不超过 50 ms）；正在用鼠标时，超出最新一帧的那段转动改用鼠标计数 × 灵敏度（Latency reduction 拿回来的就是这段）。
+  镜头切换（两帧之间转了二十多度，或者位置跳得很远）不插值，直接用较近的那一帧。
+  移动按渲染时相机的水平右方、世界的上方、水平前方三个方向算，近处物体的视差来自游戏的深度。游戏这一帧没给相机数据时，两帧之间退回只按鼠标转。
+- **灵敏度测量**：每个游戏帧的相机朝向（Streamline 常量）对比这一帧 Reflex 输入标记时刻的鼠标计数，取若干帧一段的转角/计数，
+  最近 31 段的中位数就是灵敏度（水平、垂直分开测，垂直方向的正负号就是"是否反转 Y"）。
+- **游戏帧内模式**：每帧在 Present 时复制后缓冲 → 算 HUD 覆盖 → Latewarp → 画回后缓冲。
+- 两种模式下，相机矩阵都放在上传堆里，一个高精度线程每 0.5 ms 用最新的目标视角（鼠标位置 / 游戏相机）重写，直到 GPU 执行完。
+- **Reflex 标记**只认游戏自己的：插件自己线程上发出的，以及帧号没有被游戏开始过（这一帧没有 SIMULATION / INPUT 标记）的 PRESENT 标记都忽略。
+  覆盖层的 Present 也会被 Streamline 的钩子记成 Reflex 帧，帧号涨得比游戏快得多（实测游戏 30 帧时每秒涨 250 左右），
+  以前会让插件认错屏幕上是哪一帧、对不上那一帧的相机。`ReShade.log` 的 `capture:` 行最后写着忽略了多少。
+- **鼠标**：`reflex2warp_input.exe` 用 Raw Input（后台接收）读原始鼠标计数，通过共享内存给插件。
+- **无 HUD 画面**，按优先级：
+  1. 游戏这一帧给 Streamline 的 HUD-less 标签（做了帧生成的游戏一般都有；插件会在日志里记下游戏发过的每种 Streamline 标签）。
+     标签纹理比屏幕大时（比如 2560x1600 里放 2560x1440 的画面），按标签里的区域拷；
+  2. 在游戏开始画 HUD 之前拷一份：
+     - 游戏把整幅画面画到后缓冲，然后开始 alpha 混合、无深度测试的绘制，就在第一笔之前拷；
+     - 游戏在自己的纹理里合成最终画面再拷到后缓冲，就在那张纹理的第一笔 HUD 绘制前拷；
+     - 游戏把整幅画面画好后，再用 **compute shader 把 HUD 叠上去**（RE 引擎，比如怪物猎人荒野：画面纹理 渲染目标 → 着色器资源 → UAV）：
+       在它切换成 UAV 的那一刻拷；
+  3. 很久以前打过的 HUD-less 标签（有的游戏只在创建纹理时打一次）。
+  拷到的画面和成品画面差别太大（超过 Largest HUD share）时：这个来源之前正常分出过 HUD（占屏 0.5% 到上限之间），说明屏幕上是菜单之类的大界面，
+  暂停 Frame Warp 直到它消失（暂停时照样抓帧和测量）；否则不用它，整帧（含 HUD）一起转。`ReShade.log` 里 `HUD:` 开头的行写着用了哪个、或为什么没用。
+
+## 限制
+
+- 修正的是**相机**：独立呈现时转动和走动都修正（鼠标、手柄、键盘），游戏帧内模式只修正鼠标转动。
+  游戏里的物体和角色动画仍然是游戏帧率，走动时近处物体边缘会有补洞的痕迹。
+  第三人称角色跟着相机一起跑，但 warp 把它当成不动的场景：两帧之间角色会往反方向滑一点，新帧出来再跳回去（横向跑动最明显）。
+  只转镜头不跑时角色在绕转中心上，不受影响。介意的话关掉 warp for movement。
+  手柄和走动没有"低延迟"效果：它们跟的是游戏已经算出的相机，Latency reduction 对它们只能往前推最多一帧；只有鼠标能对准最新输入。
+- 只支持 D3D12。必须开 DLSS，不能开 DLSS 帧生成。
+- 独立呈现用的是盖在游戏上的窗口：独占全屏下可能不工作，用无边框窗口。
+- 游戏不锁帧、GPU 占满时，呈现线程要和游戏抢 GPU，可能赶不上每次刷新（面板 late frames 升高、画面顿挫）。
+  插件用了能用的最高队列优先级、NVIDIA 的低延迟队列提示和提前排队，但 Windows 的 GPU 调度不能保证马上插队；
+  还赶不上时可以把 Frames queued ahead 调到 3、以管理员身份运行游戏（"全局实时"优先级），最稳的办法仍然是给 GPU 留一点余量。
+  呈现线程每次刷新都要做一次 Latewarp，占用的 GPU 时间会让不锁帧的游戏帧率略降（面板里 presenter GPU work 的 takes × 刷新率）。
+- HUD 识别不是万能的：有的游戏 HUD 会跟着转，或者半透明面板后面的画面不转。用 Debug → HUD 视图检查，或者按 F10 看日志。
+- 武器遮罩是简单的深度阈值，不同游戏要调。
+
+## 测试过的游戏
+
+| 游戏 | 说明 |
+|---|---|
+| 怪物猎人荒野（Monster Hunter Wilds） | RE 引擎。无 HUD 画面在游戏开始画 HUD 之前拷下。无边框窗口，`nvngx_latewarp.dll` 310.7.0。在 Steam 的测试版（beta test）上测试。 |
+
+在别的游戏里试过？欢迎[提 issue](https://github.com/JeanueOW/reflex2warp/issues) 说一下结果，不能用也请说。
+
+## 排错
+
+| 面板里看到 | 意思 |
+|---|---|
+| `creating Frame Warp failed: 0xBAD00004 feature not found` | NGX 没找到 `nvngx_latewarp.dll`：放到 DLSS folder 那一行显示的目录，重启游戏 |
+| `waiting for the game's first DLSS frame` | 还没看到 DLSS 运行：确认 DLSS 已开；NGX hooked 应为 yes |
+| `DLSS Frame Generation is on` | 关掉帧生成 |
+| `mouse helper ... is not running` | `reflex2warp_input.exe` 不在插件旁边，或被安全软件拦了 |
+| `finding the native command list behind ReShade's proxy failed` | ReShade 版本不对，换最新的完整插件版 |
+| `Own presentation: not shown (...)` | 括号里是原因；`the overlay cannot present the ... colour space` 之类说明覆盖层建不起来，可以先切回 In the game's frames |
+| `game frames shown` 是黄色、远低于游戏帧率 | 覆盖层没能及时换上游戏的新帧，画面会像游戏本身掉帧；请提 issue，附上面板 Status 和 `ReShade.log` 里 `own presentation:` 的行 |
+| `between frames the view follows the mouse (no camera data for this frame)` | 这一帧没对上游戏的 Streamline 相机，两帧之间只按鼠标转，手柄和走动没有 warp；看 `capture:` 行的 `camera:` |
+
+更多信息在游戏目录的 `ReShade.log`，搜 `Reflex2Warp:`（覆盖层创建、Streamline 标签、F10 追踪都在里面）。
+
+## 编译
+
+需要 Visual Studio 2022（或 Build Tools）的"使用 C++ 的桌面开发"和"适用于 Windows 的 C++ CMake 工具"，以及 Git。
+
+```bat
+git clone https://github.com/JeanueOW/reflex2warp.git
+cd reflex2warp
+build.bat
+```
+
+第一次编译会把 MinHook 和 NGX SDK 头文件（从 NVIDIA 公开的 Streamline 仓库）拉取到 `deps\`，输出在 `bin\`；`build.bat <目录>` 输出到别的目录（比如游戏目录）。
+`tools\check_shaders.cpp` 是开发用的检查程序：编译插件的着色器，并在本机 GPU 上创建根签名和管线状态。
+
+## 第三方代码与许可证
+
+本项目用 [MIT 许可证](LICENSE)。第三方代码各自的许可证全文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+- ReShade 插件头文件（`third_party/reshade`，BSD-3-Clause）、Dear ImGui 头文件（`third_party/imgui`，MIT），附各自的许可证文件。
+- MinHook（BSD-2-Clause），编译时拉取到 `deps/minhook`，静态链接进插件。
+- NGX SDK 头文件（NVIDIA 的许可），编译时从 NVIDIA 的公开 Streamline 仓库拉取，不在本仓库里。
+- Latewarp（NGX 功能 15）的调用方式参考了 chasmlol 的 [Warp Lab](https://github.com/chasmlol/reflex2-warp-lab)（MIT）。
+- HUD 捕获和独立呈现覆盖层的思路参考了 xPoiler 的 [Reshade-Asynchronous-Reprojection](https://github.com/xPoiler/Reshade-Asynchronous-Reprojection)（GPL-3.0），只借鉴思路，没有复制代码。
+- 本仓库和 release 都不包含 NVIDIA 的运行时文件。本项目与 NVIDIA、Capcom 无关。

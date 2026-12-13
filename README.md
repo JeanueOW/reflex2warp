@@ -1,0 +1,158 @@
+# reflex2warp
+
+**NVIDIA Reflex 2 Frame Warp for DLSS games, as a ReShade add-on.**
+
+English | [简体中文](README.zh-CN.md)
+
+Reflex2Warp brings Frame Warp (NVIDIA's Latewarp runtime, the technology behind Reflex 2) to D3D12 games that use DLSS but never shipped with it. Instead of showing each game frame once, the add-on captures it and keeps re-warping it to the latest camera at your display's refresh rate. With the game capped at 30 fps, turning and moving still look as smooth as your monitor allows, whether you play with a mouse, a gamepad or the keyboard. When the HUD can be told apart from the 3D image, the HUD stays in place while the world turns.
+
+> [!IMPORTANT]
+> **Experimental.** The goal is to work in every D3D12 game with DLSS, but so far Reflex2Warp has only been tested in **Monster Hunter Wilds**. Results from other games, good or bad, are very welcome: please [open an issue](https://github.com/JeanueOW/reflex2warp/issues).
+
+> [!WARNING]
+> **Single-player and offline games only.** The add-on hooks the game's NVIDIA libraries (NGX, Streamline, NvAPI). In online games with anti-cheat this can get your account banned.
+
+## Features
+
+- **Refresh-rate presentation.** Game frames are re-warped and shown at the display's refresh rate on a click-through overlay, independent of the game's frame rate.
+- **Mouse, gamepad and keyboard.** Between game frames the view follows the game's own camera, both rotation and position ("warp for movement"), so stick turns, walking and running are smoothed too.
+- **Latency reduction slider.** From 0 % (smoothest, same latency as the game) to 100 % (every frame aimed at the newest mouse position, as in Reflex 2).
+- **HUD stays still.** Reflex2Warp uses the game's HUD-less image when it provides one, or copies the frame just before the HUD is drawn. Large menus pause the warp.
+- **No per-game setup.** Mouse sensitivity is measured from the game's camera, the field of view comes from the game's projection, and depth and the third-person orbit pivot come from the game too.
+
+## Requirements
+
+- Windows 10 or 11 with an NVIDIA GeForce RTX GPU and a recent driver.
+- [ReShade](https://reshade.me) 6.x **with full add-on support**, latest version (Reflex2Warp uses ReShade API 20).
+- A D3D12 game with **DLSS Super Resolution on** and **DLSS Frame Generation off**, running in **borderless** or windowed mode.
+- `nvngx_latewarp.dll`, NVIDIA's Frame Warp runtime. **It is not included.** It ships with games that support Reflex 2 Frame Warp, such as THE FINALS; [Warp Lab's README](https://github.com/chasmlol/reflex2-warp-lab#1-get-the-reflex-2-files-from-the-finals) shows how to download just NVIDIA's files from your own Steam account. Tested with version 310.7.0.
+
+The automatic camera, field of view and depth come from NVIDIA Streamline, which nearly every game with DLSS Frame Generation uses. In a game without Streamline, set the field of view and the sensitivity yourself (F9 calibrates the sensitivity); between game frames only mouse turns are then warped.
+
+## Installation
+
+1. Install ReShade **with full add-on support** for the game's executable and choose DirectX 12.
+2. Download the zip from the [latest release](https://github.com/JeanueOW/reflex2warp/releases/latest) and extract `reflex2warp.addon64` and `reflex2warp_input.exe` next to the game's executable (where ReShade's `dxgi.dll` is).
+3. Copy `nvngx_latewarp.dll` into the folder that holds the game's `nvngx_dlss.dll`, then **restart the game**. NGX looks for feature DLLs only when the game starts.
+   - Not sure which folder? Start the game once with DLSS on and open the ReShade menu → **Add-ons** → **Reflex2Warp**: the *DLSS folder* line shows it.
+   - Unreal Engine games usually keep it somewhere like `Engine\Plugins\...\DLSS\Binaries\ThirdParty\Win64`.
+4. In the game, turn DLSS on and Frame Generation off, and use borderless window mode.
+
+## Usage
+
+| Key | Action |
+|---|---|
+| **F8** | Turn Frame Warp on or off |
+| **F9** | Calibrate the sensitivity: press, turn exactly 360 degrees, press again (switches the sensitivity to manual) |
+| **F10** | Write what the game does to screen-sized textures over the next two frames (draws, compute, barriers, copies, clears) to `ReShade.log`, to see how its HUD is drawn |
+| **Home** | ReShade menu → **Add-ons** → **Reflex2Warp**: settings and status |
+
+- **Turn the camera with the mouse a few times** after you enter the game. Reflex2Warp measures the sensitivity while you turn (the *Sensitivity* line under *Status* shows where it came from), saves it and reuses it on the next launch.
+- **Latency reduction** (main panel):
+  - **0 % (default, smoothest):** between game frames the camera moves smoothly at the refresh rate, with the same latency as the game. The warp only covers the turning and movement between two frames, so the angles stay small and there is little edge filling or stretching.
+  - **100 %:** like Reflex 2, every frame is aimed at the newest mouse position, for the lowest latency. At low frame rates each warp then has to cover the whole input latency, so the screen edges and the area around the HUD stretch visibly. Only the mouse can be aimed at the newest input; gamepad and movement follow the camera the game has already computed, extrapolated by at most one frame.
+- **Menus.** When the game opens a menu with its own cursor, its camera stops following the mouse. Reflex2Warp notices "mouse moving, camera still", pauses and hides the overlay. Menus opened with a gamepad give no such signal, so they pause the warp when they cover more of the screen than *Largest HUD share of the screen* (default 40 %) and the HUD-less source had separated the HUD correctly before. Smaller menus are treated as HUD and stay still, as does the image behind translucent panels.
+- While the ReShade menu is open its cursor is visible, so Reflex2Warp pauses and hides the overlay. **Advanced → Debug → Test turn** adds a fixed turn to every frame, even with the menu open, to check the warp and the HUD handling.
+- The main panel has the on/off switch, the presentation mode, the latency slider and the status; everything else is under **Advanced**. Settings are saved in `Reflex2Warp.ini` next to the add-on.
+
+### Settings
+
+| Setting | What it does |
+|---|---|
+| **Presentation** | **Own presentation** (default): shows the warped image at the display's refresh rate. **In the game's frames**: warps each game frame once, so motion stays at the game's frame rate and only latency improves. |
+| **Latency reduction** | See above: 0 % is the smoothest, with the smallest warps; 100 % has the lowest latency and the largest warps. |
+| Advanced → Presentation | A frame-rate cap for own presentation (0 = every refresh), and whether to tell NVIDIA's driver that the presenter's queue is an out-of-band queue (as with DLSS Frame Generation, so Reflex does not count it as a game frame). |
+| … NVIDIA low-latency queue for the presenter | On by default. Calls NVIDIA's low-latency queue hint (`NvAPI_D3D12_SetCreateCommandQueueLowLatencyHint`, a reserved driver call made for DLSS Frame Generation queues) before the presenter's queue is created, so its GPU work gets in sooner when the game keeps the GPU busy. Changing it re-creates the queue. |
+| … Frames queued ahead | Default 2 (1–3). How many frames the presenter hands to the GPU ahead of time. When the GPU gets to them late they still make their refresh, but each extra frame shows new game frames one refresh later (about 4 ms at 240 Hz). 1 has the lowest latency. |
+| Advanced → Camera → Measure the sensitivity from the game's camera | On by default. Turn it off to type the sensitivity in, or calibrate it with F9 (which turns this off). |
+| … Between frames, follow the game's camera | On by default (own presentation). Between game frames the view follows the game's camera, rotation and position, so gamepad, keyboard and character movement are smoothed too. Off: only mouse turns are followed, around the estimated orbit pivot. |
+| … and its movement (warp for movement) | On by default. Also follows the camera's position. Off: rotation only, and a third-person camera orbits the estimated pivot. In third-person games, turn it off to compare if the character judders while running (see [Limitations](#limitations)). |
+| … Field of view from the game (Streamline) | Uses the game's projection when the game uses Streamline; the manual field of view is greyed out then. Otherwise the manual value is used (default 90° horizontal). |
+| … Largest correction | The largest correction per frame; larger ones are clamped. |
+| … Use the game's depth / Third-person pivot | Uses the game's depth for parallax. A third-person camera orbits the character; the pivot distance is estimated from how the camera position changes, for mouse and gamepad turns alike. While the view follows the game's camera, the camera position already carries the orbit, and the pivot is only used for mouse turns beyond the newest frame. |
+| … Use Reflex markers for the frame's mouse position | When the game sends Reflex markers, uses the mouse position at the moment the frame read its input; otherwise assumes the input was read a set number of frames ago. |
+| Advanced → HUD and weapon → Keep the HUD in place | Master switch for HUD separation. *HUD-less picture from Streamline* and *Copy the picture before the HUD is drawn* choose which sources may be used. |
+| … HUD colour difference / HUD border / Largest HUD share of the screen | The HUD detection threshold, how many pixels the HUD mask grows by, and the largest share of the screen the HUD may cover. Above that share: if this HUD-less source separated the HUD correctly before, the screen shows a menu or another large UI and Frame Warp pauses; otherwise the picture is assumed to be wrong and the whole frame, HUD included, is warped. |
+| … Keep the first-person weapon in place | Marks near pixels (weapon, hands) as not warped, using the DLSS depth. Off by default; needs *Weapon depth* tuned per game. |
+| … Pause while … | When Frame Warp pauses by itself: while a mouse cursor is visible, while the game's camera does not turn with the mouse (menus with the game's own cursor), in frames without DLSS. |
+| Advanced → Debug → Show | Shows the pixels treated as HUD in magenta and the weapon mask in green. |
+
+`Reflex2Warp.ini` also has `PresentMode` (1 own presentation, 0 in the game's frames), `PresentFpsCap`, `PresentLowLatencyQueue`, `PresentQueuedFrames` (1–3), `LatencyReduction` (0–1), `FollowGameCamera`, `WarpMovement` (1/0), `SensitivityAuto` and `TraceKey` (default 121 = F10).
+
+## How it works
+
+In short:
+
+1. Reflex2Warp hooks the game's NGX (`_nvngx.dll`) and creates Latewarp (NGX feature 15) inside the game's own NGX context, on the same D3D12 device. It never initialises NGX itself, which is why `nvngx_latewarp.dll` has to sit next to `nvngx_dlss.dll`.
+2. At every game `Present` it captures the frame: the finished image or a HUD-less one, the HUD layer, a weapon mask, the depth and the camera from Streamline's constants.
+3. A presenter thread with its own high-priority D3D12 queue warps the newest finished frame to the target camera on every display refresh, and presents it in a transparent, click-through, topmost DirectComposition window over the game.
+4. Between game frames the target is the game's own camera one frame-delay ago, interpolated between frames the game has already computed. *Latency reduction* moves it towards the newest mouse input, which `reflex2warp_input.exe` reads with Raw Input.
+
+The details are in the commented source: [src/warp.cpp](src/warp.cpp) (capture, presenter and camera targets), [src/hud_capture.cpp](src/hud_capture.cpp) (how the HUD-less image is found), [src/hooks.cpp](src/hooks.cpp) (NGX, Streamline and Reflex hooks) and [src/overlay.cpp](src/overlay.cpp) (the presentation window).
+
+## Limitations
+
+- It corrects the **camera**. With own presentation both turning and movement are corrected (mouse, gamepad, keyboard); *In the game's frames* corrects mouse turns only. Objects and animations still update at the game's frame rate, and the edges of near objects show filled-in gaps while you move.
+- A third-person character moves with the camera, but the warp treats it as static scenery: between frames the character slides back a little and jumps forward when the next frame arrives (most visible when running sideways). Turning without running is not affected, since the character sits on the orbit pivot. Turn off *warp for movement* if this bothers you.
+- Gamepad and movement get no latency reduction. They follow the camera the game has already computed, which *Latency reduction* can extrapolate by at most one frame. Only the mouse can be aimed at the newest input.
+- D3D12 only. DLSS must be on and DLSS Frame Generation off.
+- Own presentation draws in a window on top of the game, so it may not work in exclusive fullscreen. Use borderless window mode.
+- When the game is uncapped and keeps the GPU fully busy, the presenter competes with it for the GPU and can miss refreshes: *late frames* rises and motion stutters. Reflex2Warp asks for the highest queue priority it can get, uses NVIDIA's low-latency queue hint and queues frames ahead, but the Windows GPU scheduler does not guarantee that the presenter gets in at once. If it still falls behind, set *Frames queued ahead* to 3 or run the game as administrator ("global realtime" GPU priority). The most reliable fix is to leave the GPU some headroom, for example with a frame-rate cap. The presenter runs Latewarp on every refresh, which costs GPU time and lowers an uncapped game's frame rate a little (roughly *takes* on the *presenter GPU work* line × the refresh rate).
+- HUD detection is not perfect: in some games the HUD turns with the image, or the image behind translucent panels does not. Check with **Advanced → Debug → Show**, or press F10 and read the log.
+- The weapon mask is a simple depth threshold that needs tuning per game.
+
+## Tested games
+
+| Game | Notes |
+|---|---|
+| Monster Hunter Wilds | RE Engine. The HUD-less picture is copied just before the game draws its HUD. Borderless window, `nvngx_latewarp.dll` 310.7.0. Tested on the Steam beta test build. |
+
+Tried it in another game? Please [open an issue](https://github.com/JeanueOW/reflex2warp/issues) with the results, even if it did not work.
+
+## Troubleshooting
+
+| The panel shows | Meaning |
+|---|---|
+| `creating Frame Warp failed: 0xBAD00004 feature not found` | NGX cannot find `nvngx_latewarp.dll`. Put it in the folder shown on the *DLSS folder* line and restart the game. |
+| `waiting for the game's first DLSS frame` | DLSS has not run yet. Make sure DLSS is on; *NGX hooked* should say yes. |
+| `DLSS Frame Generation is on` | Turn Frame Generation off. |
+| `mouse helper ... is not running` | `reflex2warp_input.exe` is not next to the add-on, or security software blocked it. |
+| `finding the native command list behind ReShade's proxy failed` | Wrong ReShade version. Install the latest ReShade with full add-on support. |
+| `Own presentation: not shown (...)` | The reason is in the parentheses. Messages like `the overlay cannot present the ... colour space` mean the overlay could not be created; switch *Presentation* to *In the game's frames* meanwhile. |
+| *game frames shown* is yellow and far below the game's frame rate | The overlay does not pick up new game frames in time, so the game looks like it is dropping frames. Please open an issue with the panel's *Status* and the `own presentation:` lines from `ReShade.log`. |
+| `between frames the view follows the mouse (no camera data for this frame)` | This frame could not be matched to the game's Streamline camera, so between frames only the mouse turns the view, and gamepad and movement are not warped. See `camera:` in the `capture:` lines of the log. |
+
+More is in `ReShade.log` in the game folder: search for `Reflex2Warp:`. Overlay creation, the Streamline tags the game sends, the HUD source and the F10 traces are all logged there.
+
+When you report a problem, please include the game, your GPU, driver and ReShade versions, the panel's *Status* section and the `Reflex2Warp:` lines from `ReShade.log`.
+
+## Building from source
+
+You need Visual Studio 2022 or its Build Tools with **Desktop development with C++** and **C++ CMake tools for Windows**, plus Git.
+
+```bat
+git clone https://github.com/JeanueOW/reflex2warp.git
+cd reflex2warp
+build.bat
+```
+
+The first build fetches MinHook and the NGX SDK headers (from NVIDIA's public Streamline repository) into `deps\`. The add-on and the mouse helper land in `bin\`; `build.bat <folder>` puts them in another folder, such as the game's.
+
+| Folder | Contents |
+|---|---|
+| `src/` | The add-on |
+| `input_helper/` | `reflex2warp_input.exe`, the Raw Input mouse helper |
+| `third_party/` | ReShade add-on API and Dear ImGui headers |
+| `tools/` | `check_shaders.cpp`: compiles the add-on's shaders and creates its root signatures and pipeline states on the local GPU |
+
+## Credits
+
+- [Warp Lab](https://github.com/chasmlol/reflex2-warp-lab) by chasmlol: the Latewarp integration and the findings on how the runtime works.
+- [Reshade-Asynchronous-Reprojection](https://github.com/xPoiler/Reshade-Asynchronous-Reprojection) by xPoiler: the ideas for capturing a HUD-less image and presenting from an overlay (ideas only, no code).
+- [ReShade](https://github.com/crosire/reshade) by crosire, [Dear ImGui](https://github.com/ocornut/imgui) and [MinHook](https://github.com/TsudaKageyu/minhook).
+
+## License
+
+[MIT](LICENSE). Third-party code keeps its own licence; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). No NVIDIA runtime files are included in this repository or its releases.
+
+Reflex2Warp is not affiliated with or endorsed by NVIDIA or Capcom. NVIDIA, GeForce RTX, DLSS and Reflex are trademarks of NVIDIA Corporation.

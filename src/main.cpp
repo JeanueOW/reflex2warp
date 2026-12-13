@@ -1,0 +1,418 @@
+// Reflex2Warp: NVIDIA Reflex 2 Frame Warp for DLSS games, as a ReShade add-on.
+// Single-player games only: the add-on hooks the game's NVIDIA libraries.
+#include "rs.h"
+#include "camera.h"
+#include "hooks.h"
+#include "hud_capture.h"
+#include "input_client.h"
+#include "settings.h"
+#include "warp.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+
+extern "C" __declspec(dllexport) const char* NAME = "Reflex2Warp";
+extern "C" __declspec(dllexport) const char* DESCRIPTION =
+    "NVIDIA Reflex 2 Frame Warp in D3D12 DLSS games: each game frame is warped to the newest camera and shown at the "
+    "display's refresh rate, with the HUD kept in place. Single-player games only.";
+
+namespace r2w {
+
+namespace {
+HMODULE g_module = nullptr;
+bool g_started = false;
+bool g_settings_dirty = false;
+int64_t g_settings_changed_qpc = 0;
+}  // namespace
+
+HMODULE self_module() { return g_module; }
+
+void logf(Log level, const char* fmt, ...) {
+    char text[1024];
+    const int prefix = std::snprintf(text, sizeof(text), "Reflex2Warp: ");
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(text + prefix, sizeof(text) - size_t(prefix), fmt, args);
+    va_end(args);
+    reshade::log::message(static_cast<reshade::log::level>(level), text);
+}
+
+namespace {
+
+void start() {
+    if (g_started) return;
+    g_started = true;
+    load_settings();
+    hooks::init();
+    if (!g_input.start()) logf(Log::warning, "mouse helper: %s", g_input.status());
+}
+
+// ----------------------------------------------------------------------------------------------------
+// Events
+// ----------------------------------------------------------------------------------------------------
+
+void on_init_swapchain(reshade::api::swapchain* swapchain, bool) {
+    if (!swapchain || swapchain->get_device()->get_api() != reshade::api::device_api::d3d12) return;
+    start();
+    hud::on_init_swapchain(swapchain);
+    g_warp.on_init_swapchain(swapchain);
+}
+
+void on_destroy_swapchain(reshade::api::swapchain* swapchain, bool) {
+    if (!swapchain || swapchain->get_device()->get_api() != reshade::api::device_api::d3d12) return;
+    hud::on_destroy_swapchain(swapchain);
+    g_warp.on_destroy_swapchain(swapchain);
+}
+
+void on_destroy_device(reshade::api::device* device) {
+    if (device && device->get_api() == reshade::api::device_api::d3d12) g_warp.on_destroy_device(device);
+}
+
+void on_init_command_list(reshade::api::command_list* cmd_list) { g_warp.on_init_command_list(cmd_list); }
+
+bool game_in_foreground() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
+void on_present(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, const reshade::api::rect*, const reshade::api::rect*,
+                uint32_t, const reshade::api::rect*) {
+    if (!swapchain || swapchain->get_device()->get_api() != reshade::api::device_api::d3d12) return;
+    start();
+    static bool trace_down = false;
+    const int vk = g_settings.trace_key;
+    const bool down = vk > 0 && vk < 256 && (GetAsyncKeyState(vk) & 0x8000) != 0;
+    if (down && !trace_down && game_in_foreground()) hud::request_trace();
+    trace_down = down;
+    hud::on_present(g_warp.present_count());
+    g_warp.on_present(queue, swapchain);
+}
+
+// After ReShade's effects and overlay: the own presentation captures the frame here.
+void on_reshade_present(reshade::api::effect_runtime* runtime) { g_warp.on_reshade_present(runtime); }
+
+// ----------------------------------------------------------------------------------------------------
+// Settings panel (ReShade overlay, Add-ons tab)
+// ----------------------------------------------------------------------------------------------------
+
+void changed(bool c) {
+    if (!c) return;
+    g_settings_dirty = true;
+    g_settings_changed_qpc = qpc_now();
+}
+
+const char* key_name(int vk) {
+    static char name[32];
+    if (vk >= VK_F1 && vk <= VK_F24) {
+        std::snprintf(name, sizeof(name), "F%d", vk - VK_F1 + 1);
+        return name;
+    }
+    std::snprintf(name, sizeof(name), "key 0x%02X", vk);
+    return name;
+}
+
+void yes_no(const char* label, bool ok, const char* yes = "yes", const char* no = "no") {
+    ImGui::Text("%s", label);
+    ImGui::SameLine();
+    ImGui::TextColored(ok ? ImVec4(0.4f, 0.9f, 0.4f, 1.0f) : ImVec4(1.0f, 0.55f, 0.3f, 1.0f), "%s", ok ? yes : no);
+}
+
+const ImVec4 kGood(0.4f, 0.9f, 0.4f, 1.0f), kWarn(1.0f, 0.55f, 0.3f, 1.0f);
+
+void draw_overlay(reshade::api::effect_runtime*) {
+    const WarpStatus st = g_warp.status();
+    const hooks::Info& info = hooks::g_info;
+    Settings& s = g_settings;
+
+    // The essentials: on/off, how frames are shown, smooth or low latency. Everything else is measured.
+    ImGui::TextColored(st.warping ? kGood : ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%s", st.state);
+    changed(ImGui::Checkbox("Frame Warp on", &s.enabled));
+    ImGui::SameLine();
+    ImGui::TextDisabled("(%s toggles)", key_name(s.toggle_key));
+    ImGui::TextWrapped("Single-player games only. Turn DLSS (super resolution) on and DLSS Frame Generation off. Borderless or windowed mode.");
+    {
+        const char* modes[] = {"In the game's frames (game frame rate)", "Own presentation (display refresh rate)"};
+        int mode = s.present_mode != 0 ? 1 : 0;
+        if (ImGui::Combo("Presentation", &mode, modes, 2, -1)) {
+            s.present_mode = mode;
+            changed(true);
+        }
+        if (s.present_mode) {
+            float percent = s.latency_reduction * 100.0f;
+            if (ImGui::SliderFloat("Latency reduction", &percent, 0.0f, 100.0f, percent < 0.5f ? "0%% (smoothest)" : "%.0f%%", 0)) {
+                s.latency_reduction = std::clamp(percent / 100.0f, 0.0f, 1.0f);
+                changed(true);
+            }
+            ImGui::TextWrapped("0%%: the camera moves smoothly at the display's rate with the game's own delay; the warp only fills in the motion "
+                               "between the game's frames (small warps, few artefacts). 100%%: aimed at the newest mouse position like Reflex 2 "
+                               "(lowest latency, but at low frame rates the warps get large and the screen edges and the HUD stretch).");
+        }
+    }
+
+    if (ImGui::CollapsingHeader("Status", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (st.overlay_mode) {
+            ImGui::Text("Game %.0f fps, presented %.0f fps", st.game_fps, st.presented_fps);
+            if (st.overlay_shown) {
+                // The presenter moves on to each finished game frame (at most one per refresh).
+                const bool few = st.shown_fps < 0.7f * std::min(st.game_fps, st.presented_fps);
+                ImGui::SameLine();
+                ImGui::TextColored(few ? kWarn : kGood, "  game frames shown %.0f/s", st.shown_fps);
+                ImGui::SameLine();
+                ImGui::TextColored(st.late_share > 0.05f ? kWarn : kGood, "  late frames %.0f%%", st.late_share * 100.0f);
+                ImGui::SameLine();
+                ImGui::TextDisabled("  (frame delay %.0f ms, the presenter aims %.0f ms back)", st.show_delay_ms, st.aim_delay_ms);
+            }
+            if (st.overlay_shown && st.gpu_work_ms > 0.0f)
+                ImGui::TextDisabled("  presenter GPU work: starts %.1f ms after it is submitted (90%%: %.1f ms), takes %.2f ms; %d frame%s queued ahead",
+                                    st.gpu_wait_ms, st.gpu_wait_hi_ms, st.gpu_work_ms, st.queued_frames, st.queued_frames == 1 ? "" : "s");
+            if (st.late_share > 0.05f && st.overlay_shown)
+                ImGui::TextWrapped("Many late frames: the GPU is fully busy with the game. More frames queued ahead (Advanced > Presentation), "
+                                   "running the game as administrator (realtime GPU priority), or a frame cap a little below what the game "
+                                   "reaches lets the presenter keep up.");
+        }
+        {
+            const int follow = camera::follows_mouse();
+            ImGui::Text("Game camera:");
+            ImGui::SameLine();
+            if (follow < 0)
+                ImGui::TextDisabled("no Streamline camera data (sensitivity and field of view come from the Advanced settings)");
+            else
+                ImGui::TextColored(follow ? kGood : kWarn, "%s",
+                                   follow ? "turns with the mouse or gamepad" : "does not turn with the mouse (menu): Frame Warp pauses");
+            if (st.overlay_mode && st.overlay_shown && st.turn_source) {
+                const char* sources[] = {"", "the mouse (no camera data for this frame)",
+                                         s.warp_movement ? "the game's camera (turning and movement)" : "the game's camera (turning)",
+                                         "the game's camera, and the mouse past it"};
+                ImGui::SameLine();
+                ImGui::TextDisabled("  (between frames the view follows %s)", sources[std::clamp(st.turn_source, 0, 3)]);
+            }
+        }
+        ImGui::Text("Sensitivity: %.4f deg per count horizontally, %.4f vertically%s", std::fabs(st.sens_yaw), std::fabs(st.sens_pitch),
+                    st.sens_pitch > 0.0f ? " (inverted)" : "");
+        ImGui::SameLine();
+        ImGui::TextDisabled("(%s)", st.sens_source);
+        ImGui::Text("Field of view: %.1f deg vertically%s", st.vfov_deg, st.camera_match && s.auto_fov ? " (from the game)" : " (Advanced settings)");
+        {
+            const char* sources[] = {"none (the warp turns around the camera only)", "the game's (Streamline)", "the game's (from DLSS)"};
+            const int ds = std::clamp(int(st.depth_source), 0, 2);
+            ImGui::Text("Depth: %s", sources[ds]);
+            if (st.pivot > 0.0f) {
+                ImGui::SameLine();
+                ImGui::Text("  third-person pivot %.2f units ahead", st.pivot);
+            }
+        }
+        ImGui::Text("HUD: %s", st.hud_source == HudSource::none ? "not kept in place (no HUD-less picture)" : hud_source_name(st.hud_source));
+        if (st.hud_source == HudSource::streamline) {
+            ImGui::SameLine();
+            ImGui::TextDisabled(st.hud_stale ? "(tagged long ago)" : st.hud_match == 2 ? "(this frame's)" : "(newest)");
+        }
+        if (st.hud_coverage >= 0.0f) {
+            ImGui::SameLine();
+            const bool good = st.hud_trusted && !st.big_ui;
+            ImGui::TextColored(good ? kGood : kWarn, " %.1f%% of the screen%s", st.hud_coverage * 100.0f,
+                               st.big_ui ? ": a menu or another large UI, Frame Warp pauses" : st.hud_trusted ? "" : ": too much, not used");
+        }
+        if (ms_since(info.fg_qpc.load()) < 2000.0)
+            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "DLSS Frame Generation is on: Frame Warp pauses. Turn it off in the game.");
+    }
+
+    if (!ImGui::CollapsingHeader("Advanced", 0)) {
+        if (g_settings_dirty && ms_since(g_settings_changed_qpc) > 500.0) {
+            save_settings();
+            g_settings_dirty = false;
+        }
+        return;
+    }
+    ImGui::Indent();
+
+    if (ImGui::CollapsingHeader("Details", 0)) {
+        ImGui::Text("Frame Warp feature: %s", st.latewarp);
+        yes_no("nvngx_latewarp.dll loaded by the game:", st.latewarp_dll_loaded);
+        const wchar_t* folder = hooks::dlss_folder();
+        if (folder && *folder) {
+            char narrow[520];
+            WideCharToMultiByte(CP_UTF8, 0, folder, -1, narrow, sizeof(narrow), nullptr, nullptr);
+            ImGui::TextWrapped("DLSS folder (nvngx_latewarp.dll goes here): %s", narrow);
+        } else {
+            ImGui::TextWrapped("DLSS folder: nvngx_dlss.dll is not loaded yet.");
+        }
+        yes_no("NGX hooked:", info.ngx_hooked.load());
+        ImGui::SameLine();
+        ImGui::Text("  DLSS evaluations: %llu (last %.0f ms ago)", static_cast<unsigned long long>(info.dlss_calls.load()),
+                    std::min(ms_since(info.dlss_qpc.load()), 99999.0));
+        yes_no("Reflex markers:", info.marker_hooked.load() && info.marker_calls.load() > 0, "received", "none");
+        ImGui::SameLine();
+        ImGui::Text("  reference from markers this frame: %s", st.reference_from_markers ? "yes" : "no");
+        yes_no("Streamline:", info.sl_hooked.load() && info.sl_constants_calls.load() > 0, "camera constants received", "no constants");
+        yes_no("Mouse helper:", g_input.alive(), g_input.status(), g_input.status());
+        ImGui::Text("Frame %ux%u, camera pitch %.1f deg, camera data: %s", st.width, st.height, st.pitch_deg,
+                    st.camera_match == 2 ? "this frame's" : st.camera_match == 1 ? "newest" : "none");
+        ImGui::Text("Depth: %s", st.depth_match == 2 ? "this frame's Streamline tag" : st.depth_match == 1 ? "newest Streamline tag" : "no Streamline tag");
+        {
+            int samples = 0;
+            const float estimate = camera::pivot_estimate(&samples);
+            ImGui::Text("Third-person pivot estimate: %.2f units (%d turns measured)", estimate, samples);
+            const camera::Sensitivity m = camera::measured();
+            ImGui::Text("Measured sensitivity: horizontal %.5f (%d stretches), vertical %.5f (%d)", m.yaw, m.yaw_samples, m.pitch, m.pitch_samples);
+        }
+        if (st.overlay_mode) {
+            yes_no("Own presentation:", st.overlay_shown, "shown", "not shown");
+            ImGui::SameLine();
+            ImGui::TextWrapped("(%s)", st.overlay);
+            ImGui::TextWrapped("Presenter queue: %s; %llu frames shown", st.queue, static_cast<unsigned long long>(st.presented));
+        }
+        const hud::Status hs = hud::status();
+        ImGui::Text("HUD copies: back buffer %llu, final texture %llu, before compute %llu, dropped %llu; Streamline HUD-less tags %llu",
+                    static_cast<unsigned long long>(hs.captures_backbuffer), static_cast<unsigned long long>(hs.captures_final),
+                    static_cast<unsigned long long>(hs.captures_compute), static_cast<unsigned long long>(hs.invalidated),
+                    static_cast<unsigned long long>(info.sl_tag_calls.load()));
+        ImGui::Text("Frames warped: %llu, recording %.2f ms, %s device", static_cast<unsigned long long>(st.frames_warped), st.record_ms,
+                    st.proxy_device ? "ReShade proxy" : "native");
+    }
+
+    if (ImGui::CollapsingHeader("Presentation", 0)) {
+        changed(ImGui::SliderInt("Presented frames per second", &s.present_fps_cap, 0, 500, s.present_fps_cap ? "%d fps" : "display refresh", 0));
+        changed(ImGui::Checkbox("Tell the NVIDIA driver the presenter runs outside the game's frames (out-of-band queue)", &s.out_of_band_queue));
+        ImGui::TextDisabled("(takes effect when the presenter starts again: switch the presentation off and on)");
+        changed(ImGui::Checkbox("NVIDIA low-latency queue for the presenter (driver hint)", &s.present_low_latency_queue));
+        if (ImGui::SliderInt("Frames queued ahead", &s.present_queued_frames, 1, 3, "%d", 0)) {
+            s.present_queued_frames = std::clamp(s.present_queued_frames, 1, 3);
+            changed(true);
+        }
+        ImGui::TextDisabled("(1: lowest latency. 2-3: the presenter keeps up with the display when the game keeps the GPU busy; each one\n"
+                            "shows the game's new frames one refresh later. Both take effect at once.)");
+    }
+
+    if (ImGui::CollapsingHeader("Camera", 0)) {
+        changed(ImGui::Checkbox("Measure the sensitivity from the game's camera", &s.sens_auto));
+        if (s.sens_auto) {
+            ImGui::TextWrapped("Measured while you turn the camera with the mouse (Streamline camera data and Reflex markers), and kept for the "
+                               "next start. Nothing to set.");
+        } else {
+            changed(ImGui::DragFloat("Yaw degrees per mouse count", &s.sens_yaw, 0.0001f, 0.0001f, 1.0f, "%.5f", 0));
+            changed(ImGui::DragFloat("Pitch degrees per mouse count", &s.sens_pitch, 0.0001f, 0.0001f, 1.0f, "%.5f", 0));
+            changed(ImGui::Checkbox("Inverted mouse Y", &s.invert_y));
+            if (ImGui::Button(st.calibrating ? "Finish calibration" : "Calibrate (360 degree turn)")) g_warp.toggle_calibration();
+            ImGui::SameLine();
+            ImGui::TextDisabled("(or %s)", key_name(s.calibrate_key));
+            if (st.calibrating) {
+                ImGui::SameLine();
+                ImGui::Text("%lld counts so far", static_cast<long long>(st.calibration_counts));
+            }
+            if (st.calibration_result[0]) ImGui::TextWrapped("%s", st.calibration_result);
+        }
+        changed(ImGui::Checkbox("Between frames, follow the game's camera (gamepad, keys, movement)", &s.follow_game_camera));
+        if (!s.follow_game_camera) ImGui::TextDisabled("(off: the view turns with the mouse only, around the estimated pivot)");
+        ImGui::BeginDisabled(!s.follow_game_camera);
+        changed(ImGui::Checkbox("  ...and its movement (warp for movement)", &s.warp_movement));
+        ImGui::EndDisabled();
+        if (s.follow_game_camera && !s.warp_movement)
+            ImGui::TextDisabled("(off: turning only; a third-person camera orbits the estimated pivot)");
+        changed(ImGui::Checkbox("Field of view from the game (Streamline)", &s.auto_fov));
+        ImGui::BeginDisabled(s.auto_fov && st.camera_match);
+        changed(ImGui::SliderFloat("Field of view", &s.fov, 30.0f, 150.0f, "%.1f deg", 0));
+        changed(ImGui::Checkbox("Field of view is horizontal", &s.fov_horizontal));
+        ImGui::EndDisabled();
+        if (s.auto_fov && st.camera_match) ImGui::TextDisabled("(the game's field of view is used: %.1f deg vertically)", st.vfov_deg);
+        changed(ImGui::SliderFloat("Largest correction", &s.max_angle, 1.0f, 45.0f, "%.0f deg", 0));
+        changed(ImGui::Checkbox("Use the game's depth (parallax, needs Streamline)", &s.use_depth));
+        {
+            const char* pivots[] = {"Estimated from the game's camera", "Off: turn around the camera (first person)", "Manual distance"};
+            changed(ImGui::Combo("Third-person pivot", &s.pivot_mode, pivots, 3, -1));
+            if (s.pivot_mode == 2)
+                changed(ImGui::DragFloat("Pivot distance (game units)", &s.pivot_distance, 0.01f, 0.0f, 1000.0f, "%.2f", 0));
+            int samples = 0;
+            const float estimate = camera::pivot_estimate(&samples);
+            ImGui::TextDisabled("Estimate from the game's camera: %.2f units (%d turns measured)", estimate, samples);
+            ImGui::TextWrapped("A third-person camera turns around the character: with the game's depth the character stays in place while "
+                               "the background turns.");
+        }
+        changed(ImGui::Checkbox("Use Reflex markers for the frame's mouse position", &s.use_markers));
+        changed(ImGui::SliderInt("Otherwise: input read this many frames ago", &s.presents_ago, 0, 4, "%d", 0));
+    }
+
+    if (ImGui::CollapsingHeader("HUD and weapon", 0)) {
+        changed(ImGui::Checkbox("Keep the HUD in place", &s.hud_enable));
+        ImGui::BeginDisabled(!s.hud_enable);
+        changed(ImGui::Checkbox("HUD-less picture from Streamline", &s.hud_streamline));
+        changed(ImGui::Checkbox("Copy the picture before the HUD is drawn", &s.hud_patterns));
+        changed(ImGui::SliderFloat("HUD colour difference", &s.hud_threshold, 0.005f, 0.2f, "%.3f", 0));
+        changed(ImGui::SliderInt("HUD border (pixels)", &s.hud_dilate, 0, 4, "%d", 0));
+        changed(ImGui::SliderFloat("Largest HUD share of the screen", &s.hud_max_coverage, 0.05f, 1.0f, "%.2f", 0));
+        ImGui::EndDisabled();
+        changed(ImGui::Checkbox("Keep the first-person weapon in place (depth from DLSS)", &s.weapon_mask));
+        ImGui::BeginDisabled(!s.weapon_mask);
+        changed(ImGui::SliderFloat("Weapon depth", &s.weapon_depth, 0.001f, 1.0f, "%.3f", 0));
+        ImGui::EndDisabled();
+        changed(ImGui::Checkbox("Pause while a mouse cursor is visible", &s.skip_when_cursor));
+        changed(ImGui::Checkbox("Pause while the game's camera does not turn with the mouse (menus with the game's own cursor)",
+                                &s.skip_when_camera_still));
+        changed(ImGui::Checkbox("Pause in frames without DLSS", &s.skip_when_no_dlss));
+    }
+
+    if (ImGui::CollapsingHeader("Debug", 0)) {
+        const char* views[] = {"Off", "Tint the HUD (magenta)", "Tint the weapon mask (green)"};
+        ImGui::Combo("Show", &s.debug_view, views, 3, -1);
+        ImGui::SliderFloat("Test turn", &s.test_yaw, -10.0f, 10.0f, "%.1f deg", 0);
+        ImGui::TextWrapped("The test turn is added to every frame (also while the overlay is open) to check the warp and the HUD handling. "
+                           "It is not saved.");
+        const hud::Status hs = hud::status();
+        if (ImGui::Button("Trace two frames to ReShade.log")) hud::request_trace();
+        ImGui::SameLine();
+        if (hs.tracing)
+            ImGui::Text("tracing...");
+        else if (hs.trace_lines)
+            ImGui::Text("last trace: %llu lines", static_cast<unsigned long long>(hs.trace_lines));
+        else
+            ImGui::TextDisabled("(or %s in the game)", key_name(s.trace_key));
+        ImGui::TextWrapped("The trace lists what the game does with screen-sized textures (draws, compute, copies), to find where its HUD "
+                           "is drawn when the HUD is not kept in place.");
+    }
+    ImGui::Unindent();
+
+    if (g_settings_dirty && ms_since(g_settings_changed_qpc) > 500.0) {
+        save_settings();
+        g_settings_dirty = false;
+    }
+}
+
+}  // namespace
+}  // namespace r2w
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
+    using namespace r2w;
+    switch (reason) {
+        case DLL_PROCESS_ATTACH:
+            g_module = module;
+            if (!reshade::register_addon(module)) return FALSE;
+            reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
+            reshade::register_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
+            reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
+            reshade::register_event<reshade::addon_event::init_command_list>(on_init_command_list);
+            reshade::register_event<reshade::addon_event::present>(on_present);
+            reshade::register_event<reshade::addon_event::reshade_present>(on_reshade_present);
+            hud::register_events();
+            reshade::register_overlay(nullptr, &draw_overlay);
+            break;
+        case DLL_PROCESS_DETACH:
+            if (reserved) break;  // the process is ending
+            reshade::unregister_overlay(nullptr, &draw_overlay);
+            hud::unregister_events();
+            reshade::unregister_event<reshade::addon_event::reshade_present>(on_reshade_present);
+            reshade::unregister_event<reshade::addon_event::present>(on_present);
+            reshade::unregister_event<reshade::addon_event::init_command_list>(on_init_command_list);
+            reshade::unregister_event<reshade::addon_event::destroy_device>(on_destroy_device);
+            reshade::unregister_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
+            reshade::unregister_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
+            reshade::unregister_addon(module);
+            hooks::shutdown();
+            g_input.stop();
+            break;
+        default:
+            break;
+    }
+    return TRUE;
+}
