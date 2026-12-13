@@ -668,10 +668,10 @@ void update_dlss_folder() {
     if (!g_dlss_folder.empty()) return;
     HMODULE m = GetModuleHandleW(L"nvngx_dlss.dll");
     if (!m) return;
-    wchar_t path[MAX_PATH * 2];
-    const DWORD n = GetModuleFileNameW(m, path, MAX_PATH * 2);
-    std::wstring p(path, n);
-    g_dlss_folder = p.substr(0, p.find_last_of(L"\\/"));
+    // Where the file really is (a mod loader may list it elsewhere, see module_folder), without the last backslash.
+    std::wstring folder = module_folder(m);
+    if (!folder.empty()) folder.pop_back();
+    g_dlss_folder = folder;
 }
 
 }  // namespace

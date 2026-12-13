@@ -42,13 +42,23 @@ bool InputClient::start() {
         if (p) CloseHandle(p);
     }
 
-    wchar_t path[MAX_PATH * 2];
-    const DWORD n = GetModuleFileNameW(self_module(), path, MAX_PATH * 2);
-    std::wstring exe(path, n);
-    exe = exe.substr(0, exe.find_last_of(L"\\/") + 1) + L"reflex2warp_input.exe";
-    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    // Next to the add-on: where its file really is, where the Windows loader lists it (a mod loader may point that at
+    // a copy elsewhere, see module_folder), or else in the game's folder.
+    const HMODULE self = self_module();
+    const std::wstring folders[] = {module_folder(self), listed_module_folder(self), module_folder(nullptr)};
+    std::wstring exe, searched;
+    for (const std::wstring& folder : folders) {
+        if (folder.empty()) continue;
+        const std::wstring candidate = folder + L"reflex2warp_input.exe";
+        if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            exe = candidate;
+            break;
+        }
+        if (searched.find(folder) == std::wstring::npos) searched += (searched.empty() ? L"" : L", ") + folder;
+    }
+    if (exe.empty()) {
         status_ = "reflex2warp_input.exe is missing (put it next to reflex2warp.addon64)";
-        logf(Log::error, "%s", status_);
+        logf(Log::error, "%s; looked in %s", status_, utf8(searched).c_str());
         return false;
     }
     std::wstring cmd = L"\"" + exe + L"\" " + std::to_wstring(GetCurrentProcessId());
@@ -56,14 +66,15 @@ bool InputClient::start() {
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        const DWORD error = GetLastError();
         status_ = "could not start reflex2warp_input.exe";
-        logf(Log::error, "CreateProcess(reflex2warp_input.exe) failed: %lu", GetLastError());
+        logf(Log::error, "CreateProcess(%s) failed: %lu", utf8(exe).c_str(), error);
         return false;
     }
     CloseHandle(pi.hThread);
     process_ = pi.hProcess;
     status_ = "starting";
-    logf(Log::info, "mouse helper started (pid %lu)", pi.dwProcessId);
+    logf(Log::info, "mouse helper started (pid %lu): %s", pi.dwProcessId, utf8(exe).c_str());
     return true;
 }
 

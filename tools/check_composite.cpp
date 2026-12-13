@@ -306,8 +306,28 @@ static int check_game_view() {
     return 0;
 }
 
+// Without a mod loader rewriting the listed paths, the folder of a module's mapped file (a device path turned back
+// into a drive path) is the one the Windows loader lists.
+static int check_module_folders() {
+    using namespace r2w;
+    const auto same = [](const std::wstring& a, const std::wstring& b) {
+        return CompareStringOrdinal(a.c_str(), int(a.size()), b.c_str(), int(b.size()), TRUE) == CSTR_EQUAL;
+    };
+    const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    REQUIRE(kernel);
+    const std::wstring exe = module_folder(nullptr), system = module_folder(kernel);
+    REQUIRE(exe.size() > 3 && exe[1] == L':' && exe.back() == L'\\');
+    REQUIRE(same(exe, listed_module_folder(nullptr)));
+    REQUIRE(same(system, listed_module_folder(kernel)));
+    REQUIRE(path_folder(L"C:\\a\\b.dll") == L"C:\\a\\" && path_folder(L"b.dll").empty());
+    REQUIRE(utf8(L"\u9b3c\u6b66\u8005") == "\xe9\xac\xbc\xe6\xad\xa6\xe8\x80\x85");
+    std::printf("Module folders OK: %s, %s\n", utf8(exe).c_str(), utf8(system).c_str());
+    return 0;
+}
+
 int main() {
     using namespace r2w;
+    REQUIRE(check_module_folders() == 0);
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<ID3D12Device> device;

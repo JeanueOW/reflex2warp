@@ -7,7 +7,7 @@ English | [简体中文](README.zh-CN.md)
 Reflex2Warp brings Frame Warp (NVIDIA's Latewarp runtime, the technology behind Reflex 2) to D3D12 games that use DLSS but never shipped with it. Instead of showing each game frame once, the add-on captures it and keeps re-warping it to the latest camera at your display's refresh rate. With the game capped at 30 fps, turning and moving still look as smooth as your monitor allows, whether you play with a mouse, a gamepad or the keyboard. When the HUD can be told apart from the 3D image, the HUD stays in place while the world turns. It also works on top of DLSS Frame Generation, including multi frame generation: every picture Frame Generation shows is warped as well.
 
 > [!IMPORTANT]
-> **Experimental.** The goal is to work in every D3D12 game with DLSS, but so far Reflex2Warp has only been tested in **Monster Hunter Wilds: Ascendance Beta test** (not the regular release of Monster Hunter Wilds). Results from other games, good or bad, are very welcome: please [open an issue](https://github.com/JeanueOW/reflex2warp/issues).
+> **Experimental.** The goal is to work in every D3D12 game with DLSS, but so far Reflex2Warp has only been tested in **Monster Hunter Wilds: Ascendance Beta test** (not the regular release of Monster Hunter Wilds) and **Onimusha: Way of the Sword**. Results from other games, good or bad, are very welcome: please [open an issue](https://github.com/JeanueOW/reflex2warp/issues).
 
 > [!WARNING]
 > **Single-player and offline games only.** The add-on hooks the game's NVIDIA libraries (NGX, Streamline, NvAPI). In online games with anti-cheat this can get your account banned.
@@ -118,6 +118,7 @@ The details are in the commented source: [src/warp.cpp](src/warp.cpp) (capture, 
 | Game | Notes |
 |---|---|
 | Monster Hunter Wilds: Ascendance Beta test | RE Engine. The HUD-less picture is copied just before the game draws its HUD. Borderless window, `nvngx_latewarp.dll` 310.7.0. Tested with DLSS Frame Generation off and on (2x up to 6x). Not tested in the regular release of Monster Hunter Wilds. |
+| Onimusha: Way of the Sword | RE Engine, with REFramework installed: REFramework lists the game's DLLs in its `_storage_` copies, and since v0.4.1 Reflex2Warp finds its mouse helper and settings next to its real file. The HUD-less picture is copied just before the game draws its HUD. HDR output (RenoDX) works, `nvngx_latewarp.dll` 310.7.0. |
 
 Tried it in another game? Please [open an issue](https://github.com/JeanueOW/reflex2warp/issues) with the results, even if it did not work.
 
@@ -129,7 +130,7 @@ Tried it in another game? Please [open an issue](https://github.com/JeanueOW/ref
 | `waiting for the game's first DLSS frame` | DLSS has not run yet. Make sure DLSS is on; *NGX hooked* should say yes. |
 | `DLSS Frame Generation is on: Frame Warp pauses` | *Warp with DLSS Frame Generation on* is off under **Advanced → Frame generation and artefacts**. Turn it on, or turn Frame Generation off. |
 | `DLSS Frame Generation: waiting for stable frame markers` | Frame Generation is on, but its presents cannot be grouped by the game's Reflex markers yet. This usually settles within a few seconds; if it stays, please open an issue with the `frame generation:` lines from `ReShade.log`. |
-| `mouse helper ... is not running` | `reflex2warp_input.exe` is not next to the add-on, or security software blocked it. |
+| `mouse helper ... is not running` | `reflex2warp_input.exe` is not next to the add-on, or security software blocked it. `ReShade.log` names the folders that were searched. With REFramework (RE Engine games), Windows lists the game's DLLs in its `_storage_` copies; Reflex2Warp looks next to the add-on's real file, so keep both files in the game's folder. |
 | `finding the native command list behind ReShade's proxy failed` | Wrong ReShade version. Install the latest ReShade with full add-on support. |
 | `Own presentation: not shown (...)` | The reason is in the parentheses. Messages like `the overlay cannot present the ... colour space` mean the overlay could not be created; switch *Presentation* to *In the game's frames* meanwhile. |
 | *distinct pictures shown* is yellow and far below the game's frame rate (with Frame Generation: the rate including it) | The overlay does not pick up new game frames in time, so the game looks like it is dropping frames. Please open an issue with the panel's *Status* and the `own presentation:` lines from `ReShade.log`. |

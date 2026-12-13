@@ -12,7 +12,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 深度和第三人称的环绕中心也来自游戏（这些都需要游戏走 Streamline，做了 DLSS 帧生成的游戏基本都是）。
 
 > [!IMPORTANT]
-> **实验性项目。** 目标是支持所有 D3D12 + DLSS 游戏，但目前只在 **Monster Hunter Wilds: Ascendance Beta test**（怪物猎人荒野：凌越 测试版，不是普通版的怪物猎人荒野）里测试过。欢迎反馈其他游戏的结果（能用不能用都行），请[提 issue](https://github.com/JeanueOW/reflex2warp/issues)。
+> **实验性项目。** 目标是支持所有 D3D12 + DLSS 游戏，但目前只在 **Monster Hunter Wilds: Ascendance Beta test**（怪物猎人荒野：凌越 测试版，不是普通版的怪物猎人荒野）和 **Onimusha: Way of the Sword**（鬼武者）里测试过。欢迎反馈其他游戏的结果（能用不能用都行），请[提 issue](https://github.com/JeanueOW/reflex2warp/issues)。
 
 > [!WARNING]
 > **只用于单机/离线游戏。** 插件会挂钩游戏的 NVIDIA 库（NGX、Streamline、NvAPI），在有反作弊的联网游戏里可能导致封号。
@@ -162,6 +162,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | 游戏 | 说明 |
 |---|---|
 | Monster Hunter Wilds: Ascendance Beta test（怪物猎人荒野：凌越 测试版） | RE 引擎。无 HUD 画面在游戏开始画 HUD 之前拷下。无边框窗口，`nvngx_latewarp.dll` 310.7.0。帧生成关和开（2x 到 6x）都测过。没有在普通版的怪物猎人荒野上测试过。 |
+| Onimusha: Way of the Sword（鬼武者） | RE 引擎，装了 REFramework：它会把游戏的 DLL 记成 `_storage_` 里的副本，从 v0.4.1 起插件到自己真正所在的目录找鼠标辅助程序和设置。无 HUD 画面在游戏开始画 HUD 之前拷下。HDR 输出（RenoDX）正常，`nvngx_latewarp.dll` 310.7.0。 |
 
 在别的游戏里试过？欢迎[提 issue](https://github.com/JeanueOW/reflex2warp/issues) 说一下结果，不能用也请说。
 
@@ -173,7 +174,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | `waiting for the game's first DLSS frame` | 还没看到 DLSS 运行：确认 DLSS 已开；NGX hooked 应为 yes |
 | `DLSS Frame Generation is on: Frame Warp pauses` | Advanced → Frame generation and artefacts 里的 Warp with DLSS Frame Generation on 关着：打开它，或者关掉帧生成 |
 | `DLSS Frame Generation: waiting for stable frame markers` | 帧生成开着，但还没法按游戏的 Reflex 标记把它的 Present 分组；一般几秒内就会稳定。一直这样的话请提 issue，附上 `ReShade.log` 里 `frame generation:` 开头的行 |
-| `mouse helper ... is not running` | `reflex2warp_input.exe` 不在插件旁边，或被安全软件拦了 |
+| `mouse helper ... is not running` | `reflex2warp_input.exe` 不在插件旁边，或被安全软件拦了；`ReShade.log` 里写着找过哪些目录。装了 REFramework 的游戏（RE 引擎）里，Windows 会把游戏的 DLL 记成 `_storage_` 里的副本，插件会到自己真正所在的目录去找，所以两个文件都放在游戏目录就行 |
 | `finding the native command list behind ReShade's proxy failed` | ReShade 版本不对，换最新的完整插件版 |
 | `Own presentation: not shown (...)` | 括号里是原因；`the overlay cannot present the ... colour space` 之类说明覆盖层建不起来，可以先切回 In the game's frames |
 | `distinct pictures shown` 是黄色、远低于游戏帧率（开帧生成时是含帧生成的帧率） | 覆盖层没能及时换上游戏的新帧，画面会像游戏本身掉帧；请提 issue，附上面板 Status 和 `ReShade.log` 里 `own presentation:` 的行 |

@@ -58,14 +58,13 @@ void each(Settings& s, F&& f) {
     f("NearExclusion", s.near_exclude);
 }
 
-// Reflex2Warp.ini next to the add-on (the game's folder).
-std::wstring ini_path() {
-    wchar_t path[MAX_PATH * 2] = {};
-    const DWORD n = GetModuleFileNameW(self_module(), path, MAX_PATH * 2);
-    std::wstring p(path, n);
-    const size_t slash = p.find_last_of(L"\\/");
-    return (slash == std::wstring::npos ? std::wstring() : p.substr(0, slash + 1)) + L"Reflex2Warp.ini";
+// Reflex2Warp.ini next to the add-on's file (the game's folder; see module_folder).
+const std::wstring& ini_path() {
+    static const std::wstring path = module_folder(self_module()) + L"Reflex2Warp.ini";
+    return path;
 }
+
+bool exists(const std::wstring& path) { return GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 void parse(const char* text, bool& v) { v = std::atoi(text) != 0; }
 void parse(const char* text, int& v) { v = std::atoi(text); }
@@ -77,8 +76,13 @@ void format(char* out, size_t n, float v) { std::snprintf(out, n, "%.6g", double
 }  // namespace
 
 void load_settings() {
-    const std::wstring path = ini_path();
-    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    std::wstring path = ini_path();
+    // Earlier versions saved it in the folder the Windows loader lists for the add-on, which a mod loader may have
+    // pointed elsewhere (REFramework's "_storage_"): read that one and save it next to the add-on.
+    const std::wstring listed = listed_module_folder(self_module());
+    const bool moved = !exists(path) && !listed.empty() && exists(listed + L"Reflex2Warp.ini");
+    if (moved) path = listed + L"Reflex2Warp.ini";
+    if (exists(path)) {
         each(g_settings, [&](const char* key, auto& value) {
             wchar_t wkey[64], wtext[64];
             MultiByteToWideChar(CP_UTF8, 0, key, -1, wkey, 64);
@@ -87,6 +91,10 @@ void load_settings() {
             WideCharToMultiByte(CP_UTF8, 0, wtext, -1, text, sizeof(text), nullptr, nullptr);
             parse(text, value);
         });
+        if (moved) {
+            save_settings();
+            logf(Log::info, "settings: read %s, saved to %s from now on", utf8(path).c_str(), utf8(ini_path()).c_str());
+        }
         return;
     }
     // Earlier versions kept the settings in ReShade.ini.
