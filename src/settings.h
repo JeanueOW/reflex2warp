@@ -23,7 +23,7 @@ struct Settings {
     // Own presentation: frames handed to the GPU ahead of the display (1-3). More absorb the GPU getting to the
     // presenter late while the game keeps it busy; each one shows the game's new frames one refresh later.
     int present_queued_frames = 2;
-    // Own presentation: while the mouse rests, turns between the game's frames follow the game's own camera
+    // Both presentation modes: while the mouse rests, turns follow the game's own camera
     // (Streamline constants): a gamepad, keys, or the game turning the camera itself.
     bool follow_game_camera = true;
     // ...its position too (warp for movement). Off: turning only, a third-person camera orbiting the estimated pivot.

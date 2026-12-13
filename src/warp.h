@@ -84,7 +84,7 @@ struct WarpStatus {
     char queue[256] = "";           // the presenter's GPU queue (priority, NVIDIA hints)
     float game_fps = 0.0f, picture_fps = 0.0f, presented_fps = 0.0f;
     float shown_fps = 0.0f;         // distinct pictures the presenter moved on to per second
-    int turn_source = 0;            // what turns the picture between the game's frames: 1 the mouse, 2 the game's camera
+    int turn_source = 0;            // last warp: 1 mouse, 2 game camera, 3 both
     bool movement_warped = false;   // ...and moves it with the camera's position (else it turns around the pivot)
     float late_share = 0.0f;        // share of the presenter's frames that came later than one refresh (last second)
     float show_delay_ms = 0.0f;     // input of a game frame to the presenter showing it (smoothed)

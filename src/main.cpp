@@ -122,12 +122,42 @@ void yes_no(const char* label, bool ok, const char* yes = "yes", const char* no 
 
 const ImVec4 kGood(0.4f, 0.9f, 0.4f, 1.0f), kWarn(1.0f, 0.55f, 0.3f, 1.0f);
 
+void draw_third_person_settings(Settings& s) {
+    ImGui::SeparatorText("Third-person games");
+    const bool movement = s.follow_game_camera && s.warp_movement;
+    ImGui::BeginDisabled(!movement);
+    changed(ImGui::Checkbox("Smooth background motion as you move", &s.warp_movement_third_person));
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Enable this in third-person games to smooth the scenery as you walk, run or strafe.\n"
+                          "With it off, Frame Warp only follows camera turns in third person.");
+
+    const bool moving = movement && s.warp_movement_third_person;
+    ImGui::Indent();
+    ImGui::BeginDisabled(!moving || !s.use_depth || s.weapon_mask);
+    changed(ImGui::Checkbox("Reduce character ghosting", &s.protect_character));
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Keep your character steady while the background moves.\n"
+                          "This helps reduce sliding and double images, especially when moving sideways.");
+    ImGui::Unindent();
+
+    if (!s.follow_game_camera)
+        ImGui::TextWrapped("Camera following is off in Advanced > Camera.");
+    else if (!s.warp_movement)
+        ImGui::TextWrapped("Warp for movement is off in Advanced > Camera.");
+    else if (moving && !s.use_depth)
+        ImGui::TextWrapped("Character protection needs game depth in Advanced > Camera.");
+    else if (moving && s.weapon_mask)
+        ImGui::TextWrapped("The first-person weapon mask in Advanced > HUD and weapon overrides character protection.");
+}
+
 void draw_overlay(reshade::api::effect_runtime*) {
     const WarpStatus st = g_warp.status();
     const hooks::Info& info = hooks::g_info;
     Settings& s = g_settings;
 
-    // The essentials: on/off, how frames are shown, smooth or low latency. Everything else is measured.
+    // Main settings
     ImGui::TextColored(st.warping ? kGood : ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%s", st.state);
     changed(ImGui::Checkbox("Frame Warp on", &s.enabled));
     ImGui::SameLine();
@@ -140,6 +170,14 @@ void draw_overlay(reshade::api::effect_runtime*) {
             s.present_mode = mode;
             changed(true);
         }
+        if (st.fg_on) {
+            ImGui::PushStyleColor(ImGuiCol_Text, s.present_mode ? ImVec4(1.0f, 0.84f, 0.25f, 1.0f) : kGood);
+            if (s.present_mode)
+                ImGui::TextWrapped("DLSS Frame Generation detected. We recommend switching to \"In the game's frames\" for lower input latency.");
+            else
+                ImGui::TextWrapped("DLSS Frame Generation detected. \"In the game's frames\" is selected, as recommended for lower input latency.");
+            ImGui::PopStyleColor();
+        }
         if (s.present_mode) {
             float percent = s.latency_reduction * 100.0f;
             if (ImGui::SliderFloat("Latency reduction", &percent, 0.0f, 100.0f, percent < 0.5f ? "0%% (smoothest)" : "%.0f%%", 0)) {
@@ -148,9 +186,11 @@ void draw_overlay(reshade::api::effect_runtime*) {
             }
             ImGui::TextWrapped("0%%: the camera moves smoothly at the display's rate with the game's own delay; the warp only fills in the motion "
                                "between the game's frames (small warps, few artefacts). 100%%: aimed at the newest mouse position like Reflex 2 "
-                               "(lowest latency, but at low frame rates the warps get large and the screen edges and the HUD stretch).");
+                               "(lowest mouse latency in this mode, but at low frame rates the warps get large and the screen edges and the HUD stretch).");
         }
     }
+
+    draw_third_person_settings(s);
 
     if (ImGui::CollapsingHeader("Status", ImGuiTreeNodeFlags_DefaultOpen)) {
         if (st.overlay_mode) {
@@ -175,6 +215,10 @@ void draw_overlay(reshade::api::effect_runtime*) {
                 ImGui::TextWrapped("Many late frames: the GPU is fully busy with the game. More frames queued ahead (Advanced > Presentation), "
                                    "running the game as administrator (realtime GPU priority), or a frame cap a little below what the game "
                                    "reaches lets the presenter keep up.");
+        } else if (st.fg_on) {
+            ImGui::Text("Game (Reflex) %.0f fps, including FG %.0f fps", st.game_fps, st.picture_fps);
+        } else {
+            ImGui::Text("Game %.0f fps", st.game_fps);
         }
         {
             const int follow = camera::follows_mouse();
@@ -185,14 +229,14 @@ void draw_overlay(reshade::api::effect_runtime*) {
             else
                 ImGui::TextColored(follow ? kGood : kWarn, "%s",
                                    follow ? "turns with the mouse or gamepad" : "does not turn with the mouse (menu): Frame Warp pauses");
-            if (st.overlay_mode && st.overlay_shown && st.turn_source) {
-                const char* sources[] = {"", "the mouse (no camera data for this frame)",
+            if (((st.overlay_mode && st.overlay_shown) || (!st.overlay_mode && s.enabled)) && st.turn_source) {
+                const char* sources[] = {"", "the mouse",
                                          st.movement_warped ? "the game's camera (turning and movement)"
                                          : st.pivot > 0.0f  ? "the game's camera (turning around the character)"
                                                             : "the game's camera (turning)",
                                          "the game's camera, and the mouse past it"};
                 ImGui::SameLine();
-                ImGui::TextDisabled("  (between frames the view follows %s)", sources[std::clamp(st.turn_source, 0, 3)]);
+                ImGui::TextDisabled("  (last warp followed %s)", sources[std::clamp(st.turn_source, 0, 3)]);
             }
         }
         ImGui::Text("Sensitivity: %.4f deg per count horizontally, %.4f vertically%s", std::fabs(st.sens_yaw), std::fabs(st.sens_pitch),
@@ -208,6 +252,12 @@ void draw_overlay(reshade::api::effect_runtime*) {
                 ImGui::SameLine();
                 ImGui::Text("  third-person pivot %.2f units ahead", st.pivot);
             }
+        }
+        if (s.follow_game_camera && s.warp_movement && s.warp_movement_third_person && s.protect_character && s.use_depth && !s.weapon_mask) {
+            if (st.character_mask)
+                ImGui::Text("Last character mask  %s", st.character_motion ? "depth + motion vectors" : "depth only");
+            else
+                ImGui::TextWrapped("Character protection is waiting for a third-person camera and depth data.");
         }
         ImGui::Text("HUD: %s", st.hud_source == HudSource::none ? "not kept in place (no HUD-less picture)" : hud_source_name(st.hud_source));
         if (st.hud_source == HudSource::streamline) {
@@ -329,26 +379,11 @@ void draw_overlay(reshade::api::effect_runtime*) {
         if (!s.follow_game_camera) ImGui::TextDisabled("(off: the view turns with the mouse only, around the estimated pivot)");
         ImGui::BeginDisabled(!s.follow_game_camera);
         changed(ImGui::Checkbox("  ...and its movement (warp for movement)", &s.warp_movement));
-        ImGui::BeginDisabled(!s.warp_movement);
-        changed(ImGui::Checkbox("    ...also with a third-person camera", &s.warp_movement_third_person));
-        ImGui::BeginDisabled(!s.warp_movement_third_person || !s.present_mode || !s.use_depth || s.weapon_mask);
-        changed(ImGui::Checkbox("      Protect third-person character", &s.protect_character));
         ImGui::EndDisabled();
-        if (s.follow_game_camera && s.warp_movement && s.warp_movement_third_person && s.protect_character && s.present_mode) {
-            if (!s.use_depth || s.weapon_mask)
-                ImGui::TextDisabled("      Character mask unavailable with these depth or mask settings.");
-            else if (st.character_mask)
-                ImGui::TextDisabled("      Last character mask  %s", st.character_motion ? "depth + motion vectors" : "depth only");
-            else
-                ImGui::TextDisabled("      Waiting for a third-person pivot, camera and depth.");
-        }
-        ImGui::EndDisabled();
-        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("Follows walking and running in first person. For third person, also enable\n"
+                              "Smooth background motion as you move on the main panel.");
         if (s.follow_game_camera && !s.warp_movement)
             ImGui::TextDisabled("(off: turning only; a third-person camera orbits the estimated pivot)");
-        else if (s.follow_game_camera && !s.warp_movement_third_person)
-            ImGui::TextDisabled("(a third-person camera only turns around its character between pictures: the character moves with the\n"
-                                "camera, and a warp for movement would slide it back between pictures and forward with each new one)");
         changed(ImGui::Checkbox("Field of view from the game (Streamline)", &s.auto_fov));
         ImGui::BeginDisabled(s.auto_fov && st.camera_match);
         changed(ImGui::SliderFloat("Field of view", &s.fov, 30.0f, 150.0f, "%.1f deg", 0));

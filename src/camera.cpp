@@ -344,6 +344,17 @@ Pose pose_of(const FrameCam& c) {
     return o;
 }
 
+bool continuous(const Pose& a, const Pose& b) {
+    if (!a.ok || !b.ok || a.axis != b.axis || a.up_side != b.up_side || b.t <= a.t) return false;
+    if (dot3(a.fwd, b.fwd) < 0.92f || dot3(a.right, b.right) < 0.92f) return false;
+    if (a.pos_ok && b.pos_ok && b.scale > 0.0f) {
+        const float dx = b.pos[0] - a.pos[0], dy = b.pos[1] - a.pos[1], dz = b.pos[2] - a.pos[2];
+        const float limit = 50.0f * b.scale;
+        if (dx * dx + dy * dy + dz * dz > limit * limit) return false;
+    }
+    return true;
+}
+
 Pose lerp_pose(const Pose& a, const Pose& b, float t) {
     if (!a.ok || !b.ok || a.axis != b.axis || a.up_side != b.up_side) return b;
     const float dot = a.fwd[0] * b.fwd[0] + a.fwd[1] * b.fwd[1] + a.fwd[2] * b.fwd[2];
@@ -370,7 +381,7 @@ Pose lerp_pose(const Pose& a, const Pose& b, float t) {
     return r;
 }
 
-bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out) {
+bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, bool in_game) {
     out = Motion{};
     if (!base.ok) return false;
     Sample s[kFrames];
@@ -409,6 +420,14 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out) {
     };
     int b = 0;
     while (b < n && s[b].t <= qpc) ++b;
+    if (in_game) {
+        // Even a later camera received while a list is queued must belong to this shot.
+        if (qpc < base.t || qpc - base.t > qpc_freq() / 4 || s[0].t > base.t) return false;
+        for (int i = 1; i < n && s[i - 1].t < qpc; ++i) {
+            if (s[i].t <= base.t) continue;
+            if (s[i].t - s[i - 1].t > qpc_freq() / 10 || cut(r[i - 1], r[i])) return false;
+        }
+    }
     if (b == 0) {  // before every frame kept: the oldest
         set(r[0]);
         out.known = qpc;
@@ -437,7 +456,7 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out) {
         const Rel& prev = r[n - 2];
         const int64_t span = s[n - 1].t - s[n - 2].t;
         const int64_t ahead = std::min(std::min(qpc - s[n - 1].t, span), qpc_freq() / 20);
-        if (span > 0 && ahead > 0) {
+        if (span > 0 && ahead > 0 && (!in_game || span <= qpc_freq() / 10)) {
             const float k = float(double(ahead) / double(span));
             for (int i = 0; i < 3; ++i) out.move[i] += (last.move[i] - prev.move[i]) * k;
             if (continue_turn) {

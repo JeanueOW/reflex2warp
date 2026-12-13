@@ -79,6 +79,9 @@ struct Pose {
 };
 Pose pose_of(const FrameCam& c);
 
+// Whether two consecutive game cameras can describe the same continuous motion.
+bool continuous(const Pose& a, const Pose& b);
+
 // A pose part of the way (`t`, 0..1) from `a` to `b`: the camera of a picture DLSS Frame Generation made between two
 // of the game's frames. `b` itself across a cut (a turn of about 23 degrees or more) or when `a` is unusable.
 Pose lerp_pose(const Pose& a, const Pose& b, float t);
@@ -94,8 +97,8 @@ struct Motion {
 // cameras of the frames around that moment (the game usually has computed a few frames past the one on screen).
 // Past the newest one, its movement goes on at the last rate for at most a frame (and 50 ms), and so does its
 // turn when `continue_turn` (else the turn stays, for the caller to add the mouse's). A cut (a jump between two
-// frames) is not interpolated. False without camera data.
-bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out);
+// frames) is not interpolated. In the game's frames, reject motion across a cut or a long gap.
+bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, bool in_game = false);
 
 // Mouse history: raw counts with the time they were read (the late-latch thread records them), so the
 // presenter can aim at where the mouse was a moment ago.

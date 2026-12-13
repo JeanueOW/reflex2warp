@@ -38,7 +38,9 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 
 - **F8**：开/关 Frame Warp。
 - 进游戏后**用鼠标转几下镜头**：插件在转动中测出灵敏度（面板 Status 里的 Sensitivity 一行，括号里写着来源），测好后保存，下次启动直接用。
-- **Latency reduction**（主面板滑块）：
+- **玩第三人称游戏时**，在主面板 **Third-person games** 下勾选 **Smooth background motion as you move**，并保持 **Reduce character ghosting** 勾选。这样走跑和横移时背景也能跟着平滑移动，同时减轻人物重影。
+- **开启 DLSS 帧生成时**，推荐在 **Presentation** 中选择 **In the game's frames**。在 **Monster Hunter Wilds: Ascendance Beta test** 中实测，这个模式的操作延迟感更低。检测到帧生成后，下拉框下方会显示黄色推荐，选中后变为绿色确认。插件不会自动切换模式。
+- **Latency reduction**（仅限 **Own presentation**）：
   - **0%（默认，最平滑）**：镜头在游戏帧之间按显示器刷新率平滑移动，延迟和游戏本身一样；warp 只补"两帧之间"的那点转动和移动，角度小，边缘补洞和拉伸少。
   - **100%**：像 Reflex 2 一样直接对准最新的鼠标位置，延迟最低；但帧率低时每次要补整段输入延迟的转动，角度大，屏幕边缘和 HUD 附近拉伸明显。
     只有鼠标能这样对准最新输入；手柄和走动跟的是游戏已经算出的相机，最多往前推一帧。
@@ -50,7 +52,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 - **F9**：开始/结束灵敏度校准：按一下，镜头正好转一整圈（360 度），再按一下（会自动切到手动灵敏度）。
 - **F10**：把接下来两帧里游戏对"屏幕大小的纹理"做的事（绘制、compute、屏障、拷贝、清屏）写进 `ReShade.log`。
   HUD 没有分离成功时，用它看游戏的 HUD 是怎么画的。
-- ReShade 菜单（Home 键）→ 插件（Add-ons）页 → Reflex2Warp：主面板是开关、呈现方式、延迟滑块和状态；其余都在 **Advanced** 里。
+- 按 Home 打开 ReShade 菜单，进入 Add-ons → Reflex2Warp。主面板包含总开关、呈现方式、延迟滑块、第三人称设置和状态。
   菜单打开时鼠标光标可见，插件默认暂停（覆盖层隐藏）；Advanced → Debug 里的 **Test turn** 会给每帧加一个固定转角，菜单开着也生效，用来确认 warp 和 HUD 处理是否正常。
 - 设置保存在插件旁边的 `Reflex2Warp.ini`（没有这个文件时，会读一次旧版本存在 `ReShade.ini` `[Reflex2Warp]` 段里的设置）。
 
@@ -58,18 +60,18 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 
 | 设置 | 作用 |
 |---|---|
-| Presentation | **Own presentation**（默认）：独立呈现，按显示器刷新率显示 warp 后的画面；**In the game's frames**：旧方式，每个游戏帧只 warp 一次（流畅度等于游戏帧率，只降低延迟） |
+| Presentation | **Own presentation**（默认）按显示器刷新率更新视角。**In the game's frames** 对游戏和帧生成提供的每张画面最多 warp 一次，保持原有的输出帧率。 |
 | Latency reduction | 见上面"使用"：0% 最平滑、warp 最小；100% 延迟最低、warp 最大 |
+| **Third-person games → Smooth background motion as you move** | 默认关闭。第三人称游戏需要勾选此项，走路、跑步和横移时背景才会平滑移动。关闭时只修正镜头转动。 |
+| **Third-person games → Reduce character ghosting** | 默认勾选。开启上一项且使用游戏深度时，尽量让人物保持在原位，减轻横移时的滑动和重影。手动开启的第一人称武器遮罩优先生效。 |
 | Advanced → Presentation | 独立呈现的帧率上限（0 = 每次显示器刷新都呈现）；是否告诉 NVIDIA 驱动呈现队列是"带外"队列（像 DLSS 帧生成那样，Reflex 不把它算进游戏的帧） |
 | … NVIDIA low-latency queue | 默认开：建呈现队列前调用 NVIDIA 的低延迟队列提示（`NvAPI_D3D12_SetCreateCommandQueueLowLatencyHint`，驱动给 DLSS 帧生成的队列用的保留接口），让呈现线程的 GPU 工作在游戏占满 GPU 时更容易排上。改了立刻重建队列 |
 | … Frames queued ahead | 默认 2：呈现线程提前几帧把画面交给 GPU（1–3）。GPU 晚一点轮到它也不会错过刷新；每多一帧，游戏的新画面晚一次刷新（240 Hz 时约 4 ms）出现。1 延迟最低 |
 | Advanced → Camera → Measure the sensitivity | 默认开：从游戏相机自动测灵敏度。关掉后可以手填或用 F9 转一整圈校准（F9 校准会自动切到手动） |
 | Advanced → Camera → Field of view from the game | 游戏走 Streamline 时直接用游戏的投影（这时手填的 FOV 不起作用、显示为灰色）；否则用手填的 FOV（默认 90° 水平） |
 | Largest correction | 单帧最大修正角，超过就截断 |
-| Advanced → Camera → Between frames, follow the game's camera | 默认开（独立呈现）：两帧之间跟着游戏自己的相机走（朝向 + 位置），手柄、键盘、角色走动都会平滑；关掉后两帧之间只按鼠标转，绕估出的环绕中心 |
-| … and its movement (warp for movement) | 默认开：也跟着相机的位置走。关掉后只跟转动，第三人称镜头绕估出的环绕中心转 |
-| … also with a third-person camera | 默认关。关闭时两帧之间只绕角色转动。开启后额外跟随相机平移，跑动时背景移动更连贯。 |
-| Protect third-person character | 默认开。在独立呈现模式下开启第三人称平移并使用游戏深度时，尽量让角色保持在当前画面里的位置。开关帧生成均可使用。手动开启第一人称武器遮罩时优先使用该遮罩。 |
+| Advanced → Camera → Between frames, follow the game's camera | 两种呈现模式均默认开启。手柄转向和走动跟随游戏相机。关闭后只跟随鼠标，绕估出的环绕中心转动。 |
+| … and its movement (warp for movement) | 移动 Warp 总开关，默认开启。第一人称可直接使用，第三人称还需勾选主面板的 **Smooth background motion as you move**。关闭后两种视角都只修正转动。 |
 | Use the game's depth / Third-person pivot | 用游戏深度做视差。用鼠标或手柄转动镜头即可估计环绕中心距离，也可以手动指定。人物遮罩会用这个距离判断前景范围。 |
 | Use Reflex markers | 游戏发 Reflex 标记时，用"这一帧读输入那一刻"的鼠标位置当基准；否则按"几帧之前"估计 |
 | Keep the HUD in place | HUD 分离总开关 |
@@ -104,7 +106,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
      所以 GPU 把排着的几帧一口气做完时，它们还是各自显示自己那一刻的画面。
      面板里的 late frames 是"比一次刷新来得晚"的帧的比例，游戏把 GPU 占满时会升高；
      presenter GPU work 一行是用 GPU 时间戳测的：呈现线程的工作提交后过多久 GPU 才开始做（中位数和 90% 分位）、做了多久。
-- **两帧之间跟着游戏的相机走**（只在独立呈现里；鼠标、手柄、键盘、角色走动都一样）：
+- **独立呈现下的相机跟随**
   插件记着最近 16 帧的相机（Streamline 常量里的朝向和位置）和每帧读输入的时刻，把画面 warp 到"一个帧延迟之前"相机的朝向和位置。
   这个时刻的相机游戏一般已经算好了（它比屏幕上那帧领先几帧），所以是在两个已知相机之间插值，不用知道摇杆的灵敏度和曲线；
   第三人称镜头绕角色转时，相机位置本身就带着绕转，所以不需要先测出环绕中心。
@@ -115,7 +117,8 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
   帧生成做出来的画面用"游戏上一帧到它所属那一帧"之间按比例插出的相机；HUD 用游戏给 Streamline 的 UI 遮罩（UI alpha），没有时用这一组自己那一帧的无 HUD 画面。
 - **灵敏度测量**：每个游戏帧的相机朝向（Streamline 常量）对比这一帧 Reflex 输入标记时刻的鼠标计数，取若干帧一段的转角/计数，
   最近 31 段的中位数就是灵敏度（水平、垂直分开测，垂直方向的正负号就是"是否反转 Y"）。
-- **游戏帧内模式**：每帧在 Present 时复制后缓冲 → 算 HUD 覆盖 → Latewarp → 画回后缓冲。
+- **游戏帧内模式**在 Present 时直接更新后缓冲。关闭帧生成时，鼠标转向直接用最新输入，手柄转向跟随游戏相机。
+  开启帧生成后，每张画面从自己的相机时刻最多向前推一个输出帧间隔（上限 16.7 ms），并限制转角和平移来减轻边缘拉伸。无法可靠判断帧组时序时保留原画面。
 - 两种模式下，相机矩阵都放在上传堆里，一个高精度线程每 0.5 ms 用最新的目标视角（鼠标位置 / 游戏相机）重写，直到 GPU 执行完。
 - **Reflex 标记**只认游戏自己的：插件自己线程上发出的，以及帧号没有被游戏开始过（这一帧没有 SIMULATION / INPUT 标记）的 PRESENT 标记都忽略。
   覆盖层的 Present 也会被 Streamline 的钩子记成 Reflex 帧，帧号涨得比游戏快得多（实测游戏 30 帧时每秒涨 250 左右），
@@ -135,13 +138,13 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 
 ## 限制
 
-- 修正的是**相机**：独立呈现时转动和走动都修正（鼠标、手柄、键盘），游戏帧内模式只修正鼠标转动。
+- 两种模式都能根据**游戏相机**修正视角，支持鼠标、手柄和键盘移动。
   游戏里的物体和角色动画仍然是游戏帧率（开帧生成时是帧生成的画面速率），走动时近处物体边缘会有补洞的痕迹。
   第三人称角色跟着相机一起跑，如果按相机的移动 warp，角色会被当成不动的场景：两帧之间往反方向滑一点，新帧出来再跳回去（横向跑动最明显）。
-  开启 **… also with a third-person camera** 后，**Protect third-person character** 会根据环绕距离、深度轮廓和同帧可用的运动矢量估计人物范围。
+  开启 **Smooth background motion as you move** 后，**Reduce character ghosting** 会根据环绕距离、深度轮廓和同帧可用的运动矢量估计人物范围。
   自动估计环绕距离需要先转动几次镜头。缺少匹配的运动矢量时只用深度，附近的物体可能一起被固定，细发和被遮挡的部分也可能漏掉。
   这项保护只减少平移带来的重影，角色动作依然按游戏或帧生成实际提供的画面更新。
-  手柄和走动没有"低延迟"效果：它们跟的是游戏已经算出的相机，Latency reduction 对它们只能往前推最多一帧；只有鼠标能对准最新输入。
+  插件通过游戏给出的相机数据跟随手柄转向和走动，最多向前预测一个游戏帧（不超过 50 ms），不会直接读取摇杆。
 - 开着 DLSS 帧生成时，覆盖层只能按整次刷新显示它的每张画面。游戏帧率 × 倍数低于刷新率时，每张画面交替显示 1 次或 2 次刷新
   （240Hz 上 30 帧 × 6 = 每秒 180 张），所以动画（比如第三人称角色）看起来不如在可变刷新率显示器上只开帧生成时均匀。
   把游戏锁到"游戏帧率 × 倍数 = 刷新率"（240Hz 时 40 帧 × 6），或者把显示器刷新率设成这个乘积。
@@ -174,7 +177,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | `finding the native command list behind ReShade's proxy failed` | ReShade 版本不对，换最新的完整插件版 |
 | `Own presentation: not shown (...)` | 括号里是原因；`the overlay cannot present the ... colour space` 之类说明覆盖层建不起来，可以先切回 In the game's frames |
 | `distinct pictures shown` 是黄色、远低于游戏帧率（开帧生成时是含帧生成的帧率） | 覆盖层没能及时换上游戏的新帧，画面会像游戏本身掉帧；请提 issue，附上面板 Status 和 `ReShade.log` 里 `own presentation:` 的行 |
-| `between frames the view follows the mouse (no camera data for this frame)` | 这一帧没对上游戏的 Streamline 相机，两帧之间只按鼠标转，手柄和走动没有 warp；看 `capture:` 行的 `camera:` |
+| 用手柄时仍显示 `last warp followed the mouse` | 检查 **Between frames, follow the game's camera** 是否开启，保持鼠标静止，再看日志 `capture:` 行的 `camera:` 是否匹配这一帧。 |
 
 更多信息在游戏目录的 `ReShade.log`，搜 `Reflex2Warp:`（覆盖层创建、Streamline 标签、F10 追踪都在里面）。
 

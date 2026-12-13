@@ -54,14 +54,15 @@ static int check_character(ID3D12CommandQueue* queue) {
     g_settings.pivot_distance = 3.5f;
     g_settings.warp_movement_third_person = true;
     g_overlay_mode = true;
-    Set& out = g_frame.sets[0];
+    REQUIRE(ensure_inband_textures());
     enum Mode { vectors, zero_vectors, wrong_frame, reset, off, turns_only, no_depth, fg, cached, stale, first_person, in_game, no_pivot };
     for (int mode = vectors; mode <= no_pivot; ++mode) {
         g_fg.on = mode == fg || mode == cached || mode == stale;
         g_fg.by_index = true;
         g_fg.index = mode == cached ? fg + 10 : mode == stale ? fg + 11 : mode + 10;
         g_fg.cadence.next(g_fg.index);
-        g_overlay_mode = mode != in_game;
+        g_overlay_mode = mode != in_game && !g_fg.on;
+        g_settings.present_mode = g_overlay_mode ? 1 : 0;
         g_settings.protect_character = mode != off;
         g_settings.warp_movement_third_person = mode != turns_only;
         g_settings.use_depth = mode != no_depth;
@@ -109,23 +110,28 @@ static int check_character(ID3D12CommandQueue* queue) {
         fill(back.Get(), 0, pitch, D3D12_RESOURCE_STATE_PRESENT);
         fill(depth.Get(), stride, pitch, kAllSrv);
         fill(mv.Get(), mode == zero_vectors ? 0 : 2 * stride, pitch, kAllSrv);
-        record_common(p, out.ui.Get(), out.mask.Get(), out.depth.Get(), dest);
+        Set& out = g_frame.sets[0];
+        auto* mask = g_overlay_mode ? out.mask.Get() : g_frame.mask.Get();
+        if (g_overlay_mode)
+            record_common(p, out.ui.Get(), mask, out.depth.Get(), dest);
+        else
+            record_common(p, g_frame.ui.Get(), mask, g_frame.depth.Get(), dest);
         barrier(list, depth.Get(), kAllSrv, dest);
         barrier(list, mv.Get(), kAllSrv, dest);
-        const bool active = mode <= reset || g_fg.on;
-        const bool motion = mode == vectors || mode == fg || mode == cached;
+        const bool active = mode <= reset || g_fg.on || mode == in_game;
+        const bool motion = mode == vectors || mode == fg || mode == cached || mode == in_game;
         REQUIRE(p.character_mask == active && p.character_motion == (motion || mode == zero_vectors));
         REQUIRE(p.masked == (active || mode == first_person));
-        REQUIRE((p.slot->held[5] != nullptr) == (mode == vectors || mode == zero_vectors || mode == fg));
+        REQUIRE((p.slot->held[5] != nullptr) == (mode == vectors || mode == zero_vectors || mode == fg || mode == in_game));
         if (active) {
-            barrier(list, out.mask.Get(), kAllSrv, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(list, mask, kAllSrv, D3D12_RESOURCE_STATE_COPY_SOURCE);
             D3D12_TEXTURE_COPY_LOCATION from{}, to{};
-            from.pResource = out.mask.Get();
+            from.pResource = mask;
             to.pResource = readback.Get();
             to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             to.PlacedFootprint.Footprint = {kMaskFormat, w, h, 1, w};
             list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-            barrier(list, out.mask.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kAllSrv);
+            barrier(list, mask, D3D12_RESOURCE_STATE_COPY_SOURCE, kAllSrv);
         }
         REQUIRE(SUCCEEDED(list->Close()));
         ID3D12CommandList* lists[] = {p.slot->exec};
@@ -154,6 +160,149 @@ static int check_character(ID3D12CommandQueue* queue) {
     g_fg = {};
     g_tags_depth = g_tags_motion = {};
     std::puts("Character mask OK: no FG, motion, depth fallback, off, first person, FG, cached and stale depth");
+    return 0;
+}
+
+// Feed the same camera history the game supplies without ever moving the mouse.
+static int check_game_view() {
+    using namespace r2w;
+    g_settings = Settings{};
+    g_settings.present_mode = 0;
+    g_settings.warp_movement_third_person = true;
+    g_settings.use_markers = false;
+    g_fg = {};
+    g_mouse_moved = 0;
+    const int64_t dt = qpc_freq() * 30 / 1000;
+    const int64_t start = qpc_now() - 6 * dt;
+    g_cam_delay = g_show_delay = 3 * dt;  // left over from own presentation
+    const auto pose = [&](int frame, float yaw, float x) {
+        camera::FrameCam f;
+        f.qpc = start + frame * dt;
+        f.valid = f.has_index = f.orientation_ok = f.position_ok = f.depth_ok = true;
+        f.index = 1000 + frame;
+        f.fwd[0] = std::sin(yaw);
+        f.fwd[2] = std::cos(yaw);
+        f.right[0] = std::cos(yaw);
+        f.right[2] = -std::sin(yaw);
+        f.up[1] = 1.0f;
+        f.pos[0] = x;
+        f.near_dist = 0.1f;
+        camera::on_constants(f);
+        camera::FrameCam saved;
+        camera::find(true, f.index, saved);
+        CamParams c;
+        c.base = camera::pose_of(saved);
+        c.ref_qpc = f.qpc;
+        c.yaw_per_count = 0.002f;
+        c.vfov = 0.6981317f;
+        return c;
+    };
+    Prep p{};
+    p.by_index = true;
+    p.depth_source = DepthSource::streamline;
+    GameTarget target;
+    const CamParams a = pose(0, 0, 0);
+    REQUIRE(a.base.ok && game_target(p, a, target) && target.follow && target.move);
+    REQUIRE(game_view(start, a, target, 0, 0).yaw == 0);
+    const CamParams b = pose(1, 0.036f, 0.012f);
+    const auto v = game_view(start + dt, a, target, 0, 0);
+    REQUIRE(std::fabs(v.yaw - 0.036f) < 1e-5f && std::fabs(v.eye[0] - 0.012f) < 1e-5f);
+    REQUIRE(g_turn_source.load() == 2);
+    REQUIRE(std::fabs(game_view(start + dt, a, target, 5, 0).yaw - 0.01f) < 1e-6f);
+    REQUIRE(game_view(start + dt + dt / 2, b, target, 0, 0).yaw > 0.01f);  // extrapolate a stick turn
+    float matrix[32]{}, expected[32]{};
+    Slot slot;
+    slot.matrix_ptr = matrix;
+    slot.cam = a;
+    slot.target = target;
+    slot.fence_value = 7;
+    slot.active = true;
+    REQUIRE(latch_slot(slot, 6, start + dt, 0, 0));
+    build_matrix(expected, a, v);
+    REQUIRE(std::memcmp(matrix, expected, sizeof(matrix)) == 0);
+    REQUIRE(!latch_slot(slot, 7, start + 2 * dt, 0, 0) && !slot.active);
+    g_settings.follow_game_camera = false;
+    REQUIRE(game_target(p, a, target) && !target.follow);
+    REQUIRE(game_view(start + dt, a, target, 0, 0).yaw == 0);
+    REQUIRE(std::fabs(game_view(start + dt, a, target, 5, 0).yaw - 0.01f) < 1e-6f);
+    g_settings.follow_game_camera = true;
+    p.depth_source = DepthSource::none;
+    REQUIRE(game_target(p, a, target) && !target.move);
+    REQUIRE(game_view(start + dt, a, target, 0, 0).eye[0] == 0);
+    p.depth_source = DepthSource::streamline;
+    const CamParams c = pose(2, 0.072f, 0.024f);
+    const int64_t now = start + dt * 3;
+    for (const uint32_t n : {2u, 6u}) {
+        g_fg = {};
+        g_fg.on = g_fg.prev_ok = true;
+        g_fg.prev = a;
+        g_fg.cadence.size = n;
+        float last_yaw = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            g_fg.cadence.place = i;
+            p.generated = g_fg.cadence.generated();
+            p.fg_t = g_fg.cadence.fraction();
+            CamParams pic = b;
+            fg_camera(p, pic);
+            REQUIRE(game_target(p, pic, target) && target.lead == dt / n);
+            const auto turn = game_view(now, pic, target, 0, 0);
+            REQUIRE(std::fabs(turn.yaw - 0.036f / n) < 1e-4f);
+            const float angle = std::atan2(pic.base.fwd[0], pic.base.fwd[2]) + turn.yaw;
+            REQUIRE(angle > last_yaw);
+            last_yaw = angle;
+            REQUIRE(game_view(now + dt, pic, target, 0, 0).yaw == turn.yaw);
+        }
+    }
+    g_fg.cadence.place = 6;
+    REQUIRE(!game_target(p, b, target));
+    g_fg.cadence.place = 0;
+    p.fg_depth_cached = true;
+    p.depth_match = 1;
+    REQUIRE(game_target(p, b, target) && target.follow && !target.move);
+    REQUIRE(game_view(now, b, target, 0, 0).yaw > 0);
+    p.depth_match = 2;
+    REQUIRE(game_target(p, b, target) && target.move);
+    p.fg_depth_cached = false;
+    g_settings.follow_game_camera = false;
+    camera::record_mouse(start, 0, 0);
+    camera::record_mouse(start + dt, 36, 0);
+    camera::record_mouse(now, 400, 0);
+    REQUIRE(game_target(p, a, target) && !target.follow);
+    REQUIRE(std::fabs(game_view(now, a, target, 400, 0).yaw - 0.012f) < 1e-6f);
+    g_settings.follow_game_camera = true;
+    g_fg.cadence.size = 0;
+    REQUIRE(!game_target(p, b, target));
+    g_fg.cadence.size = 6;
+    g_fg.prev_ok = false;
+    REQUIRE(!game_target(p, b, target));
+    g_fg.prev_ok = true;
+    g_fg.current.base.pos[0] = 100;
+    REQUIRE(!game_target(p, b, target));
+    g_fg = {};
+    const auto stopped = pose(3, 0.072f, 0.024f);
+    REQUIRE(game_target(p, stopped, target));
+    REQUIRE(std::fabs(game_view(now + dt, stopped, target, 0, 0).yaw) < 1e-6f);
+    REQUIRE(std::fabs(game_view(now, c, target, 0, 0).yaw) < 1e-6f);
+    const auto switched = pose(4, 1.0f, 4.0f);
+    REQUIRE(game_view(now + 3 * dt / 4, stopped, target, 0, 0).yaw == 0);
+    REQUIRE(game_view(now + dt, stopped, target, 0, 0).yaw == 0);
+    const auto after_gap = pose(9, 1.1f, 4.2f);
+    REQUIRE(game_view(start + 9 * dt, switched, target, 0, 0).yaw == 0);
+    REQUIRE(std::fabs(game_view(start + 10 * dt, after_gap, target, 0, 0).yaw) < 1e-6f);
+    CamParams orbit = c;
+    orbit.orbit = 3.5f;
+    orbit.pitch_per_count = -0.002f;
+    for (const int counts : {-300, 300}) {
+        const auto fast = limit_game_view(orbit, mouse_view(orbit, counts, 0), true);
+        REQUIRE(fast.yaw * counts > 0 && std::fabs(fast.yaw) < 0.024f);
+        REQUIRE(std::fabs(fast.eye[0] + std::sin(fast.yaw) * orbit.orbit) < 1e-5f);
+        const auto vertical = limit_game_view(orbit, mouse_view(orbit, 0, counts), true);
+        REQUIRE(vertical.pitch * counts < 0 && std::fabs(vertical.pitch) < 0.017f);
+        REQUIRE(std::fabs(vertical.eye[1] + std::sin(vertical.pitch) * orbit.orbit) < 1e-5f);
+    }
+    g_settings = Settings{};
+    g_show_delay = g_cam_delay = 0;
+    std::puts("In-game views OK: gamepad, latch, mouse fallback, stop, 2x/6x timing, cuts and orbit limits");
     return 0;
 }
 
@@ -345,6 +494,7 @@ int main() {
         readback->Unmap(0, nullptr);
     }
     teardown();
+    REQUIRE(check_game_view() == 0);
     if (messages) {
         bool ok = true;
         for (UINT64 i = 0; i < messages->GetNumStoredMessages(); ++i) {
