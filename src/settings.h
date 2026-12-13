@@ -28,6 +28,10 @@ struct Settings {
     bool follow_game_camera = true;
     // ...its position too (warp for movement). Off: turning only, a third-person camera orbiting the estimated pivot.
     bool warp_movement = true;
+    // ...a third-person camera's position as well. Off: a third-person camera only turns around its character between
+    // the game's pictures. The character moves with the camera, and a warp for the camera's movement would treat it as
+    // scenery: it would slide back between pictures and jump forward with each new one.
+    bool warp_movement_third_person = false;
 
     // Camera model: how far the game's camera turns per raw mouse count.
     bool sens_auto = true;      // measured from the game's camera (Streamline constants); the values below are then
@@ -65,6 +69,14 @@ struct Settings {
     // First-person weapon / hands: kept where they are (depth from DLSS).
     bool weapon_mask = false;
     float weapon_depth = 0.10f;  // raw depth threshold (reversed-Z: nearer than this = weapon)
+
+    // DLSS Frame Generation: every picture it shows is warped, the ones it makes from cameras between the game's
+    // frames (off: Frame Warp pauses while it runs).
+    bool fg_support = true;
+
+    // Artefacts.
+    float edge_blur = 1.0f;      // smear over the strip the warp has to make up at the screen's edges (0 off, up to 2)
+    float near_exclude = 0.75f;  // first-person cameras: nearer than this (game units, usually metres) is not warped (0 off)
 
     // Debugging.
     int debug_view = 0;      // 0 off, 1 HUD coverage, 2 weapon mask

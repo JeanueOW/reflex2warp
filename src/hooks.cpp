@@ -224,6 +224,8 @@ PfnSetConstants g_set_constants_orig = nullptr;
 
 constexpr uint32_t kBufferTypeDepth = 0;        // sl::kBufferTypeDepth
 constexpr uint32_t kBufferTypeHudless = 2;      // sl::kBufferTypeHUDLessColor
+constexpr uint32_t kBufferTypeUi = 23;          // sl::kBufferTypeUIColorAndAlpha
+constexpr uint32_t kBufferTypeUiAlpha = 69;     // sl::kBufferTypeUIAlpha
 constexpr uint32_t kLifecycleUntilPresent = 1;  // sl::ResourceLifecycle::eValidUntilPresent
 constexpr uint8_t kFrameTokenD4[8] = {0xa8, 0x04, 0x59, 0xb2, 0x06, 0x49, 0x9b, 0x18};  // sl::FrameToken
 constexpr uint8_t kViewportD4[8] = {0x99, 0x94, 0xfb, 0xe5, 0x25, 0x69, 0xaa, 0xa4};    // sl::ViewportHandle
@@ -338,7 +340,7 @@ void handle_tags(const void* tags, uint32_t count, void* cmd, bool has_index, ui
         if (!safe_read(tag + 32, &res, 8) || !safe_read(tag + 40, &type, 4) || !safe_read(tag + 44, &lifecycle, 4)) continue;
         if (!res || !guid_is(res, 0x3a9d70cf, 0x2418, 0x4b72, kResourceD4)) continue;
         const bool first = first_tag_of_type(type);
-        const bool wanted = type == kBufferTypeHudless || type == kBufferTypeDepth;
+        const bool wanted = type == kBufferTypeHudless || type == kBufferTypeDepth || type == kBufferTypeUi || type == kBufferTypeUiAlpha;
         if (!wanted && !first) continue;
         uint8_t rtype = 0xFF;
         void* native = nullptr;
@@ -567,8 +569,9 @@ struct FrameRef {
     std::atomic<int64_t> x{0}, y{0}, qpc{0};
 };
 FrameRef g_refs[64];
-std::atomic<uint64_t> g_present_frame{0};
-std::atomic<int64_t> g_present_qpc{0};
+std::mutex g_present_mutex;
+uint64_t g_present_frame = 0;
+int64_t g_present_qpc = 0;
 std::atomic<bool> g_input_markers{false};  // the game sends SIMULATION_START / INPUT_SAMPLE
 thread_local bool t_ignore_markers = false;
 thread_local uint64_t t_present_frame = 0;  // the newest PRESENT_START set on this thread
@@ -595,24 +598,28 @@ void on_marker(uint32_t type, uint64_t frame) {
         r.qpc.store(qpc_now(), std::memory_order_relaxed);
         r.frame.store(frame, std::memory_order_release);
     } else if (type == kPresentStart) {
-        t_present_frame = frame;
-        t_present_qpc = qpc_now();
         // A present of no frame the game started is another swap chain's.
         if (g_input_markers.load() && !frame_started(frame)) {
             ++g_info.foreign_present_markers;
             return;
         }
+        t_present_frame = frame;
+        t_present_qpc = qpc_now();
+        std::lock_guard<std::mutex> lock(g_present_mutex);
+        // A late marker on another worker must not move the shared frame backwards.
+        if (ms_since(g_present_qpc) <= 100.0 && int32_t(uint32_t(frame) - uint32_t(g_present_frame)) < 0) return;
         g_present_frame = frame;
-        g_present_qpc = qpc_now();
+        g_present_qpc = t_present_qpc;
     }
 }
 
-// The frame presented now: its PRESENT_START set on this thread (the game's present thread), else the newest one.
-uint64_t presented_frame() {
-    if (t_present_frame && ms_since(t_present_qpc) <= 50.0 && (!g_input_markers.load() || frame_started(t_present_frame)))
+// An FG worker's thread-local marker can belong to an earlier group of pictures.
+uint64_t presented_frame(bool frame_generation) {
+    if (!frame_generation && t_present_frame && ms_since(t_present_qpc) <= 100.0 &&
+        (!g_input_markers.load() || frame_started(t_present_frame)))
         return t_present_frame;
-    const uint64_t f = g_present_frame.load();
-    return f && ms_since(g_present_qpc.load()) <= 50.0 ? f : 0;
+    std::lock_guard<std::mutex> lock(g_present_mutex);
+    return ms_since(g_present_qpc) <= 100.0 ? g_present_frame : 0;
 }
 
 bool read_marker(const NvMarkerParams* p, uint32_t& version, uint32_t& type, uint64_t& frame) {
@@ -690,20 +697,6 @@ void set_own_handle(const NVSDK_NGX_Handle* handle) { g_own_handle = handle; }
 
 void ignore_markers_on_this_thread() { t_ignore_markers = true; }
 
-bool frame_reference(int64_t& acc_x, int64_t& acc_y, uint64_t& frame_id, int64_t* qpc) {
-    const uint64_t f = presented_frame();
-    if (!f) return false;
-    const FrameRef& r = g_refs[f % 64];
-    if (r.frame.load(std::memory_order_acquire) != f) return false;
-    const int64_t t = r.qpc.load(std::memory_order_relaxed);
-    if (ms_since(t) > 500.0) return false;
-    acc_x = r.x.load(std::memory_order_relaxed);
-    acc_y = r.y.load(std::memory_order_relaxed);
-    frame_id = f;
-    if (qpc) *qpc = t;
-    return true;
-}
-
 bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc) {
     for (const FrameRef& r : g_refs) {
         const uint64_t f = r.frame.load(std::memory_order_acquire);
@@ -718,8 +711,8 @@ bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc) {
     return false;
 }
 
-bool present_frame(uint32_t& index) {
-    const uint64_t f = presented_frame();
+bool present_frame(uint32_t& index, bool frame_generation) {
+    const uint64_t f = presented_frame(frame_generation);
     if (!f) return false;
     index = uint32_t(f);
     return true;

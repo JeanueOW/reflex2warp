@@ -24,7 +24,7 @@ static bool compile(const char* src, const char* name, const char* entry, const 
 
 int main() {
     using namespace r2w::shaders;
-    ComPtr<ID3DBlob> depth_copy, depth_convert, fill, coverage, mask, vs, ps;
+    ComPtr<ID3DBlob> depth_copy, depth_convert, fill, coverage, mask, near_mask, vs, ps, compose;
     bool ok = compile(kDepthCopy, "depth_copy", "main", "cs_5_1", depth_copy);
     ok &= compile(kDepthConvert, "depth_conv", "main", "cs_5_1", depth_convert);
     ok &= compile(kFill, "fill", "main", "cs_5_1", fill);
@@ -32,6 +32,8 @@ int main() {
     ok &= compile(kMask, "mask", "main", "cs_5_1", mask);
     ok &= compile(kBlit, "blit_vs", "vs_main", "vs_5_1", vs);
     ok &= compile(kBlit, "blit_ps", "ps_main", "ps_5_1", ps);
+    ok &= compile(kNearMask, "near_mask", "main", "cs_5_1", near_mask);
+    ok &= compile(kBlit, "compose_ps", "ps_compose", "ps_5_1", compose);
     if (!ok) return 1;
 
     ComPtr<ID3D12Device> dev;
@@ -47,7 +49,7 @@ int main() {
     ok &= SUCCEEDED(hr);
     if (!ok) return 1;
 
-    ID3DBlob* cs[] = {depth_copy.Get(), depth_convert.Get(), fill.Get(), coverage.Get(), mask.Get()};
+    ID3DBlob* cs[] = {depth_copy.Get(), depth_convert.Get(), fill.Get(), coverage.Get(), mask.Get(), near_mask.Get()};
     for (ID3DBlob* b : cs) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature = cs_rs.Get();
@@ -59,12 +61,13 @@ int main() {
     }
     const DXGI_FORMAT formats[] = {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
                                    DXGI_FORMAT_R16G16B16A16_FLOAT};
-    for (DXGI_FORMAT f : formats) {
+    // A full-screen pass like warp.cpp's make_gfx_pso: `count` render targets.
+    const auto gfx_pso = [&](ID3DBlob* pixel, const DXGI_FORMAT* fmts, UINT count) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
         d.pRootSignature = gfx_rs.Get();
         d.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
-        d.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
-        D3D12_RENDER_TARGET_BLEND_DESC& rt = d.BlendState.RenderTarget[0];
+        d.PS = {pixel->GetBufferPointer(), pixel->GetBufferSize()};
+        D3D12_RENDER_TARGET_BLEND_DESC rt{};
         rt.SrcBlend = D3D12_BLEND_ONE;
         rt.DestBlend = D3D12_BLEND_ZERO;
         rt.BlendOp = D3D12_BLEND_OP_ADD;
@@ -86,12 +89,23 @@ int main() {
         d.DepthStencilState.FrontFace = keep;
         d.DepthStencilState.BackFace = keep;
         d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        d.NumRenderTargets = 1;
-        d.RTVFormats[0] = f;
+        d.NumRenderTargets = count;
+        for (UINT i = 0; i < count; ++i) {
+            d.BlendState.RenderTarget[i] = rt;
+            d.RTVFormats[i] = fmts[i];
+        }
         d.SampleDesc.Count = 1;
         ComPtr<ID3D12PipelineState> pso;
-        hr = dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
+        return dev->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&pso));
+    };
+    for (DXGI_FORMAT f : formats) {
+        hr = gfx_pso(ps.Get(), &f, 1);
         std::printf("blit PSO %2d  0x%08X\n", int(f), unsigned(hr));
+        ok &= SUCCEEDED(hr);
+        // The compose pass: the picture's format and the HUD layer's (kWarpFormat, R16G16B16A16_FLOAT).
+        const DXGI_FORMAT two[2] = {f, DXGI_FORMAT_R16G16B16A16_FLOAT};
+        hr = gfx_pso(compose.Get(), two, 2);
+        std::printf("compose PSO %2d 0x%08X\n", int(f), unsigned(hr));
         ok &= SUCCEEDED(hr);
     }
     std::printf("%s\n", ok ? "ALL OK" : "SOMETHING FAILED");

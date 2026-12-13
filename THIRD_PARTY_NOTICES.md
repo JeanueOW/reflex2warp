@@ -8,6 +8,7 @@ Reflex2Warp contains or is built with the third-party code listed below. Their l
 | [Dear ImGui](https://github.com/ocornut/imgui) header | `third_party/imgui/`, compiled into the add-on (the functions themselves come from ReShade at run time) | MIT |
 | [MinHook](https://github.com/TsudaKageyu/minhook) | fetched into `deps/minhook` by `build.bat` and linked statically into the add-on | BSD-2-Clause |
 | [Warp Lab](https://github.com/chasmlol/reflex2-warp-lab) | the add-on's Latewarp (NGX feature 15) integration follows Warp Lab's wrapper and findings | MIT |
+| [reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade) | how DLSS Frame Generation's pictures are put together with their HUD, the first-person near mask and the edge smear are based on it (`src/warp.cpp`, `src/shaders.h`) | MIT |
 | NVIDIA NGX SDK headers, from [NVIDIA's Streamline repository](https://github.com/NVIDIA-RTX/Streamline) | fetched into `deps/Streamline` by `build.bat` and compiled against; not part of this repository | NVIDIA's licence (see `external/ngx-sdk/license.txt` in that repository) |
 
 The ideas for getting a HUD-less picture from the game and for presenting from an overlay window came from xPoiler's [Reshade-Asynchronous-Reprojection](https://github.com/xPoiler/Reshade-Asynchronous-Reprojection) (GPL-3.0). Only ideas were taken; no code was copied from it.
@@ -143,6 +144,32 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
 ## Warp Lab (MIT)
+
+```
+MIT License
+
+Copyright (c) 2026 chasmlol
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## reflex2-framewarp-reshade (MIT)
 
 ```
 MIT License

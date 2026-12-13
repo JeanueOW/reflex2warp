@@ -344,6 +344,32 @@ Pose pose_of(const FrameCam& c) {
     return o;
 }
 
+Pose lerp_pose(const Pose& a, const Pose& b, float t) {
+    if (!a.ok || !b.ok || a.axis != b.axis || a.up_side != b.up_side) return b;
+    const float dot = a.fwd[0] * b.fwd[0] + a.fwd[1] * b.fwd[1] + a.fwd[2] * b.fwd[2];
+    if (dot < 0.92f) return b;  // a cut: not interpolated
+    const auto unit = [](float v[3]) {
+        const float n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (n > 1e-6f)
+            for (int i = 0; i < 3; ++i) v[i] /= n;
+    };
+    Pose r = b;
+    for (int i = 0; i < 3; ++i) {
+        r.fwd[i] = a.fwd[i] + (b.fwd[i] - a.fwd[i]) * t;
+        r.right[i] = a.right[i] + (b.right[i] - a.right[i]) * t;
+    }
+    unit(r.fwd);
+    const float along = r.right[0] * r.fwd[0] + r.right[1] * r.fwd[1] + r.right[2] * r.fwd[2];
+    for (int i = 0; i < 3; ++i) r.right[i] -= r.fwd[i] * along;
+    unit(r.right);
+    r.pitch = a.pitch + (b.pitch - a.pitch) * t;
+    r.pos_ok = a.pos_ok && b.pos_ok;
+    if (r.pos_ok)
+        for (int i = 0; i < 3; ++i) r.pos[i] = a.pos[i] + (b.pos[i] - a.pos[i]) * t;
+    r.t = a.t + int64_t(double(b.t - a.t) * double(t));
+    return r;
+}
+
 bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out) {
     out = Motion{};
     if (!base.ok) return false;

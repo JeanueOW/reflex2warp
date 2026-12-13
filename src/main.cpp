@@ -132,7 +132,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
     changed(ImGui::Checkbox("Frame Warp on", &s.enabled));
     ImGui::SameLine();
     ImGui::TextDisabled("(%s toggles)", key_name(s.toggle_key));
-    ImGui::TextWrapped("Single-player games only. Turn DLSS (super resolution) on and DLSS Frame Generation off. Borderless or windowed mode.");
+    ImGui::TextWrapped("Single-player games only. Turn DLSS (super resolution) on; DLSS Frame Generation can stay on. Borderless or windowed mode.");
     {
         const char* modes[] = {"In the game's frames (game frame rate)", "Own presentation (display refresh rate)"};
         int mode = s.present_mode != 0 ? 1 : 0;
@@ -154,12 +154,15 @@ void draw_overlay(reshade::api::effect_runtime*) {
 
     if (ImGui::CollapsingHeader("Status", ImGuiTreeNodeFlags_DefaultOpen)) {
         if (st.overlay_mode) {
-            ImGui::Text("Game %.0f fps, presented %.0f fps", st.game_fps, st.presented_fps);
+            if (st.fg_on)
+                ImGui::Text("Game (Reflex) %.0f fps, including FG %.0f fps, overlay %.0f fps",
+                            st.game_fps, st.picture_fps, st.presented_fps);
+            else
+                ImGui::Text("Game %.0f fps, presented %.0f fps", st.game_fps, st.presented_fps);
             if (st.overlay_shown) {
-                // The presenter moves on to each finished game frame (at most one per refresh).
-                const bool few = st.shown_fps < 0.7f * std::min(st.game_fps, st.presented_fps);
+                const bool few = st.shown_fps < 0.7f * std::min(st.picture_fps, st.presented_fps);
                 ImGui::SameLine();
-                ImGui::TextColored(few ? kWarn : kGood, "  game frames shown %.0f/s", st.shown_fps);
+                ImGui::TextColored(few ? kWarn : kGood, "  distinct pictures shown %.0f/s", st.shown_fps);
                 ImGui::SameLine();
                 ImGui::TextColored(st.late_share > 0.05f ? kWarn : kGood, "  late frames %.0f%%", st.late_share * 100.0f);
                 ImGui::SameLine();
@@ -184,7 +187,9 @@ void draw_overlay(reshade::api::effect_runtime*) {
                                    follow ? "turns with the mouse or gamepad" : "does not turn with the mouse (menu): Frame Warp pauses");
             if (st.overlay_mode && st.overlay_shown && st.turn_source) {
                 const char* sources[] = {"", "the mouse (no camera data for this frame)",
-                                         s.warp_movement ? "the game's camera (turning and movement)" : "the game's camera (turning)",
+                                         st.movement_warped ? "the game's camera (turning and movement)"
+                                         : st.pivot > 0.0f  ? "the game's camera (turning around the character)"
+                                                            : "the game's camera (turning)",
                                          "the game's camera, and the mouse past it"};
                 ImGui::SameLine();
                 ImGui::TextDisabled("  (between frames the view follows %s)", sources[std::clamp(st.turn_source, 0, 3)]);
@@ -207,7 +212,8 @@ void draw_overlay(reshade::api::effect_runtime*) {
         ImGui::Text("HUD: %s", st.hud_source == HudSource::none ? "not kept in place (no HUD-less picture)" : hud_source_name(st.hud_source));
         if (st.hud_source == HudSource::streamline) {
             ImGui::SameLine();
-            ImGui::TextDisabled(st.hud_stale ? "(tagged long ago)" : st.hud_match == 2 ? "(this frame's)" : "(newest)");
+            ImGui::TextDisabled(st.fg_native_ui ? "(native UI alpha)" : st.hud_stale ? "(tagged long ago)" :
+                                st.hud_match == 2 ? "(this frame's)" : "(newest)");
         }
         if (st.hud_coverage >= 0.0f) {
             ImGui::SameLine();
@@ -215,8 +221,14 @@ void draw_overlay(reshade::api::effect_runtime*) {
             ImGui::TextColored(good ? kGood : kWarn, " %.1f%% of the screen%s", st.hud_coverage * 100.0f,
                                st.big_ui ? ": a menu or another large UI, Frame Warp pauses" : st.hud_trusted ? "" : ": too much, not used");
         }
-        if (ms_since(info.fg_qpc.load()) < 2000.0)
-            ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.3f, 1.0f), "DLSS Frame Generation is on: Frame Warp pauses. Turn it off in the game.");
+        if (st.fg_on) {
+            if (!s.fg_support)
+                ImGui::TextColored(kWarn, "DLSS Frame Generation is on: Frame Warp pauses (warping with it is off under Advanced).");
+            else if (st.fg_steady)
+                ImGui::TextColored(st.fg_size > 1 ? kGood : kWarn, "DLSS Frame Generation: estimated %ux from observed presents", st.fg_size);
+            else
+                ImGui::TextColored(kWarn, "DLSS Frame Generation: waiting for stable frame markers");
+        }
     }
 
     if (!ImGui::CollapsingHeader("Advanced", 0)) {
@@ -227,6 +239,15 @@ void draw_overlay(reshade::api::effect_runtime*) {
         return;
     }
     ImGui::Indent();
+
+    if (ImGui::CollapsingHeader("Frame generation and artefacts", 0)) {
+        changed(ImGui::Checkbox("Warp with DLSS Frame Generation on", &s.fg_support));
+        ImGui::TextDisabled("Off: Frame Warp pauses while frame generation runs.");
+        changed(ImGui::SliderFloat("Edge blur", &s.edge_blur, 0.0f, 2.0f, s.edge_blur < 0.05f ? "off" : "%.1f", 0));
+        ImGui::TextDisabled("Smears the strip the warp has to make up at the screen's edges along the turn.");
+        changed(ImGui::SliderFloat("First-person near exclusion", &s.near_exclude, 0.0f, 2.0f, s.near_exclude < 0.01f ? "off" : "%.2f units", 0));
+        ImGui::TextDisabled("First-person cameras only: what is nearer (hands, weapon) is not warped. Game units, usually metres.");
+    }
 
     if (ImGui::CollapsingHeader("Details", 0)) {
         ImGui::Text("Frame Warp feature: %s", st.latewarp);
@@ -308,9 +329,15 @@ void draw_overlay(reshade::api::effect_runtime*) {
         if (!s.follow_game_camera) ImGui::TextDisabled("(off: the view turns with the mouse only, around the estimated pivot)");
         ImGui::BeginDisabled(!s.follow_game_camera);
         changed(ImGui::Checkbox("  ...and its movement (warp for movement)", &s.warp_movement));
+        ImGui::BeginDisabled(!s.warp_movement);
+        changed(ImGui::Checkbox("    ...also with a third-person camera", &s.warp_movement_third_person));
+        ImGui::EndDisabled();
         ImGui::EndDisabled();
         if (s.follow_game_camera && !s.warp_movement)
             ImGui::TextDisabled("(off: turning only; a third-person camera orbits the estimated pivot)");
+        else if (s.follow_game_camera && !s.warp_movement_third_person)
+            ImGui::TextDisabled("(a third-person camera only turns around its character between pictures: the character moves with the\n"
+                                "camera, and a warp for movement would slide it back between pictures and forward with each new one)");
         changed(ImGui::Checkbox("Field of view from the game (Streamline)", &s.auto_fov));
         ImGui::BeginDisabled(s.auto_fov && st.camera_match);
         changed(ImGui::SliderFloat("Field of view", &s.fov, 30.0f, 150.0f, "%.1f deg", 0));

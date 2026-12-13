@@ -3,7 +3,7 @@
 //
 //  * _nvngx.dll (the driver's NGX core): NVSDK_NGX_D3D12_CreateFeature / EvaluateFeature. Every DLSS
 //    evaluation hands over the frame's depth buffer (copied for the warp), and DLSS Frame Generation
-//    evaluations tell that frame generation is on (Frame Warp cannot be combined with it).
+//    evaluations tell that frame generation is on (every picture it shows is then warped, see warp.cpp).
 //    The add-on's own Latewarp feature is created on the game's NGX context with the same exports.
 //  * sl.interposer.dll (Streamline, when the game uses it): slSetTag / slSetTagForFrame for the depth
 //    and HUD-less picture a game hands over for frame generation, slSetConstants for its camera
@@ -68,18 +68,13 @@ extern Info g_info;
 // every swap chain's Present may send markers for the overlay's presents) and are ignored.
 void ignore_markers_on_this_thread();
 
-// The frame being presented (from its PRESENT_START marker: the one set on the calling thread, the game's present
-// thread, else the newest of a frame the game started) and the mouse counts at the moment the game read its
-// input for it (SIMULATION_START, or INPUT_SAMPLE when the game sends that).
-bool frame_reference(int64_t& acc_x, int64_t& acc_y, uint64_t& frame_id, int64_t* qpc = nullptr);
-
 // The mouse counts (and when they were read) at the input marker of the frame with this index (the
 // Streamline frame token), if it is among the recent ones.
 bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc);
 
 // The index of the frame being presented (its PRESENT_START marker, the same number as its Streamline
-// frame token), when the game sends Reflex markers.
-bool present_frame(uint32_t& index);
+// frame token). Frame generation can distribute presents across several worker threads.
+bool present_frame(uint32_t& index, bool frame_generation);
 
 // Where nvngx_dlss.dll was loaded from (the folder nvngx_latewarp.dll has to go to), or empty.
 const wchar_t* dlss_folder();

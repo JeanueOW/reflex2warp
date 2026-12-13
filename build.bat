@@ -1,6 +1,7 @@
 @echo off
 rem Builds the Reflex2Warp ReShade add-on with MSVC + CMake + Ninja.
 rem   build.bat            -> bin\reflex2warp.addon64 and bin\reflex2warp_input.exe
+rem   build.bat --check    -> also run frame generation and GPU shader checks
 rem   build.bat <folder>   -> the same files in <folder>
 rem Needs Visual Studio 2022 (or Build Tools) with "Desktop development with C++" and the
 rem "C++ CMake tools for Windows" component, plus Git. The first build fetches into deps\:
@@ -45,10 +46,14 @@ set "PATH=%PATH%;%ProgramFiles(x86)%\Microsoft Visual Studio\Installer"
 call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 
 set "OUT=%~1"
+if /i "%~1"=="--check" set "OUT="
 if "%OUT%"=="" set "OUT=%~dp0bin"
 set "BUILD=%~dp0build"
 
 cmake -S "%~dp0." -B "%BUILD%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_RUNTIME_OUTPUT_DIRECTORY="%OUT%" -DCMAKE_LIBRARY_OUTPUT_DIRECTORY="%OUT%" || exit /b 1
 cmake --build "%BUILD%" || exit /b 1
+if /i "%~1"=="--check" (
+    cmake --build "%BUILD%" --target check || exit /b 1
+)
 echo.
 echo Built %OUT%\reflex2warp.addon64 and %OUT%\reflex2warp_input.exe

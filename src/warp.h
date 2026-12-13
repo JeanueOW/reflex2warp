@@ -38,7 +38,7 @@ enum class DepthSource : int { none = 0, streamline = 1, dlss = 2 };
 
 // A resource the game tagged for Streamline (slSetTag / slSetTagForFrame).
 struct SlTag {
-    uint32_t type = 0;                          // sl::BufferType: 0 depth, 2 HUD-less colour
+    uint32_t type = 0;                          // sl::BufferType: 0 depth, 2 HUD-less, 23 UI colour/alpha, 69 UI alpha
     ID3D12GraphicsCommandList* list = nullptr;  // the command list handed over with the tag, if any
     ID3D12Resource* resource = nullptr;
     uint32_t state = 0;                         // D3D12_RESOURCE_STATES the resource is in when it is used
@@ -81,9 +81,10 @@ struct WarpStatus {
     bool overlay_shown = false;
     char overlay[256] = "";         // the presenter's state
     char queue[256] = "";           // the presenter's GPU queue (priority, NVIDIA hints)
-    float game_fps = 0.0f, presented_fps = 0.0f;
-    float shown_fps = 0.0f;         // game frames the presenter moved on to per second
+    float game_fps = 0.0f, picture_fps = 0.0f, presented_fps = 0.0f;
+    float shown_fps = 0.0f;         // distinct pictures the presenter moved on to per second
     int turn_source = 0;            // what turns the picture between the game's frames: 1 the mouse, 2 the game's camera
+    bool movement_warped = false;   // ...and moves it with the camera's position (else it turns around the pivot)
     float late_share = 0.0f;        // share of the presenter's frames that came later than one refresh (last second)
     float show_delay_ms = 0.0f;     // input of a game frame to the presenter showing it (smoothed)
     float aim_delay_ms = 0.0f;      // how far back the presenter aims (the rest of the delay is taken back)
@@ -92,6 +93,8 @@ struct WarpStatus {
     // percentile) and how long it runs (median), in ms; frames queued ahead of the display.
     float gpu_wait_ms = 0.0f, gpu_wait_hi_ms = 0.0f, gpu_work_ms = 0.0f;
     int queued_frames = 1;
+    bool fg_on = false, fg_steady = false, fg_native_ui = false;
+    uint32_t fg_size = 1;
 };
 
 class Warp {

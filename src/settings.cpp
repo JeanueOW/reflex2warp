@@ -27,6 +27,7 @@ void each(Settings& s, F&& f) {
     f("PresentQueuedFrames", s.present_queued_frames);
     f("FollowGameCamera", s.follow_game_camera);
     f("WarpMovement", s.warp_movement);
+    f("WarpMovementThirdPerson", s.warp_movement_third_person);
     f("SensitivityAuto", s.sens_auto);
     f("SensitivityYaw", s.sens_yaw);
     f("SensitivityPitch", s.sens_pitch);
@@ -51,6 +52,9 @@ void each(Settings& s, F&& f) {
     f("HudMaxCoverage", s.hud_max_coverage);
     f("WeaponMask", s.weapon_mask);
     f("WeaponDepth", s.weapon_depth);
+    f("FrameGenerationSupport", s.fg_support);
+    f("EdgeBlur", s.edge_blur);
+    f("NearExclusion", s.near_exclude);
 }
 
 // Reflex2Warp.ini next to the add-on (the game's folder).

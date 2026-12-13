@@ -76,6 +76,10 @@ struct Pose {
 };
 Pose pose_of(const FrameCam& c);
 
+// A pose part of the way (`t`, 0..1) from `a` to `b`: the camera of a picture DLSS Frame Generation made between two
+// of the game's frames. `b` itself across a cut (a turn of about 23 degrees or more) or when `a` is unusable.
+Pose lerp_pose(const Pose& a, const Pose& b, float t);
+
 // The game's camera at some moment, relative to a frame's camera.
 struct Motion {
     float yaw = 0.0f, pitch = 0.0f;  // radians: to the right, up
