@@ -343,7 +343,7 @@ void handle_tags(const void* tags, uint32_t count, void* cmd, bool has_index, ui
         if (!res || !guid_is(res, 0x3a9d70cf, 0x2418, 0x4b72, kResourceD4)) continue;
         const bool first = first_tag_of_type(type);
         const bool wanted = type == kBufferTypeHudless || type == kBufferTypeDepth || type == kBufferTypeUi || type == kBufferTypeUiAlpha ||
-                            (type == kBufferTypeMotion && g_settings.protect_character && g_settings.warp_movement_third_person);
+                            (type == kBufferTypeMotion && character_protection(g_settings));
         if (!wanted && !first) continue;
         uint8_t rtype = 0xFF;
         void* native = nullptr;
@@ -489,7 +489,7 @@ void handle_constants(const void* values, const void* frame, const void* viewpor
     c.depth_ok = linearization(proj, planes[0], planes[1], c.inverted, c.lin_a, c.lin_b);
     // Only use 2D, current-to-previous vectors with camera motion, outside a history reset.
     uint8_t flags[3]{};  // cameraMotionIncluded, motionVectors3D, reset
-    if (g_settings.protect_character && g_settings.warp_movement_third_person && c.has_index && c.inverted >= 0 &&
+    if (character_protection(g_settings) && c.has_index && c.inverted >= 0 &&
         safe_read(b + 445, flags, sizeof(flags)) && flags[0] == 1 && flags[1] == 0 && flags[2] == 0 &&
         safe_read(b + 224, c.clip_to_prev, sizeof(c.clip_to_prev)) && safe_read(b + 360, c.mv_scale, sizeof(c.mv_scale))) {
         c.motion_ok = true;

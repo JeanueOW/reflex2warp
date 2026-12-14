@@ -38,7 +38,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 
 - **F8**：开/关 Frame Warp。
 - 进游戏后**用鼠标转几下镜头**：插件在转动中测出灵敏度（面板 Status 里的 Sensitivity 一行，括号里写着来源），测好后保存，下次启动直接用。
-- **玩第三人称游戏时**，在主面板 **Third-person games** 下勾选 **Smooth background motion as you move**，并保持 **Reduce character ghosting** 勾选。这样走跑和横移时背景也能跟着平滑移动，同时减轻人物重影。
+- **玩第三人称游戏时**，保持主面板的 **Reduce character ghosting** 勾选，转动镜头时也能保护人物。想让走路、跑步和横移时的背景更平滑，再勾选 **Smooth background motion as you move**。这两项可以独立使用。
 - **开启 DLSS 帧生成时**，推荐在 **Presentation** 中选择 **In the game's frames**。在 **Monster Hunter Wilds: Ascendance Beta test** 中实测，这个模式的操作延迟感更低。检测到帧生成后，下拉框下方会显示黄色推荐，选中后变为绿色确认。插件不会自动切换模式。
 - **Latency reduction**（仅限 **Own presentation**）：
   - **0%（默认，最平滑）**：镜头在游戏帧之间按显示器刷新率平滑移动，延迟和游戏本身一样；warp 只补"两帧之间"的那点转动和移动，角度小，边缘补洞和拉伸少。
@@ -62,8 +62,8 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 |---|---|
 | Presentation | **Own presentation**（默认）按显示器刷新率更新视角。**In the game's frames** 对游戏和帧生成提供的每张画面最多 warp 一次，保持原有的输出帧率。 |
 | Latency reduction | 见上面"使用"：0% 最平滑、warp 最小；100% 延迟最低、warp 最大 |
+| **Third-person games → Reduce character ghosting** | 默认勾选。利用游戏深度和第三人称环绕距离，减轻转动镜头或横移时的人物滑动和重影。手动开启的第一人称武器遮罩优先生效。 |
 | **Third-person games → Smooth background motion as you move** | 默认关闭。第三人称游戏需要勾选此项，走路、跑步和横移时背景才会平滑移动。关闭时只修正镜头转动。 |
-| **Third-person games → Reduce character ghosting** | 默认勾选。开启上一项且使用游戏深度时，尽量让人物保持在原位，减轻横移时的滑动和重影。手动开启的第一人称武器遮罩优先生效。 |
 | Advanced → Presentation | 独立呈现的帧率上限（0 = 每次显示器刷新都呈现）；是否告诉 NVIDIA 驱动呈现队列是"带外"队列（像 DLSS 帧生成那样，Reflex 不把它算进游戏的帧） |
 | … NVIDIA low-latency queue | 默认开：建呈现队列前调用 NVIDIA 的低延迟队列提示（`NvAPI_D3D12_SetCreateCommandQueueLowLatencyHint`，驱动给 DLSS 帧生成的队列用的保留接口），让呈现线程的 GPU 工作在游戏占满 GPU 时更容易排上。改了立刻重建队列 |
 | … Frames queued ahead | 默认 2：呈现线程提前几帧把画面交给 GPU（1–3）。GPU 晚一点轮到它也不会错过刷新；每多一帧，游戏的新画面晚一次刷新（240 Hz 时约 4 ms）出现。1 延迟最低 |
@@ -78,11 +78,20 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | HUD colour difference / border / largest share | HUD 判定阈值、外扩像素、HUD 占屏上限。超过上限时：这个无 HUD 画面之前正常分出过 HUD，就当作开了菜单之类的大界面，暂停 Frame Warp；否则认为画面拿错了，整帧（含 HUD）一起转 |
 | Keep the first-person weapon in place | 用 DLSS 的深度把近处（武器/手）标成不转动，默认关，需要调 Weapon depth |
 | Advanced → Frame generation and artefacts → Warp with DLSS Frame Generation on | 默认开：帧生成显示的每一张画面都 warp，它在两个游戏帧之间生成的画面用这两帧之间按比例插出的相机。关掉后帧生成运行时 Frame Warp 暂停 |
-| … Edge blur | 默认 1.0（0 关，最大 2）：沿转动方向模糊屏幕边缘那条要靠 warp 补出来的区域 |
+| … Clean warp (experimental) | 默认 **Auto**，目标时刻已有相机或鼠标记录时，尝试减轻小角度转向的点状边缘。**Prefer for small turns** 也允许固定实时或预测视角，可能增加输入延迟。**Off** 始终保留 GPU 执行前的视角更新。 |
+| … Edge blur | 默认 1.0，设为 0 关闭，最大 2。镜像并柔化附近的背景来填补屏幕边缘，避开识别出的 HUD 和受保护的前景。大幅转动时可能看到重复的景物。 |
 | … First-person near exclusion | 默认 0.75 个游戏单位（一般是米，0 关）：只对第一人称镜头，比这更近的东西（手、武器）不 warp |
 | Show (Debug) | 洋红色标出 HUD，绿色标出人物或武器遮罩。选好后关掉 ReShade 菜单查看。 |
 
 `Reflex2Warp.ini` 里还有 `PresentMode`（1 独立呈现 / 0 游戏帧内）、`PresentFpsCap`、`PresentLowLatencyQueue`、`PresentQueuedFrames`（1–3）、`LatencyReduction`（0–1）、`FollowGameCamera`、`WarpMovement`（1/0）、`WarpMovementThirdPerson`（1/0）、`ProtectCharacter`（1/0，默认 1）、`FrameGenerationSupport`（1/0）、`EdgeBlur`（0–2）、`NearExclusion`、`SensitivityAuto`、`TraceKey`（默认 121 = F10）。
+
+### 如何查看 Clean warp 是否生效
+
+`Reflex2Warp.ini` 中的 `CleanWarp` 可选 0（Off）、1（Auto，默认）和 2（Prefer for small turns）。旧配置里没有这一项时自动采用默认值。
+
+**Status** 里的 **Clean warp** 显示最近一秒有效 Warp 中使用固定相机的比例。鼠标悬停在下方的原因上，可以查看各项占比。**0% 也可能正常**。例如在 **In the game's frames** 模式下关闭帧生成时，Auto 会保留 GPU 执行前的输入更新。在 **Own presentation** 模式下，如果已到预计刷新时刻，或最近的 GPU 等待时间超过剩余时间，Auto 也会继续更新视角。
+
+快速转向、视差较大或绕角色转动时缺少人物遮罩，也会保留这种更新方式。如果运行时拒绝固定相机，后续画面会沿用原路径，直到重新创建 Frame Warp。
 
 ## 它怎么工作
 
@@ -119,7 +128,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
   最近 31 段的中位数就是灵敏度（水平、垂直分开测，垂直方向的正负号就是"是否反转 Y"）。
 - **游戏帧内模式**在 Present 时直接更新后缓冲。关闭帧生成时，鼠标转向直接用最新输入，手柄转向跟随游戏相机。
   开启帧生成后，每张画面从自己的相机时刻最多向前推一个输出帧间隔（上限 16.7 ms），并限制转角和平移来减轻边缘拉伸。无法可靠判断帧组时序时保留原画面。
-- 两种模式下，相机矩阵都放在上传堆里，一个高精度线程每 0.5 ms 用最新的目标视角（鼠标位置 / 游戏相机）重写，直到 GPU 执行完。
+- 两种模式都可以通过矩阵缓冲区更新视角，线程每 0.5 ms 刷新一次。**Clean warp** 会在录制命令时直接给出两个相机的矩阵，适用于转角小于 1.9° 且预计视差很小的画面。绕角色转动时，相机本身的位移也算在内。这些阈值来自 Latewarp 310.7.0 的合成场景测试，具体渲染方式由运行时决定，其他版本的表现可能不同。
 - **Reflex 标记**只认游戏自己的：插件自己线程上发出的，以及帧号没有被游戏开始过（这一帧没有 SIMULATION / INPUT 标记）的 PRESENT 标记都忽略。
   覆盖层的 Present 也会被 Streamline 的钩子记成 Reflex 帧，帧号涨得比游戏快得多（实测游戏 30 帧时每秒涨 250 左右），
   以前会让插件认错屏幕上是哪一帧、对不上那一帧的相机。`ReShade.log` 的 `capture:` 行最后写着忽略了多少。
@@ -141,9 +150,9 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 - 两种模式都能根据**游戏相机**修正视角，支持鼠标、手柄和键盘移动。
   游戏里的物体和角色动画仍然是游戏帧率（开帧生成时是帧生成的画面速率），走动时近处物体边缘会有补洞的痕迹。
   第三人称角色跟着相机一起跑，如果按相机的移动 warp，角色会被当成不动的场景：两帧之间往反方向滑一点，新帧出来再跳回去（横向跑动最明显）。
-  开启 **Smooth background motion as you move** 后，**Reduce character ghosting** 会根据环绕距离、深度轮廓和同帧可用的运动矢量估计人物范围。
+  **Reduce character ghosting** 会根据环绕距离、深度轮廓和同帧可用的运动矢量估计人物范围。
   自动估计环绕距离需要先转动几次镜头。缺少匹配的运动矢量时只用深度，附近的物体可能一起被固定，细发和被遮挡的部分也可能漏掉。
-  这项保护只减少平移带来的重影，角色动作依然按游戏或帧生成实际提供的画面更新。
+  人物保护对转动和移动都有效，角色动作依然按游戏或帧生成实际提供的画面更新。
   插件通过游戏给出的相机数据跟随手柄转向和走动，最多向前预测一个游戏帧（不超过 50 ms），不会直接读取摇杆。
 - 开着 DLSS 帧生成时，覆盖层只能按整次刷新显示它的每张画面。游戏帧率 × 倍数低于刷新率时，每张画面交替显示 1 次或 2 次刷新
   （240Hz 上 30 帧 × 6 = 每秒 180 张），所以动画（比如第三人称角色）看起来不如在可变刷新率显示器上只开帧生成时均匀。
@@ -204,6 +213,7 @@ build.bat
 - ReShade 插件头文件（`third_party/reshade`，BSD-3-Clause）、Dear ImGui 头文件（`third_party/imgui`，MIT），附各自的许可证文件。
 - MinHook（BSD-2-Clause），编译时拉取到 `deps/minhook`，静态链接进插件。
 - NGX SDK 头文件（NVIDIA 的许可），编译时从 NVIDIA 的公开 Streamline 仓库拉取，不在本仓库里。
+- 固定相机矩阵、镜像补边和第三人称环绕伪影的处理思路参考了 tomk134 的 [vodka-reflex2-framewarp-public](https://github.com/tomk134/vodka-reflex2-framewarp-public)。
 - Latewarp（NGX 功能 15）的调用方式参考了 chasmlol 的 [Warp Lab](https://github.com/chasmlol/reflex2-warp-lab)（MIT）。
 - 帧生成画面和 HUD 的合成、第一人称近处遮罩和边缘涂抹基于 chasmlol 的 [reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade)（MIT）。
 - HUD 捕获和独立呈现覆盖层的思路参考了 xPoiler 的 [Reshade-Asynchronous-Reprojection](https://github.com/xPoiler/Reshade-Asynchronous-Reprojection)（GPL-3.0），只借鉴思路，没有复制代码。

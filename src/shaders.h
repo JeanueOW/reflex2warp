@@ -262,39 +262,42 @@ float3 srgb_to_linear(float3 c)
 {
     return c <= 0.04045 ? c / 12.92 : pow((abs(c) + 0.055) / 1.055, 2.4);
 }
-// The strip the warp had to make up at the screen's edges (where the place a pixel came from lies outside the drawn
-// picture), smeared along the way the picture moved with what is drawn further in; the HUD is left out of it. Worked
-// out from the same matrices the warp runs with. (After chasmlol's reflex2-framewarp-reshade, MIT.)
-// (One return at the end: FXC warns X4000 about early returns ahead of the unrolled loop.)
+// Reflect uncovered pixels across the original picture's border, then map them back into the
+// warped image. Filtering only the reflected area avoids dragging stale border pixels inward.
 float3 edge_smear(int2 p, float3 here)
 {
     float3 result = here;
     const float2 at = float2(p) + 0.5;
-    const float2 ndc = float2(at.x / size.x * 2.0 - 1.0, 1.0 - at.y / size.y * 2.0);
+    const float2 ndc = at / size * float2(2, -2) + float2(-1, 1);
     const float4 from = mul(float4(ndc, 0.99999, 1.0), to_drawn);
-    const float2 came = from.w > 1e-6 ? from.xy / from.w : ndc * 4.0;
-    const float2 moved = float2(came.x - ndc.x, ndc.y - came.y) * size * 0.5;
-    const float shift = length(moved);
-    const float over = max((abs(came.x) - 1.0) * size.x, (abs(came.y) - 1.0) * size.y) * 0.5;
-    const float soft = max(3.0, shift * 0.2);
-    const float made_up = smoothstep(-soft, soft, over) * (1.0 - ui.Load(int3(p, 0)).a);
-    [branch] if (strength > 0.01 && made_up > 0.001 && shift >= 0.5)
+    [branch] if (strength > 0.01 && from.w > 1e-6 && any(abs(from.xy) > from.w))
     {
-        const float2 inward = -moved / shift;
-        const float reach = min(max(shift, over) * (0.5 + strength), 240.0);
-        const float noise = frac(52.9829189 * frac(dot(at, float2(0.06711056, 0.00583715))));
+        // A one-pixel inset keeps rounded taps on the valid side of both edges at a corner.
+        const float2 limit = (1.0 - 2.0 / size) * from.w;
+        const float2 reflected = 2.0 * clamp(from.xy, -limit, limit) - from.xy;
+        const float4 back = mul(float4(reflected, from.zw), from_drawn);
+        const float2 centre = clamp((back.xy / max(back.w, 1e-6) * float2(0.5, -0.5) + 0.5) * size, 0.5, size - 0.5);
+        const float2 delta = centre - at;
+        const float2 span = delta * min(0.2 * strength, 32.0 / max(length(delta), 1.0));
         float3 sum = 0.0;
         float weight = 0.0;
-        [unroll] for (int i = 0; i < 16; ++i)
+        [unroll] for (int i = 0; i < 8; ++i)
         {
-            const float2 q = at + inward * reach * ((i + noise) / 16.0 * 1.5 - 0.5);
-            const int2 k = clamp(int2(q), int2(0, 0), int2(size) - 1);
-            const float w = 1.0 - ui.Load(int3(k, 0)).a;
-            sum += warped.Load(int3(k, 0)).rgb * w;
+            const float2 q = centre + span * ((i + 0.5) * 0.25 - 1.0);
+            const int3 k = int3(clamp(q, 0.0, size - 1.0), 0);
+            const float w = all(q >= 0.0) && all(q < size) && ui.Load(k).a <= 0.001 && mask.Load(k) < 0.5 ? 1.0 : 0.0;
+            sum += warped.Load(k).rgb * w;
             weight += w;
         }
-        const float3 smear = weight > 0.01 ? sum / weight : here;
-        result = lerp(here, smear, made_up);
+        // A short reflection can land entirely on the HUD. Look a little further inward.
+        [branch] if (weight == 0.0)
+        {
+            const int3 k = int3(clamp(centre + 2.0 * delta / max(length(delta), 1.0), 0.0, size - 1.0), 0);
+            weight = ui.Load(k).a <= 0.001 && mask.Load(k) < 0.5 ? 1.0 : 0.0;
+            sum = warped.Load(k).rgb;
+        }
+        if (back.w > 1e-6 && weight > 0.0 && ui.Load(int3(p, 0)).a <= 0.001 && mask.Load(int3(p, 0)) < 0.5)
+            result = sum / weight;
     }
     return result;
 }

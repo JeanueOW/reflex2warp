@@ -54,6 +54,7 @@ void each(Settings& s, F&& f) {
     f("WeaponMask", s.weapon_mask);
     f("WeaponDepth", s.weapon_depth);
     f("FrameGenerationSupport", s.fg_support);
+    f("CleanWarp", s.clean_warp);
     f("EdgeBlur", s.edge_blur);
     f("NearExclusion", s.near_exclude);
 }

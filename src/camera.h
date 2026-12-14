@@ -91,6 +91,7 @@ struct Motion {
     float yaw = 0.0f, pitch = 0.0f;  // radians: to the right, up
     float move[3] = {};              // how far the eye moved: along the frame camera's right, the world's up, its forward
     int64_t known = 0;               // up to this moment it comes from the game's cameras (after it: continued)
+    bool sampled = false;            // exact sample or interpolation within one continuous shot
 };
 
 // The game's camera at time `qpc` (on the frames' input-time scale) relative to `base`: interpolated between the
@@ -103,6 +104,7 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, b
 // Mouse history: raw counts with the time they were read (the late-latch thread records them), so the
 // presenter can aim at where the mouse was a moment ago.
 void record_mouse(int64_t qpc, int64_t x, int64_t y);
-bool mouse_at(int64_t qpc, int64_t& x, int64_t& y);
+// A time past the newest sample still returns its counts, with *sampled false.
+bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled = nullptr);
 
 }  // namespace r2w::camera

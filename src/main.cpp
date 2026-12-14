@@ -124,6 +124,13 @@ const ImVec4 kGood(0.4f, 0.9f, 0.4f, 1.0f), kWarn(1.0f, 0.55f, 0.3f, 1.0f);
 
 void draw_third_person_settings(Settings& s) {
     ImGui::SeparatorText("Third-person games");
+    ImGui::BeginDisabled(!s.use_depth || s.weapon_mask);
+    changed(ImGui::Checkbox("Reduce character ghosting", &s.protect_character));
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Keep the character steady during turns and sideways movement.\n"
+                          "Works even with background motion smoothing off. Requires game depth.");
+
     const bool movement = s.follow_game_camera && s.warp_movement;
     ImGui::BeginDisabled(!movement);
     changed(ImGui::Checkbox("Smooth background motion as you move", &s.warp_movement_third_person));
@@ -132,24 +139,44 @@ void draw_third_person_settings(Settings& s) {
         ImGui::SetTooltip("Enable this in third-person games to smooth the scenery as you walk, run or strafe.\n"
                           "With it off, Frame Warp only follows camera turns in third person.");
 
-    const bool moving = movement && s.warp_movement_third_person;
-    ImGui::Indent();
-    ImGui::BeginDisabled(!moving || !s.use_depth || s.weapon_mask);
-    changed(ImGui::Checkbox("Reduce character ghosting", &s.protect_character));
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
-        ImGui::SetTooltip("Keep your character steady while the background moves.\n"
-                          "This helps reduce sliding and double images, especially when moving sideways.");
-    ImGui::Unindent();
-
+    if (s.protect_character && !s.use_depth)
+        ImGui::TextWrapped("Reducing character ghosting needs game depth in Advanced > Camera.");
+    else if (s.protect_character && s.weapon_mask)
+        ImGui::TextWrapped("The first-person weapon mask in Advanced > HUD and weapon replaces character ghosting reduction.");
     if (!s.follow_game_camera)
         ImGui::TextWrapped("Camera following is off in Advanced > Camera.");
     else if (!s.warp_movement)
         ImGui::TextWrapped("Warp for movement is off in Advanced > Camera.");
-    else if (moving && !s.use_depth)
-        ImGui::TextWrapped("Character protection needs game depth in Advanced > Camera.");
-    else if (moving && s.weapon_mask)
-        ImGui::TextWrapped("The first-person weapon mask in Advanced > HUD and weapon overrides character protection.");
+}
+
+void draw_clean_warp(Settings& s) {
+    const char* modes[] = {"Off", "Auto (default)", "Prefer for small turns"};
+    int mode = std::clamp(s.clean_warp, 0, 2);
+    if (ImGui::Combo("Clean warp (experimental)", &mode, modes, 3, -1)) {
+        s.clean_warp = mode;
+        changed(true);
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+        ImGui::SetTooltip("May reduce dotted edges on small turns. Large turns and parallax keep late updates.\n"
+                          "Auto requires recorded input at the target time. Prefer can also use a predicted view\n"
+                          "and may increase input latency. Off keeps late updates on every frame.");
+}
+
+void draw_route_status(const WarpStatus& st, const Settings& s) {
+    if (!s.enabled || s.clean_warp <= 0 || st.route_share[0] < 0.0f) return;
+    ImGui::Text("Clean warp (last active second)  %.0f%%", st.route_share[0] * 100.0f);
+    static const char* const reasons[] = {"", "off", "large turn", "parallax", "live or predicted input",
+                                          "no character mask", "invalid camera", "runtime rejected fixed cameras"};
+    static_assert(sizeof(reasons) / sizeof(*reasons) == kRoutes);
+    const float* most = std::max_element(st.route_share + 1, st.route_share + kRoutes);
+    if (*most >= 0.005f) {
+        ImGui::TextDisabled("Most common reason for late updates  %s (%.0f%%)", reasons[most - st.route_share], *most * 100.0f);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip) && ImGui::BeginTooltip()) {
+            for (int i = 1; i < kRoutes; ++i)
+                if (st.route_share[i] >= 0.005f) ImGui::Text("%s  %.0f%%", reasons[i], st.route_share[i] * 100.0f);
+            ImGui::EndTooltip();
+        }
+    }
 }
 
 void draw_overlay(reshade::api::effect_runtime*) {
@@ -253,12 +280,13 @@ void draw_overlay(reshade::api::effect_runtime*) {
                 ImGui::Text("  third-person pivot %.2f units ahead", st.pivot);
             }
         }
-        if (s.follow_game_camera && s.warp_movement && s.warp_movement_third_person && s.protect_character && s.use_depth && !s.weapon_mask) {
+        if (character_protection(s)) {
             if (st.character_mask)
                 ImGui::Text("Last character mask  %s", st.character_motion ? "depth + motion vectors" : "depth only");
             else
-                ImGui::TextWrapped("Character protection is waiting for a third-person camera and depth data.");
+                ImGui::TextWrapped("Character ghosting reduction is waiting for a third-person camera and depth data.");
         }
+        draw_route_status(st, s);
         ImGui::Text("HUD: %s", st.hud_source == HudSource::none ? "not kept in place (no HUD-less picture)" : hud_source_name(st.hud_source));
         if (st.hud_source == HudSource::streamline) {
             ImGui::SameLine();
@@ -293,8 +321,9 @@ void draw_overlay(reshade::api::effect_runtime*) {
     if (ImGui::CollapsingHeader("Frame generation and artefacts", 0)) {
         changed(ImGui::Checkbox("Warp with DLSS Frame Generation on", &s.fg_support));
         ImGui::TextDisabled("Off: Frame Warp pauses while frame generation runs.");
+        draw_clean_warp(s);
         changed(ImGui::SliderFloat("Edge blur", &s.edge_blur, 0.0f, 2.0f, s.edge_blur < 0.05f ? "off" : "%.1f", 0));
-        ImGui::TextDisabled("Smears the strip the warp has to make up at the screen's edges along the turn.");
+        ImGui::TextDisabled("Mirrors and softens the scenery at uncovered edges. Set to zero to disable.");
         changed(ImGui::SliderFloat("First-person near exclusion", &s.near_exclude, 0.0f, 2.0f, s.near_exclude < 0.01f ? "off" : "%.2f units", 0));
         ImGui::TextDisabled("First-person cameras only: what is nearer (hands, weapon) is not warped. Game units, usually metres.");
     }

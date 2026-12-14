@@ -438,7 +438,9 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, b
         const Rel& c = r[b];
         const double span = double(s[b].t - s[b - 1].t);
         const float u = span > 0.0 ? float(double(qpc - s[b - 1].t) / span) : 1.0f;
-        if (cut(a, c)) {  // not through a cut: the nearer camera
+        const bool discontinuous = cut(a, c);
+        out.sampled = qpc == s[b - 1].t || (!discontinuous && s[b].t - s[b - 1].t <= qpc_freq() / 10);
+        if (discontinuous) {  // not through a cut: the nearer camera
             set(u < 0.5f ? a : c);
         } else {
             out.yaw = a.yaw + (c.yaw - a.yaw) * u;
@@ -452,6 +454,7 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, b
     const Rel& last = r[n - 1];
     set(last);
     out.known = s[n - 1].t;
+    out.sampled = qpc == out.known;
     if (n >= 2 && !cut(r[n - 2], last)) {
         const Rel& prev = r[n - 2];
         const int64_t span = s[n - 1].t - s[n - 2].t;
@@ -499,12 +502,14 @@ void record_mouse(int64_t qpc, int64_t x, int64_t y) {
     g_mouse_n = std::min(g_mouse_n + 1, kMouse);
 }
 
-bool mouse_at(int64_t qpc, int64_t& x, int64_t& y) {
+bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
     std::lock_guard<std::mutex> lock(g_mouse_mutex);
+    if (sampled) *sampled = false;
     if (!g_mouse_n) return false;
     const int oldest = (g_mouse_next + kMouse - g_mouse_n) % kMouse;
     const MouseSample& last = g_mouse[(g_mouse_next + kMouse - 1) % kMouse];
     const MouseSample& first = g_mouse[oldest];
+    if (sampled) *sampled = qpc >= first.qpc && qpc <= last.qpc;
     if (qpc >= last.qpc) {
         x = last.x;
         y = last.y;

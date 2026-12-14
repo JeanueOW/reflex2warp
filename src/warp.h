@@ -1,7 +1,8 @@
 #pragma once
 // Frame Warp: frames are re-projected with NVIDIA's Latewarp (Reflex 2 Frame Warp, NGX feature 15) to the
 // camera rotation the mouse has reached by the time the GPU runs the warp. The camera matrix buffer is
-// rewritten every half millisecond until then.
+// rewritten every half millisecond until then. For small corrections the add-on can also supply the
+// two cameras at recording time (see WarpRoute).
 //
 // Two ways to show the result:
 //  * own presentation (default): every game frame is captured at present time (finished picture, HUD-less
@@ -51,6 +52,10 @@ struct SlTag {
 // True while the add-on records its own commands into a command list (the HUD tracker ignores them).
 extern thread_local bool t_own_commands;
 
+// How each submitted warp supplied its camera, or why it kept late updates.
+enum class WarpRoute : int { clean, off, turn, moving, live, no_mask, invalid, unsupported, count };
+constexpr int kRoutes = int(WarpRoute::count);
+
 struct WarpStatus {
     char state[256] = "starting";   // what the warp does this frame, or why it does not
     char latewarp[256] = "not created";
@@ -86,6 +91,7 @@ struct WarpStatus {
     float shown_fps = 0.0f;         // distinct pictures the presenter moved on to per second
     int turn_source = 0;            // last warp: 1 mouse, 2 game camera, 3 both
     bool movement_warped = false;   // ...and moves it with the camera's position (else it turns around the pivot)
+    float route_share[kRoutes] = {-1.0f};  // last active second by WarpRoute, -1 until measured
     float late_share = 0.0f;        // share of the presenter's frames that came later than one refresh (last second)
     float show_delay_ms = 0.0f;     // input of a game frame to the presenter showing it (smoothed)
     float aim_delay_ms = 0.0f;      // how far back the presenter aims (the rest of the delay is taken back)

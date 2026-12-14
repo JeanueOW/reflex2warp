@@ -265,6 +265,7 @@ struct CamParams {
     float pitch0 = 0.0f;            // camera pitch of the rendered frame, radians
     float vfov = 1.0f, aspect = 16.0f / 9.0f;
     float orbit = 0.0f;             // the camera turns around a point this far in front of it (0: around itself)
+    bool character_mask = false;    // this picture has a third-person mask, independent of the current settings
     float near_o = 0.1f, far_o = 1000.0f;  // the warp's projection (its depth texture is written with it)
     camera::Pose base;              // the frame's own camera (views that follow the game's camera)
 };
@@ -274,6 +275,8 @@ struct CamParams {
 struct View {
     float yaw = 0.0f, pitch = 0.0f;
     float eye[3] = {};
+    bool valid = false;    // mouse or camera available, including live and predicted views
+    bool sampled = false;  // the requested time was covered by input history
 };
 
 // The direction of a view turned `yaw` right and `dpitch` up from the rendered camera (in its frame: x right, y up,
@@ -302,21 +305,29 @@ View clamped(const CamParams& c, View v) {
     return v;
 }
 
-// Latewarp's matrices for the view `v`.
-void build_matrix(float out[32], const CamParams& c, const View& v) {
+// The two cameras of the view `v`, as Latewarp takes them (row vectors): the rendered picture's world-to-view matrix
+// (its camera at the origin), the shown view's, and the projection of both (the warp's depth is written with it).
+struct Cameras {
+    DirectX::XMMATRIX rendered, target, proj;
+};
+
+Cameras view_cameras(const CamParams& c, const View& v) {
     using namespace DirectX;
     float eye[3] = {v.eye[0], v.eye[1], v.eye[2]};
     if (c.extra_yaw != 0.0f) add_orbit(c, v.yaw, v.pitch, v.yaw + c.extra_yaw, v.pitch, eye);  // the test turn
     const XMVECTOR up = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
     const float near_o = std::max(c.near_o, 1e-5f), far_o = std::max(c.far_o, near_o * 2.0f);
-    const XMMATRIX proj = XMMatrixPerspectiveFovLH(c.vfov, c.aspect, near_o, far_o);
-    const XMVECTOR f0 = view_forward(c, 0.0f, 0.0f), f1 = view_forward(c, v.yaw + c.extra_yaw, v.pitch);
-    const XMVECTOR eye_r = XMVectorZero();
-    const XMVECTOR eye_t = XMVectorSet(eye[0], eye[1], eye[2], 0.0f);
-    const XMMATRIX rendered = XMMatrixLookToLH(eye_r, f0, up) * proj;
-    const XMMATRIX target = XMMatrixLookToLH(eye_t, f1, up) * proj;
+    Cameras k;
+    k.proj = XMMatrixPerspectiveFovLH(c.vfov, c.aspect, near_o, far_o);
+    k.rendered = XMMatrixLookToLH(XMVectorZero(), view_forward(c, 0.0f, 0.0f), up);
+    k.target = XMMatrixLookToLH(XMVectorSet(eye[0], eye[1], eye[2], 0.0f), view_forward(c, v.yaw + c.extra_yaw, v.pitch), up);
+    return k;
+}
+
+void build_matrix(float out[32], const Cameras& k) {
+    using namespace DirectX;
     // Row vectors: target clip -> world -> rendered clip.
-    const XMMATRIX m = XMMatrixInverse(nullptr, target) * rendered;
+    const XMMATRIX m = XMMatrixInverse(nullptr, k.target * k.proj) * (k.rendered * k.proj);
     const XMMATRIX mi = XMMatrixInverse(nullptr, m);
     XMFLOAT4X4 a, b;
     XMStoreFloat4x4(&a, m);
@@ -325,24 +336,118 @@ void build_matrix(float out[32], const CamParams& c, const View& v) {
     std::memcpy(out + 16, &b, 64);
 }
 
+void build_matrix(float out[32], const CamParams& c, const View& v) {
+    build_matrix(out, view_cameras(c, v));
+}
+
+template <size_t N> bool finite_matrix(const float (&m)[N]) {
+    for (float x : m)
+        if (!std::isfinite(x)) return false;
+    return true;
+}
+
+// The blit must use exactly the same view as the warp, including the debug turn.
+struct FixedView {
+    float cameras[64];  // target view, projection, rendered view, projection
+    float matrix[32];   // edge blur
+};
+
+bool build_fixed(FixedView& out, const Cameras& k) {
+    using namespace DirectX;
+    const XMMATRIX m[4] = {k.target, k.proj, k.rendered, k.proj};
+    for (int i = 0; i < 4; ++i) XMStoreFloat4x4(reinterpret_cast<XMFLOAT4X4*>(out.cameras + 16 * i), m[i]);
+    if (!finite_matrix(out.cameras)) return false;
+    build_matrix(out.matrix, k);
+    return finite_matrix(out.matrix);
+}
+
+// tomk134's Latewarp notes suggest a cheaper gather for small turns with fixed matrices. The exact
+// kernel is runtime-dependent. On 310.7.0 this reduced dotted edges for rotations, but eroded nearby
+// objects during translation, including an orbit around an otherwise stationary character.
+constexpr float kCleanTurn = 1.9f * 3.14159265f / 180.0f;
+constexpr float kCleanShift = 1.5f, kCleanExit = 2.0f;  // estimated pixels of parallax
+constexpr float kThirdPersonPivot = 0.3f;
+
+WarpRoute clean_route(const CamParams& c, const View& v, uint32_t height, bool was_clean, FixedView& out) {
+    if (!height || !(c.vfov > 0 && c.vfov < 3.14159265f && c.aspect > 0 && c.near_o > 0 && c.far_o > c.near_o) ||
+        !std::isfinite(c.far_o) || !std::isfinite(c.aspect) || !std::isfinite(c.pitch0) || !std::isfinite(c.orbit) ||
+        !std::isfinite(v.yaw + c.extra_yaw) || !std::isfinite(v.pitch) || !finite_matrix(v.eye)) return WarpRoute::invalid;
+
+    // Yaw and pitch are rotations about orthogonal axes. Their half-angle cosines multiply.
+    const float yaw = v.yaw + c.extra_yaw;
+    const float pitch0 = std::clamp(c.pitch0, -1.5f, 1.5f);
+    const float pitch = std::clamp(pitch0 + v.pitch, -1.5f, 1.5f) - pitch0;
+    if (std::fabs(yaw) >= kCleanTurn || std::fabs(pitch) >= kCleanTurn ||
+        std::cos(0.5f * yaw) * std::cos(0.5f * pitch) <= std::cos(0.5f * kCleanTurn)) return WarpRoute::turn;
+
+    float eye[3] = {v.eye[0], v.eye[1], v.eye[2]};
+    if (c.extra_yaw != 0.0f) add_orbit(c, v.yaw, v.pitch, yaw, v.pitch, eye);
+    const float d2 = eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2];
+    if (d2 > 0) {
+        const bool third_person = c.orbit >= kThirdPersonPivot;
+        if (third_person && !c.character_mask) return WarpRoute::no_mask;
+        // A post halfway to the character can move twice as far as the pivot against distant scenery.
+        const float z = third_person ? 0.5f * c.orbit : std::max(g_settings.near_exclude, 4.0f * c.near_o);
+        const float limit = (was_clean ? kCleanExit : kCleanShift) * 2.0f * std::tan(0.5f * c.vfov) * z / float(height);
+        if (!(d2 <= limit * limit)) return WarpRoute::moving;
+    }
+    return build_fixed(out, view_cameras(c, v)) ? WarpRoute::clean : WarpRoute::invalid;
+}
+
+// Only the thread using the feature updates these counts. The panel can read the last completed
+// interval even while opening ReShade pauses the warp.
+std::atomic<float> g_route_share[kRoutes] = {-1.0f};
+struct RouteHistory {
+    int mode = -1;
+    int64_t start = 0, last = 0;
+    uint64_t next = 0;
+    bool clean = false;
+    unsigned count[kRoutes] = {}, total = 0;
+
+    bool begin(int setting, uint64_t frame, int64_t now) {
+        if (mode != setting || frame != next || now - last > qpc_freq() / 10) {
+            *this = {};
+            mode = setting;
+            start = now;
+        }
+        return clean;
+    }
+    void submitted(WarpRoute route, uint64_t frame, int64_t now) {
+        clean = route == WarpRoute::clean;
+        next = frame + 1;
+        last = now;
+        ++count[int(route)];
+        ++total;
+        if (now - start < qpc_freq()) return;
+        for (int i = 0; i < kRoutes; ++i) {
+            g_route_share[i] = float(count[i]) / float(total);
+            count[i] = 0;
+        }
+        start = now;
+        total = 0;
+    }
+};
+
+void store_matrix(float* dst, const float (&m)[32]) {
+    std::memcpy(dst, m, sizeof(m));
+    _mm_sfence();
+}
+
 void write_matrix_view(float* dst, const CamParams& c, const View& v) {
     if (!dst) return;
     float m[32];
     build_matrix(m, c, v);
-    for (float v : m) {
-        if (!std::isfinite(v)) {
-            std::memset(m, 0, sizeof(m));
-            for (int i = 0; i < 4; ++i) m[i * 5] = m[16 + i * 5] = 1.0f;
-            break;
-        }
+    if (!finite_matrix(m)) {
+        std::memset(m, 0, sizeof(m));
+        for (int i = 0; i < 4; ++i) m[i * 5] = m[16 + i * 5] = 1.0f;
     }
-    std::memcpy(dst, m, sizeof(m));
-    _mm_sfence();
+    store_matrix(dst, m);
 }
 
 // The view turned by the mouse, from the counts the frame was rendered with to (x, y).
 View mouse_view(const CamParams& c, int64_t x, int64_t y) {
     View v;
+    v.valid = true;
     v.yaw = float(x - c.ref_x) * c.yaw_per_count;
     v.pitch = float(y - c.ref_y) * c.pitch_per_count;
     v = clamped(c, v);
@@ -490,7 +595,15 @@ struct LatewarpFeature {
     unsigned frame_id = 0;
     unsigned last_error = 0;
     char status[256] = "not created yet";
+    FixedView fixed = {};  // stable addresses for the runtime's four camera parameters
+    RouteHistory routes;
+    bool fixed_failed = false;
 } g_lw;  // used by one thread at a time: the present thread (in the game's frames) or the presenter
+
+void reset_routes() {
+    g_lw.routes = {};
+    g_route_share[0] = -1.0f;
+}
 
 std::mutex g_grave_mutex;
 std::vector<std::pair<uint64_t, ComPtr<ID3D12Resource>>> g_grave;  // released some presents later
@@ -837,12 +950,6 @@ int64_t aim_delay() {
     return int64_t(double(g_show_delay.load()) * keep);
 }
 
-// The mouse position the presenter's frames are turned to.
-void presenter_mouse(int64_t now, int64_t& x, int64_t& y) {
-    const int64_t d = aim_delay();
-    if (d <= 0 || !camera::mouse_at(now - d, x, y)) g_input.read(x, y);
-}
-
 // The presenter shows a newly captured frame for the first time, in its frame meant to be seen at `at` (QPC).
 void note_shown(const CamParams& c, int64_t at) {
     const auto smooth = [at](std::atomic<int64_t>& delay, int64_t since) {
@@ -875,6 +982,8 @@ bool movement_warped() { return g_settings.warp_movement && (g_settings.warp_mov
 bool camera_view_at(const CamParams& c, int64_t aim, int64_t now, bool mouse, bool move, View& v, bool in_game = false) {
     camera::Motion m;
     if (!camera::motion_at(aim, c.base, !mouse, m, in_game)) return false;
+    v.valid = true;
+    v.sampled = m.sampled;
     v.yaw = m.yaw;
     v.pitch = m.pitch;
     if (move)
@@ -896,17 +1005,24 @@ bool camera_view_at(const CamParams& c, int64_t aim, int64_t now, bool mouse, bo
     return true;
 }
 
-View presenter_view(int64_t now, const CamParams& c) {
+View presenter_view(int64_t at, const CamParams& c) {
     if (g_settings.follow_game_camera && c.base.ok) {
         const double keep = 1.0 - std::clamp(double(g_settings.latency_reduction), 0.0, 1.0);
-        const int64_t aim = now - int64_t(double(g_cam_delay.load()) * keep);
+        const int64_t aim = at - int64_t(double(g_cam_delay.load()) * keep);
         View v;
-        if (camera_view_at(c, aim, now, mouse_in_use(now), movement_warped(), v)) return clamped(c, v);
+        if (camera_view_at(c, aim, at, mouse_in_use(at), movement_warped(), v)) {
+            v.sampled = v.sampled && aim < at;
+            return clamped(c, v);
+        }
     }
     int64_t x, y;
-    presenter_mouse(now, x, y);
+    const int64_t delay = aim_delay();
+    bool sampled = false;
+    if (delay <= 0 || !camera::mouse_at(at - delay, x, y, &sampled)) g_input.read(x, y);
     g_turn_source.store(1, std::memory_order_relaxed);
-    return mouse_view(c, x, y);
+    View v = mouse_view(c, x, y);
+    v.sampled = sampled;
+    return v;
 }
 
 void write_presenter_matrix(float* dst, const CamParams& c, int64_t now) { write_matrix_view(dst, c, presenter_view(now, c)); }
@@ -950,11 +1066,28 @@ View game_view(int64_t now, const CamParams& c, const GameTarget& target, int64_
         const int64_t aim = fg ? std::min(now, c.base.t + target.lead) : now;
         View v;
         if (!camera_view_at(c, aim, now, mouse, target.move, v, true)) return {};
+        v.sampled = v.sampled && fg && aim == c.base.t + target.lead;
         return limit_game_view(c, v, fg);
     }
     g_turn_source.store(1, std::memory_order_relaxed);
-    if (fg && c.ref_qpc + target.lead < now && !camera::mouse_at(c.ref_qpc + target.lead, x, y)) return {};
-    return limit_game_view(c, mouse_view(c, x, y), fg);
+    bool sampled = false;
+    if (fg && c.ref_qpc + target.lead < now && !camera::mouse_at(c.ref_qpc + target.lead, x, y, &sampled)) return {};
+    View v = mouse_view(c, x, y);
+    v.sampled = sampled;
+    return limit_game_view(c, v, fg);
+}
+
+// Cheap rejection before sampling. The camera or mouse history must also cover the requested time.
+bool game_aim_elapsed(const CamParams& c, const GameTarget& target, int64_t now) {
+    if (target.lead <= 0) return false;
+    const int64_t ref = target.follow && c.base.ok ? c.base.t : c.ref_qpc;
+    return ref > 0 && now - ref >= target.lead;
+}
+
+// The presenter latches at max(now, due). After the deadline even an interpolated target moves
+// on every update. Keep latching if recent queue waits suggest the GPU may miss that deadline.
+bool presenter_aim_stable(int64_t due, int64_t now) {
+    return g_settings.latency_reduction < 1.0f && due > now && qpc_ms(due - now) > g_pres_gpu_wait_hi.load();
 }
 
 bool latch_slot(Slot& s, uint64_t done, int64_t now, int64_t x, int64_t y) {
@@ -1077,6 +1210,8 @@ void release_latewarp(bool params_too) {
     hooks::set_own_handle(nullptr);
     g_lw.handle = nullptr;
     g_lw.w = g_lw.h = 0;
+    g_lw.fixed_failed = false;
+    reset_routes();
     if (params_too) {
         if (g_lw.params && api && loaded) {
             std::lock_guard<std::recursive_mutex> lock(hooks::ngx_mutex());
@@ -1157,9 +1292,36 @@ struct WarpInputs {
     ID3D12Resource* ui = nullptr;
     ID3D12Resource* depth = nullptr;
     ID3D12Resource* mask = nullptr;
-    ID3D12Resource* matrix = nullptr;
+    ID3D12Resource* matrix = nullptr;   // the matrix buffer the GPU reads (late-latched)
+    WarpRoute route = WarpRoute::off;
     uint32_t w = 0, h = 0;
 };
+
+// Evaluate a candidate only when it could replace a late update. In Auto, a timestamp in the
+// past is insufficient: the game can still be computing that pose or the mouse history can be short.
+template <typename Sample>
+WarpRoute select_route(const CamParams& c, uint32_t height, uint64_t frame, int64_t now, bool can_sample, Sample sample) {
+    const int mode = std::clamp(g_settings.clean_warp, 0, 2);
+    const bool was_clean = g_lw.routes.begin(mode, frame, now);
+    if (!mode) return WarpRoute::off;
+    if (g_lw.fixed_failed) return WarpRoute::unsupported;
+    if (mode == 1 && !can_sample) return WarpRoute::live;
+    const View v = sample();
+    if (!v.valid) return WarpRoute::invalid;
+    if (mode == 1 && !v.sampled) return WarpRoute::live;
+    return clean_route(c, v, height, was_clean, g_lw.fixed);
+}
+
+// NGX parameters are reused. Clear both directions explicitly so a previous view cannot leak
+// into a later evaluation when the camera source changes.
+template <typename Params>
+void bind_camera(Params* p, ID3D12Resource* matrix, float* cameras) {
+    p->Set("Latewarp.MatrixBuffer", cameras ? nullptr : static_cast<void*>(matrix));
+    p->Set("Latewarp.WorldToViewMatrix", static_cast<void*>(cameras));
+    p->Set("Latewarp.ViewToClipMatrix", cameras ? static_cast<void*>(cameras + 16) : nullptr);
+    p->Set("Latewarp.PrevRenderedWorldToViewMatrix", cameras ? static_cast<void*>(cameras + 32) : nullptr);
+    p->Set("Latewarp.PrevRenderedViewToClipMatrix", cameras ? static_cast<void*>(cameras + 48) : nullptr);
+}
 
 bool evaluate_latewarp(ID3D12GraphicsCommandList* list, const WarpInputs& in) {
     const hooks::NgxApi* api = hooks::ngx();
@@ -1179,7 +1341,7 @@ bool evaluate_latewarp(ID3D12GraphicsCommandList* list, const WarpInputs& in) {
     set_subrect(p, "Latewarp.NoWarpMask", in.mask ? in.w : 0u, in.mask ? in.h : 0u);
     set_subrect(p, "Latewarp.Backbuffer", 0u, 0u);
     set_subrect(p, "Latewarp.MV", 0u, 0u);
-    p->Set("Latewarp.MatrixBuffer", static_cast<void*>(in.matrix));
+    bind_camera(p, in.matrix, in.route == WarpRoute::clean ? g_lw.fixed.cameras : nullptr);
     p->Set("Latewarp.DepthInverted", 0u);  // the stand-in depth is constant; a pure rotation does not depend on it
     p->Set("Latewarp.EvalFlags", 0u);
     p->Set("Latewarp.UsePremultiplyUIAlpha", 0u);
@@ -1196,6 +1358,11 @@ bool evaluate_latewarp(ID3D12GraphicsCommandList* list, const WarpInputs& in) {
         std::snprintf(g_lw.status, sizeof(g_lw.status), "evaluate failed: 0x%08X %s", unsigned(r), ngx_result_hint(unsigned(r)));
         if (unsigned(r) != g_lw.last_error) logf(Log::error, "Frame Warp %s", g_lw.status);
         g_lw.last_error = unsigned(r);
+        if (in.route == WarpRoute::clean) {
+            // The failed call could have recorded commands. Use a fresh list on the next picture.
+            g_lw.fixed_failed = true;
+            logf(Log::warning, "Fixed cameras failed, keeping late updates until Frame Warp is recreated");
+        }
         return false;
     }
     if (g_lw.last_error) std::snprintf(g_lw.status, sizeof(g_lw.status), "running (%ux%u)", in.w, in.h);
@@ -1913,10 +2080,10 @@ float chosen_pivot() {
 // The camera is a first-person one (it turns around itself).
 bool first_person() {
     if (g_settings.pivot_mode == 1) return true;
-    if (g_settings.pivot_mode == 2) return g_settings.pivot_distance < 0.3f;
+    if (g_settings.pivot_mode == 2) return g_settings.pivot_distance < kThirdPersonPivot;
     int samples = 0;
     const float d = camera::pivot_estimate(&samples);
-    return samples >= 5 && d < 0.3f;
+    return samples >= 5 && d < kThirdPersonPivot;
 }
 
 // Takes a free slot, resets its list and picks this frame's HUD-less picture, depth and camera.
@@ -2155,10 +2322,9 @@ bool character_motion(const Prep& p, TagEntry& tag, uint32_t& width, uint32_t& h
 }
 
 // Shared by ordinary and generated pictures. The presenter reuses this mask for each warp of the captured colour.
+// The mask also limits how much character colour bleeds into the background during an orbit.
 void record_character_mask(Prep& p, ID3D12Resource* depth, ID3D12Resource* mask) {
-    if (!g_settings.protect_character || !g_settings.warp_movement_third_person ||
-        !g_settings.follow_game_camera || !g_settings.warp_movement || !g_settings.use_depth || g_settings.weapon_mask ||
-        p.cam_match != 2 || p.depth_source == DepthSource::none || !(p.orbit >= 0.3f)) return;
+    if (!character_protection(g_settings) || p.cam_match != 2 || p.depth_source == DepthSource::none || !(p.orbit >= kThirdPersonPivot)) return;
     Frame& f = g_frame;
     auto* L = p.L;
     p.masked = p.character_mask = true;
@@ -2488,6 +2654,7 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
     // Turning around a point in front of the camera moves near things differently from far ones: only
     // with the game's depth.
     c.orbit = p.depth_source != DepthSource::none ? p.orbit : 0.0f;
+    c.character_mask = p.character_mask;
     c.near_o = p.near_o;
     c.far_o = p.far_o;
     // Turns that follow the game's camera need this frame's own camera.
@@ -2680,7 +2847,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     if (g_fg.on && g_settings.hud_enable && !p.hud_used) ++g_fg.bare;
     write_srv(p.base + kBlitSrv + 0, f.out.Get(), kWarpFormat);
     write_srv(p.base + kBlitSrv + 1, p.hud_used ? f.ui.Get() : nullptr, p.hud_used ? kWarpFormat : DXGI_FORMAT_R8G8B8A8_UNORM);
-    write_srv(p.base + kBlitSrv + 2, f.mask.Get(), kMaskFormat);
+    write_srv(p.base + kBlitSrv + 2, p.masked ? f.mask.Get() : nullptr, kMaskFormat);
 
     // Frame Warp.
     WarpInputs in;
@@ -2693,7 +2860,16 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     in.w = w;
     in.h = h;
     const bool big_ui = frame < g_big_ui_until;  // a menu or another large UI: the frame as the game drew it
+    if (!big_ui && timed) {
+        const int64_t now = qpc_now();
+        in.route = select_route(cam, h, frame, now, game_aim_elapsed(cam, target, now), [&] {
+            int64_t x, y;
+            g_input.read(x, y);
+            return game_view(now, cam, target, x, y);
+        });
+    }
     const bool warped = !big_ui && timed && evaluate_latewarp(L, in);
+    const bool clean = warped && in.route == WarpRoute::clean;
 
     // The warped picture into the back buffer.
     if (warped) {
@@ -2725,8 +2901,11 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
         return;
     }
 
-    // Submit on the present queue, after anything ReShade still has queued.
-    if (warped) {
+    // Submit on the present queue, after anything ReShade still has queued. (The blit's edge smear reads the slot's
+    // matrix buffer: after a clean pass it holds that pass's view and stays as it is.)
+    if (clean) {
+        store_matrix(s.matrix_ptr, g_lw.fixed.matrix);
+    } else if (warped) {
         int64_t x, y;
         g_input.read(x, y);
         write_matrix_view(s.matrix_ptr, cam, game_view(qpc_now(), cam, target, x, y));
@@ -2735,6 +2914,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     ID3D12CommandQueue* native_queue = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
     ID3D12CommandList* lists[] = {s.exec};
     native_queue->ExecuteCommandLists(1, lists);
+    if (warped) g_lw.routes.submitted(in.route, frame, qpc_now());
     const uint64_t value = ++g_dev.fence_next;
     native_queue->Signal(g_dev.fence.Get(), value);
     {
@@ -2742,7 +2922,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
         s.cam = cam;
         s.target = target;
         s.fence_value = value;
-        s.active = warped;
+        s.active = warped && !clean;
     }
 
     st.record_ms = qpc_ms(qpc_now() - t0);
@@ -3137,6 +3317,7 @@ struct Samples {
 };
 
 void presenter_loop(Overlay& overlay, HANDLE timer) {
+    uint64_t sequence = 0;
     char why[256] = "";
     char last_error[256] = "";
     int64_t retry_after = 0, last_present = 0, fps_start = qpc_now();
@@ -3159,6 +3340,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         overlay.show(false);
         g_pres_shown = false;
         shown_prev = 0;
+        g_lw.routes = {};
         stay_now = shown_seq = 0;
     };
     const auto error = [&](const char* text, double retry_ms) {
@@ -3172,6 +3354,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
     };
 
     while (!g_pres_stop.load()) {
+        ++sequence;
         overlay.pump();
         if (qpc_ms(qpc_now() - fps_start) >= 1000.0) {
             const double ms = qpc_ms(qpc_now() - fps_start);
@@ -3295,6 +3478,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         {
             std::lock_guard<std::mutex> lock(g_sets_mutex);
             if (g_pub.generation != current_gen) {
+                g_lw.routes = {};
                 current = -1;
                 current_gen = g_pub.generation;
                 stay_now = shown_seq = 0;
@@ -3413,8 +3597,12 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         in.matrix = ps.matrix.Get();
         in.w = w;
         in.h = h;
+        const int64_t aim_now = qpc_now();
+        in.route = select_route(shown.cam, h, sequence, aim_now, presenter_aim_stable(due, aim_now),
+                                [&] { return presenter_view(std::max(aim_now, due), shown.cam); });
         if (!evaluate_latewarp(L, in)) {
             L->Close();
+            if (in.route == WarpRoute::clean && g_lw.fixed_failed) continue;
             char text[300];
             std::snprintf(text, sizeof(text), "Frame Warp failed: %s", g_lw.status);
             error(text, 1000.0);
@@ -3463,10 +3651,15 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
             continue;
         }
 
-        write_presenter_matrix(ps.matrix_ptr, shown.cam, std::max(qpc_now(), due));
+        // (The blit's edge smear reads the slot's matrix buffer: after a clean pass it holds that pass's view.)
+        if (in.route == WarpRoute::clean)
+            store_matrix(ps.matrix_ptr, g_lw.fixed.matrix);
+        else
+            write_presenter_matrix(ps.matrix_ptr, shown.cam, std::max(qpc_now(), due));
         ID3D12CommandList* lists[] = {ps.exec};
         ps.submitted = qpc_now();
         g_pres.queue->ExecuteCommandLists(1, lists);
+        g_lw.routes.submitted(in.route, sequence, ps.submitted);
         ps.timed = g_pres.ts_heap != nullptr;
         const HRESULT hr = overlay.swapchain()->Present(1, 0);
         const uint64_t value = ++g_pres.fence_next;
@@ -3476,7 +3669,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
             ps.cam = shown.cam;
             ps.target = due;
             ps.fence_value = value;
-            ps.active = true;
+            ps.active = in.route != WarpRoute::clean;
         }
         ps.held[0] = shown.color;
         ps.held[1] = shown.ui;
@@ -3621,6 +3814,7 @@ WarpStatus Warp::status() const {
     st.gpu_work_ms = g_pres_gpu_work.load();
     st.queued_frames = g_pres_queued.load();
     st.turn_source = g_turn_source.load();
+    for (int i = 0; i < kRoutes; ++i) st.route_share[i] = g_route_share[i].load();
     st.presented = g_pres_presented.load();
     std::lock_guard<std::mutex> pres_lock(g_pres_status_mutex);
     std::memcpy(st.overlay, g_pres_status, sizeof(st.overlay));
@@ -3718,9 +3912,7 @@ void Warp::on_sl_tag(const SlTag& t) {
         if (t.until_present && t.has_index && g_settings.hud_enable && g_settings.hud_streamline)
             store_tag(t.type == 69 ? g_tags_alpha : g_tags_ui, t);
     } else if (t.type == 1) {  // motion vectors, only read together with this frame's depth
-        if (t.until_present && t.has_index && g_settings.use_depth && g_settings.protect_character && g_settings.warp_movement_third_person &&
-            g_settings.follow_game_camera && g_settings.warp_movement && !g_settings.weapon_mask)
-            store_tag(g_tags_motion, t);
+        if (t.until_present && t.has_index && character_protection(g_settings)) store_tag(g_tags_motion, t);
     } else if (t.type == 0) {  // depth (only one that is valid until present; otherwise the DLSS copy)
         if (!g_settings.use_depth || !t.until_present) return;
         store_tag(g_tags_depth, t);
@@ -3870,6 +4062,7 @@ void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchai
             hide_overlay("own presentation is off");
         }
         g_turn_source = 0;
+        reset_routes();
         g_overlay_mode = overlay_mode;
     }
 
@@ -3887,7 +4080,7 @@ void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchai
             std::lock_guard<std::mutex> lock(g_status_mutex);
             st.pivot = g_status.pivot;
             st.movement_warped = g_status.movement_warped;
-            if (g_settings.protect_character && g_settings.warp_movement_third_person) {
+            if (character_protection(g_settings)) {
                 st.character_mask = g_status.character_mask;
                 st.character_motion = g_status.character_motion;
             }

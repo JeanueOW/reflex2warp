@@ -32,7 +32,8 @@ struct Settings {
     // the game's pictures. The character moves with the camera, and a warp for the camera's movement would treat it as
     // scenery: it would slide back between pictures and jump forward with each new one.
     bool warp_movement_third_person = false;
-    bool protect_character = true;  // keep the moving third-person foreground out of the camera translation
+    // Protect the character during turns as well as movement, when a third-person pivot and depth are available.
+    bool protect_character = true;
 
     // Camera model: how far the game's camera turns per raw mouse count.
     bool sens_auto = true;      // measured from the game's camera (Streamline constants); the values below are then
@@ -76,7 +77,10 @@ struct Settings {
     bool fg_support = true;
 
     // Artefacts.
-    float edge_blur = 1.0f;      // smear over the strip the warp has to make up at the screen's edges (0 off, up to 2)
+    // Fix the camera at recording time for small turns with little parallax.
+    // 0 off, 1 only when history covers the target, 2 also allow live or predicted views.
+    int clean_warp = 1;
+    float edge_blur = 1.0f;      // mirror and soften uncovered screen edges (0 off, up to 2)
     float near_exclude = 0.75f;  // first-person cameras: nearer than this (game units, usually metres) is not warped (0 off)
 
     // Debugging.
@@ -87,5 +91,8 @@ struct Settings {
 extern Settings g_settings;
 void load_settings();
 void save_settings();
+
+// Third-person character protection is on (it needs the game's depth; the first-person weapon mask replaces it).
+inline bool character_protection(const Settings& s) { return s.protect_character && s.use_depth && !s.weapon_mask; }
 
 }  // namespace r2w
