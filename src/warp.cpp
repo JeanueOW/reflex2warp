@@ -259,8 +259,10 @@ bool compile_shaders() {
 
 // Captured with the picture. A queued list may outlive the group that produced it.
 struct GameTarget {
-    int64_t lead = 0;  // positive: advance from this picture by one FG interval at most. Zero: aim at now.
+    int64_t lead = 0;     // positive: advance from this picture by one FG interval at most. Zero: aim at now, but see horizon.
     bool follow = false, move = false;
+    int64_t horizon = 0;  // without FG: at most this far past the picture's own input (0: no limit) ...
+    float reach = 1.0f;   // ... then this share of the rest of the way to the newest input (the latency setting)
 };
 
 struct CamParams {
@@ -1334,6 +1336,46 @@ View limit_game_view(const CamParams& c, View v, bool fg, float phase, bool smoo
     return v;
 }
 
+// Without Frame Generation the game's own latency can be several frames (Monster Hunter Wilds: three or four at
+// 60 fps). Following the input all the way there turns a fast pan by many degrees per picture: Latewarp fills a
+// wide strip at the screen's edge with mirrored scenery and near objects appear twice. A picture follows the
+// newer input for one game frame at most (16.7 ms at most, as with FG), and the latency setting takes it the rest
+// of the way (100%: the newest input, as before).
+int64_t game_frame_horizon() {
+    const int64_t longest = qpc_freq() / 60;
+    const float fps = g_game_fps;
+    if (!(fps > 1.0f)) return longest;
+    return std::clamp<int64_t>(int64_t(double(qpc_freq()) / double(fps)), qpc_freq() / 1000, longest);
+}
+
+// When a picture without FG aims: `now`, or at most its horizon past `start` (its own input) and then the
+// latency setting's share of the rest of the way to `now`.
+int64_t horizon_aim(const GameTarget& t, int64_t start, int64_t now) {
+    if (t.horizon <= 0 || t.reach >= 1.0f || start <= 0) return now;
+    const int64_t limit = start + t.horizon;
+    if (now <= limit) return now;
+    return limit + int64_t(double(now - limit) * double(std::max(t.reach, 0.0f)));
+}
+
+// How much of the screen's width the turn of a picture without FG may expose at an edge, at 0%. A higher latency
+// setting widens it; 100% leaves only the largest correction.
+constexpr float kFrameEdge = 0.072f;
+
+View limit_frame_turn(const CamParams& c, View v, float reach) {
+    if (!v.valid || reach >= 1.0f || !std::isfinite(v.yaw) || !std::isfinite(v.pitch)) return v;
+    const float budget = kFrameEdge / std::max(1.0f - std::max(reach, 0.0f), 1e-3f);
+    const float tan_y = std::tan(c.vfov * 0.5f), tan_x = tan_y * c.aspect;
+    const auto limit = [&](float tangent) { return budget * 2.0f * tangent / (1.0f + tangent * tangent); };
+    const float k = 1.0f / std::max({1.0f, std::fabs(v.yaw) / limit(tan_x), std::fabs(v.pitch) / limit(tan_y)});
+    if (k == 1.0f) return v;
+    // The orbit around a third-person character follows the limited turn (see limit_game_view).
+    add_orbit(c, v.yaw, v.pitch, 0, 0, v.eye);
+    v.yaw *= k;
+    v.pitch *= k;
+    add_orbit(c, 0, 0, v.yaw, v.pitch, v.eye);
+    return v;
+}
+
 View game_view(int64_t now, CamParams c, const GameTarget& target, int64_t x, int64_t y, float phase) {
     if (c.direct && g_settings.follow_game_camera && !c.base.ok) return {};
     const bool fg = target.lead > 0;
@@ -1347,18 +1389,28 @@ View game_view(int64_t now, CamParams c, const GameTarget& target, int64_t x, in
     if (target.follow && c.base.ok && (c.direct || fg || !mouse)) {
         if (c.direct && now - c.base.t > qpc_freq() / 10) return {};
         const int64_t lead = fg ? target.lead : c.direct ? qpc_freq() * 16 / 1000 : 0;
-        const int64_t aim = lead ? std::min(now, c.base.t + lead) : now;
+        const int64_t aim = lead ? std::min(now, c.base.t + lead) : horizon_aim(target, c.base.t, now);
         View v;
         if (!camera_view_at(c, aim, now, mouse, target.move, v, true, nullptr, x, y)) return {};
         v.sampled = v.sampled && fg && aim == c.base.t + target.lead;
-        return limit_game_view(c, v, fg, phase);
+        return limit_game_view(c, lead ? v : limit_frame_turn(c, v, target.reach), fg, phase);
     }
     g_turn_source.store(1, std::memory_order_relaxed);
     bool sampled = false;
     if (fg && c.ref_qpc + target.lead < now && !camera::mouse_at(c.ref_qpc + target.lead, x, y, &sampled)) return {};
+    if (!fg) {
+        // The counts at the aim, when the history (written every millisecond) covers it; else the live ones.
+        const int64_t aim = horizon_aim(target, c.ref_qpc, now);
+        int64_t hx = x, hy = y;
+        bool covered = false;
+        if (aim < now && camera::mouse_at(aim, hx, hy, &covered) && covered) {
+            x = hx;
+            y = hy;
+        }
+    }
     View v = mouse_view(c, x, y);
     v.sampled = sampled;
-    return limit_game_view(c, v, fg, phase);
+    return limit_game_view(c, fg ? v : limit_frame_turn(c, v, target.reach), fg, phase);
 }
 
 // Cheap rejection before sampling. The camera or mouse history must also cover the requested time.
@@ -3303,7 +3355,13 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target) {
     target.follow = g_settings.follow_game_camera && c.base.ok;
     target.move = target.follow && movement_warped() && p.depth_source != DepthSource::none &&
                   !(p.fg_depth_cached && p.depth_match != 2) && c.base.pos_ok && c.base.scale > 0.0f;
-    if (!g_fg.on) return true;
+    if (!g_fg.on) {
+        // One game frame of newer input, then the latency setting's share of the rest (see game_frame_horizon).
+        target.horizon = game_frame_horizon();
+        const float reach = g_settings.latency_reduction;
+        target.reach = reach > 0.0f ? std::min(reach, 1.0f) : 0.0f;
+        return true;
+    }
     const auto& cadence = g_fg.cadence;
     auto& misses = g_fg.misses;
     const auto skip = [](uint64_t& reason) { ++reason; return false; };

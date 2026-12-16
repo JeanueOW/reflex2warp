@@ -205,13 +205,18 @@ void draw_overlay(reshade::api::effect_runtime*) {
                 ImGui::TextWrapped("DLSS Frame Generation detected. \"In the game's frames\" is selected, as recommended for lower input latency.");
             ImGui::PopStyleColor();
         }
-        if (s.present_mode) {
+        // In the game's frames it applies without Frame Generation (with it, each picture advances by one interval).
+        if (s.present_mode || !st.fg_on) {
             float percent = s.latency_reduction * 100.0f;
             if (ImGui::SliderFloat("Latency reduction", &percent, 0.0f, 100.0f, percent < 0.5f ? "0%% (smoothest)" : "%.0f%%", 0)) {
                 s.latency_reduction = std::clamp(percent / 100.0f, 0.0f, 1.0f);
                 changed(true);
             }
-            if (st.fg_on)
+            if (!s.present_mode)
+                ImGui::TextWrapped("0%% turns each frame towards newer input by one game frame at most (up to 16.7 ms), which keeps "
+                                   "stretched edges small. Higher values aim closer to the latest input: lower latency, but fast turns "
+                                   "stretch and mirror the screen's edges and can show near objects twice.");
+            else if (st.fg_on)
                 ImGui::TextWrapped("At 0%% each new picture starts at its own camera. Extra refreshes fill in motion. "
                                    "Higher values advance the view by up to one Frame Generation interval.");
             else

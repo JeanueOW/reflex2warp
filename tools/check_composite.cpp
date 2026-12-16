@@ -355,7 +355,9 @@ static int check_game_view() {
     p.depth_source = DepthSource::streamline;
     GameTarget target;
     const CamParams a = pose(0, 0, 0);
-    REQUIRE(a.base.ok && game_target(p, a, target) && target.follow && target.move);
+    g_settings.latency_reduction = 1;  // the newest input (no frame horizon)
+    REQUIRE(a.base.ok && game_target(p, a, target) && target.follow && target.move && target.reach == 1);
+    g_settings.latency_reduction = 0;
     REQUIRE(game_view(start, a, target, 0, 0).yaw == 0);
     const CamParams b = pose(1, 0.036f, 0.012f);
     const auto v = game_view(start + dt, a, target, 0, 0);
@@ -364,6 +366,23 @@ static int check_game_view() {
     REQUIRE(std::fabs(game_view(start + dt, a, target, 5, 0).yaw - 0.01f) < 1e-6f);
     REQUIRE(game_view(start + dt + dt / 2, b, target, 0, 0).yaw > 0.01f);  // extrapolate a stick turn
     REQUIRE(!game_view(start + dt, a, target, 0, 0).sampled);  // live, no FG
+    {
+        // At 0% a picture without FG follows one game frame of newer input (16.7 ms at most), then the setting's share.
+        g_game_fps = 0;
+        GameTarget frame;
+        REQUIRE(game_target(p, a, frame) && frame.horizon == qpc_freq() / 60 && frame.reach == 0);
+        const float share = float(qpc_freq() / 60) / float(dt);
+        REQUIRE(std::fabs(game_view(start + dt, a, frame, 0, 0).yaw - 0.036f * share) < 1e-5f);
+        REQUIRE(std::fabs(game_view(start + dt / 4, a, frame, 0, 0).yaw - 0.009f) < 1e-5f);  // within the horizon: now
+        REQUIRE(!game_view(start + dt, a, frame, 0, 0).sampled);
+        g_settings.latency_reduction = 0.5f;
+        REQUIRE(game_target(p, a, frame) && frame.reach == 0.5f);
+        REQUIRE(std::fabs(game_view(start + dt, a, frame, 0, 0).yaw - 0.036f * (share + 0.5f * (1 - share))) < 1e-5f);
+        g_settings.latency_reduction = 0;
+        g_game_fps = 120;
+        REQUIRE(game_target(p, a, frame) && std::abs(frame.horizon - qpc_freq() / 120) <= 1);
+        g_game_fps = 0;
+    }
     GameTarget ahead = target;
     ahead.lead = dt / 2;
     REQUIRE(game_view(start + dt, a, ahead, 0, 0).sampled);
@@ -469,6 +488,27 @@ static int check_game_view() {
     g_fg.current.base.pos[0] = 100;
     REQUIRE(!game_target(p, b, target));
     g_fg = {};
+    {
+        // Without FG the mouse counts one game frame past the picture's input, not the newest ones. A higher
+        // setting goes further, within a wider edge budget, and 100% takes the newest counts (largest correction).
+        g_settings.follow_game_camera = false;
+        REQUIRE(game_target(p, a, target) && !target.follow && target.reach == 0);
+        REQUIRE(std::fabs(game_view(now, a, target, 400, 0).yaw - 0.04f) < 1e-6f);  // 20 of the 36 counts by 16.7 ms
+        g_settings.latency_reduction = 0.5f;
+        REQUIRE(game_target(p, a, target));
+        const float tan_x = std::tan(a.vfov * 0.5f) * a.aspect;
+        const float edge = 2 * kFrameEdge * 2 * tan_x / (1 + tan_x * tan_x);
+        REQUIRE(std::fabs(game_view(now, a, target, 400, 0).yaw - edge) < 1e-5f);
+        CamParams orbit = a;
+        orbit.orbit = 3.5f;
+        const auto around = game_view(now, orbit, target, 400, 0);
+        REQUIRE(std::fabs(around.yaw - edge) < 1e-5f && std::fabs(around.eye[0] + std::sin(around.yaw) * orbit.orbit) < 1e-5f);
+        g_settings.latency_reduction = 1;
+        REQUIRE(game_target(p, a, target));
+        REQUIRE(std::fabs(game_view(now, a, target, 400, 0).yaw - a.max_angle) < 1e-6f);
+        g_settings.latency_reduction = 0;
+        g_settings.follow_game_camera = true;
+    }
     const auto stopped = pose(3, 0.072f, 0.024f);
     REQUIRE(game_target(p, stopped, target));
     REQUIRE(std::fabs(game_view(now + dt, stopped, target, 0, 0).yaw) < 1e-6f);
@@ -493,7 +533,7 @@ static int check_game_view() {
     }
     g_settings = Settings{};
     g_show_delay = g_cam_delay = 0;
-    std::puts("In-game views OK: gamepad, latch, mouse fallback, stop, 2x/6x timing, cuts and orbit limits");
+    std::puts("In-game views OK: gamepad, latch, mouse fallback, frame horizon and edge budget, stop, 2x/6x timing, cuts and orbit limits");
     return 0;
 }
 
