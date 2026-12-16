@@ -62,6 +62,7 @@ struct Info {
     std::atomic<uint64_t> ngx_camera_calls{0};  // camera matrices received from DLSS Ray Reconstruction
     std::atomic<int64_t> sl_hudless_qpc{0};  // last Streamline HUD-less tag
     std::atomic<uint64_t> dlss_calls{0}, fg_calls{0}, marker_calls{0}, sl_tag_calls{0}, sl_constants_calls{0};
+    std::atomic<uint64_t> fg_reports{0}, fg_matches{0};  // optional indexed evaluations and unique camera matches
     std::atomic<int> dlss_depth_inverted{-1};  // from the DLSS create flags (-1 unknown)
     // From the game's Streamline constants.
     std::atomic<float> sl_vfov{0.0f};     // vertical field of view, radians

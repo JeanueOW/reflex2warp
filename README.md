@@ -55,7 +55,7 @@ The add-on reads the camera, field of view and depth from Streamline or directly
   - **With Frame Generation**, 0 % (default) starts each picture at its own camera and fills in motion on repeat refreshes. If every refresh gets a new picture, expect little additional warp at 0 %. Higher values start the correction earlier. At 100 % the view advances by up to one output picture interval, capped at 16.7 ms.
   - **Without Frame Generation**, 0 % fills in motion between game frames. Higher values aim closer to the latest input and can stretch the edges and HUD area at low frame rates. Stick turns and movement follow the game's camera.
 - **Menus.** If the mouse moves but the camera stays still, Reflex2Warp pauses and hides the overlay. For gamepad menus, it also checks *Largest HUD share of the screen* (default 40%). With Frame Generation off, a previously reliable HUD source can trigger a pause above this limit. With Frame Generation on, the game's own UI alpha mask must exceed the limit for three consecutive game frames to trigger a menu pause. Smaller menus and the image behind translucent panels can stay fixed together.
-- **Frame Generation.** With DLSS Frame Generation on, *Status* shows the game's frame rate, the rate including Frame Generation and the overlay's, and the multiplier estimated from the game's presents (*DLSS Frame Generation: estimated 6x from observed presents*). For the smoothest animation, cap the game so that its frame rate × the multiplier matches the refresh rate, for example 40 fps × 6 at 240 Hz (see [Limitations](#limitations)).
+- **Frame Generation.** *Status* shows the game, generated and overlay frame rates. The multiplier can come from a DLSS-G report matched to the game camera or from an estimate based on observed presents. With a fixed multiplier, aim for a game frame rate × multiplier that matches the refresh rate, for example 40 fps × 6 at 240 Hz (see [Limitations](#limitations)).
 - While the ReShade menu is open its cursor is visible, so Reflex2Warp pauses and hides the overlay. **Advanced → Debug → Test turn** adds a fixed turn to every frame, even with the menu open, to check the warp and the HUD handling.
 - The main panel includes presentation, latency, third-person settings and status. Settings are saved in `Reflex2Warp.ini` next to the add-on.
 
@@ -118,6 +118,10 @@ In short:
 3. A presenter thread with its own high-priority D3D12 queue warps the newest finished frame (with Frame Generation: each picture in turn) to the target camera on every display refresh, and presents it in a transparent, click-through, topmost DirectComposition window over the game.
 4. Without Frame Generation the target is interpolated between game cameras. *Latency reduction* moves it towards the newest mouse input, which `reflex2warp_input.exe` reads with Raw Input. With Frame Generation, the first refresh of each picture sets its timing. When following the game camera, repeats advance towards a single target so that a newer turn cannot reverse the picture mid-warp.
 
+To tell a mouse turn from a menu, Reflex2Warp compares the horizontal and vertical input histories separately with the camera's turns. It allows a short delay between the input and the response. Turning left and back to the starting point still counts as motion. On the Streamline path, automatic sensitivity uses matching samples and skips stretches with large reversals.
+
+With Dynamic Multi Frame Generation, the number of pictures can change from one game frame to the next. When DLSS-G provides a generated picture index, count and camera transform, Reflex2Warp uses the count only if the transform identifies a unique recent Streamline camera and the present marker identifies the same frame. It keeps that count fixed for the group. Missing or ambiguous reports leave the marker-based estimate in use.
+
 When a game provides depth, motion vectors or a HUD-less image only while tagging them in Streamline, the add-on saves available copies by frame number for the group. It skips correction when the game cameras are discontinuous or the depth needed for character protection has gone stale.
 
 With Frame Generation, both presentation modes prefer the game's UI alpha mask. When a game briefly tags a HUD-less scene and then draws the UI over a copy, the add-on compares the two pictures before interpolation. **Status** shows *paired before interpolation* when it identifies this sequence. Otherwise it can estimate the original picture from the timing of the group. Generated pictures share the mask and keep their own UI colours.
@@ -160,6 +164,7 @@ Tried it in another game? Please [open an issue](https://github.com/JeanueOW/ref
 | `waiting for the game's first DLSS frame` | DLSS has not run yet. Make sure DLSS is on; *NGX hooked* should say yes. |
 | `DLSS Frame Generation is on: Frame Warp pauses` | *Warp with DLSS Frame Generation on* is off under **Advanced → Frame generation and artefacts**. Turn it on, or turn Frame Generation off. |
 | `DLSS Frame Generation: waiting for stable frame markers` | Frame Generation is on, but its presents cannot be grouped by the game's Reflex markers yet. This usually settles within a few seconds; if it stays, please open an issue with the `frame generation:` lines from `ReShade.log`. |
+| `matched to the game camera` or `estimated … from observed presents` | Both sources can run Frame Warp. If motion stops intermittently, check `FG timing:` in `ReShade.log` for skipped pictures and `own presentation hidden:` for pauses. |
 | `HUD: waiting for a mask` | **Own presentation** is keeping the current picture still while HUD data is missing. If this persists, check that both HUD sources are enabled under **Advanced → HUD and weapon** and look for `FG HUD:` in `ReShade.log`. |
 | `mouse helper ... is not running` | `reflex2warp_input.exe` is not next to the add-on, or security software blocked it. `ReShade.log` names the folders that were searched. With REFramework (RE Engine games), Windows lists the game's DLLs in its `_storage_` copies; Reflex2Warp looks next to the add-on's real file, so keep both files in the game's folder. |
 | `finding the native command list behind ReShade's proxy failed` | Wrong ReShade version. Install the latest ReShade with full add-on support. |
@@ -192,6 +197,7 @@ The first build fetches MinHook and the NGX SDK headers (from NVIDIA's public St
 
 ## Credits
 
+- [MFG Unlock 1.13.0](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/releases/tag/1.13.0) by mavismmg for the ideas of checking mouse response per axis at different delays and matching DLSS-G picture counts to Streamline camera transforms.
 - [tomk134](https://github.com/tomk134) for the public Reflex 2 Frame Warp notes on fixed camera matrices, mirrored borders and third-person orbit artefacts.
 - [Warp Lab](https://github.com/chasmlol/reflex2-warp-lab) by chasmlol: the Latewarp integration and the findings on how the runtime works.
 - [reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade) by chasmlol: how Frame Generation's pictures are put together with their HUD, the first-person near mask and the edge smear.

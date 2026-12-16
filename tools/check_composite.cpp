@@ -661,6 +661,112 @@ static int check_group_views() {
     return 0;
 }
 
+// Keep the size reported by DLSS-G tied to a single, recent game camera,
+// even when the next camera has arrived before the group's first present.
+static int check_dynamic_groups() {
+    using namespace r2w;
+    using namespace r2w::camera;
+    const int64_t ms = qpc_freq() / 1000;
+    const int64_t start = qpc_now() + 8 * qpc_freq();
+    g_settings = Settings{};
+    g_settings.use_markers = false;
+    g_settings.protect_character = false;
+    g_fg = {};
+    g_fg.on = true;
+    const auto make_frame = [&](uint32_t i) {
+        FrameCam f{};
+        f.has_index = f.valid = f.depth_ok = f.orientation_ok = f.position_ok = f.clip_ok = true;
+        f.index = 6100 + i;
+        f.qpc = start + 32 * ms * i;
+        f.near_dist = 0.1f;
+        f.vfov = 0.7f;
+        const float a = 0.014f * i;
+        f.fwd[0] = std::sin(a);
+        f.fwd[2] = std::cos(a);
+        f.up[1] = 1.0f;
+        f.right[0] = f.fwd[2];
+        f.right[2] = -f.fwd[0];
+        f.clip_to_prev[0] = f.clip_to_prev[5] = f.clip_to_prev[10] = f.clip_to_prev[15] = 1;
+        f.clip_to_prev[2] = 0.001f * (1 + i);
+        return f;
+    };
+    on_constants(make_frame(0));
+    on_constants(make_frame(1));
+    int pictures = 0;
+    for (uint32_t frame = 1; frame <= 30; ++frame) {
+        const auto f = make_frame(frame);
+        const int64_t now = f.qpc + 36 * ms;
+        on_constants(make_frame(frame + 1));
+        const uint32_t size = 2 + frame % 5;
+        float matrix[16]{};
+        for (int k = 0; k < 16; ++k) matrix[k] = f.clip_to_prev[frame % 2 ? (k % 4) * 4 + k / 4 : k];
+        REQUIRE(note_batch(matrix, 1, size - 1, now));
+        REQUIRE(batch_size(f.index, now) == size && batch_size(f.index + 1, now) == 0);
+        if (frame > 1) {
+            g_fg.prev_ok = g_fg.current_ok;
+            g_fg.prev = g_fg.current;
+            g_fg.current_ok = false;
+        }
+        for (uint32_t pos = 0; pos < size; ++pos) {
+            g_fg.cadence.next(f.index, pos ? 0 : batch_size(f.index, now));
+            const auto& cadence = g_fg.cadence;
+            REQUIRE(cadence.reported && cadence.size == size && cadence.place == pos);
+            Prep p{};
+            p.w = 2560;
+            p.h = 1600;
+            p.by_index = true;
+            p.present_index = f.index;
+            p.cam_match = find(true, f.index, p.cam);
+            p.depth_source = DepthSource::streamline;
+            p.depth_match = 2;
+            p.generated = cadence.generated();
+            p.fg_t = cadence.fraction();
+            WarpStatus st{};
+            CamParams c = make_cam(p, st);
+            fg_camera(p, c);
+            REQUIRE(game_target(p, c, c.refresh) && c.refresh.follow && c.refresh.lead == 32 * ms / size);
+            c.first_shown = now;
+            GroupRefresh step;
+            const auto first = presenter_view(now, c, &step);
+            const auto second = presenter_view(now + c.refresh.lead, c, &step);
+            const auto in_game = game_view(now, c, c.refresh, 0, 0);
+            REQUIRE(first.valid && !first.yaw && second.valid && second.yaw > 0);
+            REQUIRE(in_game.valid && std::fabs(second.yaw - in_game.yaw) < 1e-5f);
+            ++pictures;
+        }
+    }
+    const auto f = make_frame(31);
+    const int64_t now = f.qpc + ms;
+    REQUIRE(!note_batch(f.clip_to_prev, 0, 5, now) && !note_batch(f.clip_to_prev, 6, 5, now));
+    REQUIRE(!note_batch(f.clip_to_prev, 1, 8, now) && !note_batch(f.clip_to_prev, 2, 4, now));
+    REQUIRE(!note_batch(nullptr, 1, 2, now));
+    auto invalid = f;
+    invalid.clip_to_prev[5] = NAN;
+    REQUIRE(!note_batch(invalid.clip_to_prev, 1, 2, now));
+    REQUIRE(!note_batch(f.clip_to_prev, 1, 2, f.qpc - 1));
+    REQUIRE(!note_batch(f.clip_to_prev, 1, 2, now + 101 * ms));
+    REQUIRE(!batch_size(f.index, now));
+    REQUIRE(note_batch(f.clip_to_prev, 1, 4, now));
+    REQUIRE(note_batch(f.clip_to_prev, 2, 4, now));
+    REQUIRE(!batch_size(f.index, now + 101 * ms));
+    REQUIRE(!note_batch(f.clip_to_prev, 3, 5, now) && !batch_size(f.index, now));
+    clear_batches();
+    auto same = f;
+    ++same.index;
+    same.qpc = now;
+    on_constants(same);
+    REQUIRE(!note_batch(f.clip_to_prev, 1, 5, now));
+    REQUIRE(!batch_size(f.index, now) && !batch_size(same.index, now));
+    same.clip_ok = false;
+    on_constants(same);
+    REQUIRE(note_batch(f.clip_to_prev, 1, 2, now) && batch_size(f.index, now) == 3);
+    clear_batches();
+    REQUIRE(!batch_size(f.index, now));
+    g_fg = {};
+    std::printf("Dynamic MFG OK: %d pictures in both modes, matrix layouts, lookahead, ambiguity, expiry, reset and conflicts\n", pictures);
+    return 0;
+}
+
 // Direct DLSS supplies a pose when RR runs, not a Streamline token or an input timestamp.
 // Exercise a fixed subject through left/right reversals, including a 93 ms frame.
 static int check_direct_views() {
@@ -1662,7 +1768,7 @@ static int check_transient_hud(ID3D12CommandQueue* queue, bool paired = false) {
         } else {
             g_fg.index = index;
             g_fg.cadence.next(index);
-            if (group == 1) g_fg.cadence.size = 6;
+            if (group == 1) g_fg.cadence.size = g_fg.cadence.estimate = 6;  // already learned from the markers
             REQUIRE(g_fg.cadence.place == pos && (seed || g_fg.cadence.size == 6));
             hooks::g_info.fg_qpc = qpc_now();
         }
@@ -2089,6 +2195,7 @@ int main() {
     REQUIRE(check_group_views() == 0);
     REQUIRE(check_clean_route() == 0);
     REQUIRE(check_direct_views() == 0);
+    REQUIRE(check_dynamic_groups() == 0);
     if (messages) {
         bool ok = true;
         for (UINT64 i = 0; i < messages->GetNumStoredMessages(); ++i) {

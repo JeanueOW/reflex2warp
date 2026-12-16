@@ -18,7 +18,6 @@ namespace r2w::camera {
 namespace {
 
 constexpr int kFrames = 16;   // recent frames' cameras
-constexpr int kSteps = 64;    // recent frame-to-frame turns
 constexpr int kPivots = 25;   // recent pivot measurements (their median is the estimate)
 constexpr int kRatios = 31;   // recent sensitivity measurements (their median is the estimate)
 constexpr int kMouse = 2048;  // mouse history: about two seconds at the late-latch thread's 1 kHz
@@ -34,6 +33,7 @@ struct Stretch {
     int64_t start = 0;
     double yaw = 0.0, pitch = 0.0;  // degrees (yaw to the right, pitch up)
     double dx = 0.0, dy = 0.0;      // mouse counts (right, down)
+    double travel_x = 0.0, travel_y = 0.0;
 };
 
 struct Ratios {
@@ -47,8 +47,7 @@ int g_next = 0;
 FrameCam g_prev;
 int64_t g_prev_x = 0, g_prev_y = 0;
 bool g_prev_marker = false;
-Step g_steps[kSteps];
-int g_step_next = 0;
+input::FollowState g_response;
 float g_pivots[kPivots] = {};
 int g_pivot_count = 0, g_pivot_next = 0;
 Stretch g_stretch;
@@ -57,8 +56,6 @@ Ratios g_yaw_ratios, g_pitch_ratios;
 std::atomic<int64_t> g_last_qpc{0};
 std::atomic<int64_t> g_last_input_qpc{0};  // gamepad or movement-key activity only
 std::atomic<int> g_follow{-1};
-int g_pending_follow = -1;
-int64_t g_pending_since = 0;
 
 // A controller supplies camera motion while the mouse rests (a gamepad). Poll XInput directly so an idle pad
 // does not make a scripted cutscene camera look like player input.
@@ -118,87 +115,16 @@ std::mutex g_mouse_mutex;
 MouseSample g_mouse[kMouse];
 int g_mouse_next = 0, g_mouse_n = 0;
 
-// Did the camera turn while the mouse moved? The mouse counts of the last 80 ms are left out of the
-// "no" test: the camera of a frame shows input read some time before the frame's constants arrive.
-void judge(int64_t now, bool direct, bool grouped) {
-    const int64_t f = qpc_freq();
-    const int64_t window = f * 450 / 1000, lag = f * 80 / 1000, recent_window = f * 200 / 1000;
-    double dx_all = 0.0, dy_all = 0.0, dx_settled = 0.0, dy_settled = 0.0;
-    double yaw_all = 0.0, pitch_all = 0.0, degrees = 0.0, recent_degrees = 0.0, travel = 0.0, settled_travel = 0.0;
-    int intervals = 0;
-    for (const Step& s : g_steps) {
-        if (!s.qpc || s.qpc > now || now - s.qpc > window) continue;
-        ++intervals;
-        dx_all += s.dx;
-        dy_all += s.dy;
-        travel += std::fabs(s.dx) + std::fabs(s.dy);
-        yaw_all += s.yaw;
-        pitch_all += s.pitch;
-        degrees += s.degrees;
-        if (now - s.qpc <= recent_window) recent_degrees += s.degrees;
-        if (now - s.qpc >= lag) {
-            settled_travel += std::fabs(s.dx) + std::fabs(s.dy);
-            dx_settled += s.dx;
-            dy_settled += s.dy;
-        }
-    }
-    const double mouse_all = std::hypot(dx_all, dy_all);
-    const double mouse_settled = std::hypot(dx_settled, dy_settled);
-    const bool pad_or_keys = gamepad_active() || movement_key_active();
-    if (pad_or_keys) g_last_input_qpc = qpc_now();
-    const bool input_recent = ms_since(g_last_input_qpc.load()) < 300.0;
+void judge(const Step& step, bool direct) {
+    const bool active = gamepad_active() || movement_key_active();
+    if (active) g_last_input_qpc = qpc_now();
+    const bool recent = ms_since(g_last_input_qpc.load()) < 300.0;
     float yaw = 0.0f, pitch = 0.0f;
     sensitivity(yaw, pitch);
-    const double expected_yaw = dx_settled * double(yaw);
-    const double expected_pitch = dy_settled * double(pitch);
-    const double expected_mag = std::hypot(expected_yaw, expected_pitch);
-    // An FG camera can arrive several pictures after its input. A reversal in the
-    // unsettled tail makes the two net angles disagree even during a perfect pan.
-    const bool sweep = (direct || grouped) && travel >= 8.0 && degrees >= 0.25 &&
-                       input::follows_sweep(g_steps, g_step_next, now, f, yaw, pitch);
-    int target = -1;
-    if (sweep || (pad_or_keys && (recent_degrees >= 0.5 || travel < 2.0))) {
-        target = 1;
-    } else if (direct && travel >= 8.0) {
-        // Don't classify the first report as a menu before the camera has had
-        // time to respond. A confirmed response can resume motion immediately.
-        if (intervals >= 3 && settled_travel >= 8.0) target = 0;
-    } else if (mouse_settled >= 8.0 && expected_mag >= 0.9) {
-        // The mouse moved: does the camera turn as the mouse says? In a cutscene or a menu with the game's
-        // own cursor it either stays still or moves on a script (wrong direction or amount).
-        const double err = std::hypot(yaw_all - expected_yaw, pitch_all - expected_pitch);
-        const double dot = yaw_all * expected_yaw + pitch_all * expected_pitch;
-        const double tolerance = std::max(0.75, 0.45 * expected_mag);
-        target = dot > 0.0 && err <= tolerance ? 1 : 0;
-    } else if (mouse_all < 2.0) {
-        // With no mouse movement a moving camera is either a gamepad or a scripted cutscene. Do not guess:
-        // it is player input only when a controller stick or movement key is actually active.
-        if (input_recent) {
-            if (recent_degrees >= 0.5 || g_follow.load() <= 0) target = 1;
-        } else if (recent_degrees >= 0.5) {
-            target = 0;
-        }
-    } else if ((direct ? settled_travel : mouse_all) >= 5.0 && degrees < 0.25) {
-        target = 0;
-    }
-    int follow = g_follow.load();
-    if (target >= 0 && (follow < 0 || (direct && target == 1) || sweep)) {
-        follow = target;
-        g_follow = follow;
-        g_pending_follow = -1;
-    } else if (target >= 0 && target != follow) {
-        // Hold a new state for 150 ms so a frame of mismatch does not hide/show the overlay repeatedly.
-        if (g_pending_follow != target) {
-            g_pending_follow = target;
-            g_pending_since = now;
-        } else if (now - g_pending_since >= f * 150 / 1000) {
-            follow = target;
-            g_follow = follow;
-            g_pending_follow = -1;
-        }
-    } else {
-        g_pending_follow = -1;
-    }
+    // A few games supply a left-pointing right vector. Match the sign already
+    // used to convert their camera motion to screen space in motion_at().
+    if (!direct && g_sens_yaw_n.load() >= 5 && g_sens_yaw.load() < 0) yaw = -yaw;
+    g_follow = g_response.observe(step, qpc_freq(), yaw, pitch, direct, active, recent);
 }
 
 void push_ratio(Ratios& r, float v, std::atomic<float>& median, std::atomic<int>& count) {
@@ -214,30 +140,33 @@ void push_ratio(Ratios& r, float v, std::atomic<float>& median, std::atomic<int>
 
 // Sensitivity: while the camera turns right by an angle, its forward vector moves along its right vector by
 // the angle times cos(pitch); while it looks up, along its up vector by the angle.
-void measure(const FrameCam& a, const FrameCam& b, const double dF[3], int64_t dx, int64_t dy) {
+void measure(const FrameCam& a, const FrameCam& b, const Step& step) {
     Stretch& s = g_stretch;
     if (g_follow.load() != 1) {
         s = Stretch{};
         return;
     }
-    double along_right = 0.0, along_up = 0.0;
-    for (int i = 0; i < 3; ++i) {
-        along_right += dF[i] * double(a.right[i]);
-        along_up += dF[i] * double(a.up[i]);
-    }
     if (!s.frames) s.start = a.qpc;
     ++s.frames;
-    s.yaw += along_right / std::max(0.2, std::cos(double(a.pitch))) * kDegrees;
-    s.pitch += along_up * kDegrees;
-    s.dx += double(dx);
-    s.dy += double(dy);
+    // Compare the turn with the reports that led to it. Summing counts from
+    // the wrong side of a reversal can even train the opposite sensitivity.
+    const double x = b.ngx ? step.dx : g_response.match.x.counts;
+    const double y = b.ngx ? step.dy : g_response.match.y.counts;
+    if (b.ngx || x != 0) s.yaw += step.yaw;
+    if (b.ngx || y != 0) s.pitch += step.pitch;
+    s.dx += x;
+    s.dy += y;
+    s.travel_x += std::fabs(x);
+    s.travel_y += std::fabs(y);
     if (s.frames < 6 || qpc_ms(b.qpc - s.start) < 40.0) return;
-    if (std::fabs(s.dx) >= 30.0 && std::fabs(s.yaw) >= 0.1) {
+    if (std::fabs(s.dx) >= 30.0 && std::fabs(s.yaw) >= 0.1 &&
+        (b.ngx || (std::fabs(s.dx) >= 0.8 * s.travel_x && g_response.match.x.score >= 0.85))) {
         const double r = s.yaw / s.dx;
         if (std::fabs(r) >= 0.0005 && std::fabs(r) <= 3.0) push_ratio(g_yaw_ratios, float(r), g_sens_yaw, g_sens_yaw_n);
     }
     if (std::fabs(s.dy) >= 30.0 && std::fabs(s.pitch) >= 0.1 &&
-        (!b.ngx || std::fabs(s.pitch) >= 0.15 * std::fabs(s.yaw))) {
+        (b.ngx ? std::fabs(s.pitch) >= 0.15 * std::fabs(s.yaw)
+               : (std::fabs(s.dy) >= 0.8 * s.travel_y && g_response.match.y.score >= 0.85))) {
         const double r = s.pitch / s.dy;
         if (std::fabs(r) >= 0.0005 && std::fabs(r) <= 3.0) push_ratio(g_pitch_ratios, float(r), g_sens_pitch, g_sens_pitch_n);
     }
@@ -287,17 +216,10 @@ void step(const FrameCam& a, const FrameCam& b, int64_t dx, int64_t dy, bool ali
     }
     const double yaw = along_right / std::max(0.2, std::cos(double(a.pitch))) * kDegrees;
     const double pitch = along_up * kDegrees;
-    Step& s = g_steps[g_step_next];
-    g_step_next = (g_step_next + 1) % kSteps;
-    s.qpc = b.qpc;
-    s.dx = double(dx);
-    s.dy = double(dy);
-    s.yaw = yaw;
-    s.pitch = pitch;
-    s.degrees = degrees;
     const int previous_follow = g_follow.load();
-    judge(b.qpc, b.ngx, b.has_index && ms_since(hooks::g_info.fg_qpc.load()) < 1000.0);
-    if (aligned && a.up_axis == b.up_axis && degrees < kCut * kDegrees) measure(a, b, dF, dx, dy);
+    const Step sample{b.qpc, double(dx), double(dy), yaw, pitch, degrees};
+    judge(sample, b.ngx);
+    if (aligned && a.up_axis == b.up_axis && degrees < kCut * kDegrees) measure(a, b, sample);
     else g_stretch = {};
 
     // Pivot: while an orbiting camera turns, pos + D * fwd (the point it turns around) stays where it is,
@@ -342,10 +264,10 @@ void on_constants(const FrameCam& c) {
          c.fwd[0] * g_prev.fwd[0] + c.fwd[1] * g_prev.fwd[1] + c.fwd[2] * g_prev.fwd[2] < std::cos(kCut));
     if (g_prev.valid && (direct_cut || c.ngx != g_prev.ngx || c.qpc - g_prev.qpc > qpc_freq() / 2)) {
         std::fill_n(g_frames, kFrames, FrameCam{});
-        std::fill_n(g_steps, kSteps, Step{});
+        g_response = {};
         g_prev = {};
         g_stretch = {};
-        g_follow = g_pending_follow = -1;
+        g_follow = -1;
         reset_pivot();
     }
     g_last_qpc = c.qpc;
@@ -375,6 +297,50 @@ void on_constants(const FrameCam& c) {
     g_prev_marker = marker;
 }
 
+// The optional NGX parameters are a hint, not a new source of frame IDs.
+// Repeated matrices (especially a still camera) cannot identify a game frame.
+bool note_batch(const float clip_to_prev[16], uint32_t picture, uint32_t generated, int64_t now) {
+    if (!clip_to_prev || !generated || generated > 7 || !picture || picture > generated) return false;
+    bool nonzero = false;
+    for (int j = 0; j < 16; ++j) {
+        if (!std::isfinite(clip_to_prev[j]) || std::fabs(clip_to_prev[j]) >= 1e20f) return false;
+        nonzero |= std::fabs(clip_to_prev[j]) > 1e-5f;
+    }
+    if (!nonzero) return false;
+    std::lock_guard<std::mutex> lock(g_mutex);
+    FrameCam* match = nullptr;
+    for (FrameCam& f : g_frames) {
+        if (!f.valid || f.ngx || !f.has_index || !f.clip_ok || !f.orientation_ok ||
+            f.qpc > now || now - f.qpc > qpc_freq() / 10) continue;
+        bool row = true, col = true;
+        for (int j = 0; j < 16 && (row || col); ++j) {
+            row &= std::fabs(f.clip_to_prev[j] - clip_to_prev[j]) <= 1e-5f;
+            col &= std::fabs(f.clip_to_prev[j] - clip_to_prev[(j % 4) * 4 + j / 4]) <= 1e-5f;
+        }
+        if (!row && !col) continue;
+        if (match) return false;
+        match = &f;
+    }
+    if (!match) return false;
+    if (picture == 1 && !match->batch_size) match->batch_size = generated + 1;
+    // Ignore a partial sequence. Conflicting reports invalidate the whole hint.
+    if (match->batch_size && match->batch_size != generated + 1) match->batch_size = ~0u;
+    return match->batch_size == generated + 1;
+}
+
+uint32_t batch_size(uint32_t index, int64_t now) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const FrameCam& f : g_frames)
+        if (f.valid && f.has_index && f.index == index && f.batch_size >= 2 && f.batch_size <= 8 &&
+            f.qpc <= now && now - f.qpc <= qpc_freq() / 10) return f.batch_size;
+    return 0;
+}
+
+void clear_batches() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (FrameCam& f : g_frames) f.batch_size = 0;
+}
+
 int find(bool by_index, uint32_t index, FrameCam& out, uint64_t present) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (by_index)
@@ -399,6 +365,11 @@ float pivot_estimate(int* samples) {
 int follows_mouse() {
     if (ms_since(g_last_qpc.load()) > 500.0) return -1;
     return g_follow.load();
+}
+
+const char* follow_reason() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return g_response.reason;
 }
 
 void note_input_activity() { g_last_input_qpc = qpc_now(); }

@@ -1,6 +1,8 @@
 #include "../src/frame_generation.h"
+#include "../src/camera_input.h"
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 // The presenter at 240 Hz with five sets, fed `rate` pictures a second that each finish up to `jitter` ms early or
 // late: how many pictures it leaves out in 10 s.
@@ -40,8 +42,82 @@ static void check(bool result, int line) {
 }
 #define CHECK(condition) check((condition), __LINE__)
 
+static void check_camera_response() {
+    using namespace r2w::camera::input;
+    constexpr double sensitivity = 0.112064;
+    constexpr int64_t freq = 1000000;
+    unsigned cases = 0;
+    for (int hz : {24, 30, 40, 60, 80, 120, 165, 240}) {
+        for (int period : {300, 450, 750, 1000, 1500}) {
+            for (int mode = 0; mode < 7; ++mode) {
+                FollowState state;
+                double eased = 0;
+                const int lag = mode == 0 ? 0 : (hz * 40 + 500) / 1000;
+                const auto input = [&](int i) {
+                    if (i <= 0) return 0.0;
+                    const double phase = 6.28318530718 * 1000.0 * i / (hz * period);
+                    const double speed = 1200.0 / hz;
+                    if (mode == 4) return std::cos(phase) > 0 ? speed : -speed;
+                    if (mode == 5) return std::fabs(std::cos(phase)) > 0.93 ? std::copysign(speed * 3, std::cos(phase)) : 0.0;
+                    return std::round(speed * std::cos(phase));
+                };
+                for (int i = 1; i <= 4 * hz; ++i) {
+                    const double counts = input(i);
+                    const double camera = input(i - lag) * sensitivity;
+                    eased += (camera - eased) * (18.0 / hz);
+                    const double turn = mode == 2 ? eased : mode == 3 ? camera * 0.4 : camera;
+                    const bool vertical = mode == 6;
+                    Step s{freq + i * freq / hz, vertical ? 0 : counts, vertical ? -counts : mode == 1 ? 2 * counts : 0,
+                           vertical ? 0 : turn, vertical ? turn : 0, std::fabs(turn)};
+                    const int result = state.observe(s, freq, sensitivity, -sensitivity, false, false, false);
+                    CHECK(result != 0);
+                    if (i > hz) CHECK(result == 1);
+                }
+                ++cases;
+            }
+        }
+    }
+    FollowState follow;
+    int64_t time = freq;
+    const auto sample = [&](double dx, double yaw, double tilt = 0, bool stick = false) {
+        time += freq / 30;
+        const Step s{time, dx, 0, yaw, tilt, std::hypot(yaw, tilt)};
+        return follow.observe(s, freq, sensitivity, -sensitivity, false, stick, stick);
+    };
+    for (int i = 0; i < 30; ++i) sample(10, 10 * sensitivity);
+    CHECK(follow.value == 1);
+    for (int i = 0; i < 25; ++i) CHECK(sample(0, 0) == 1);  // stopping is not a menu
+    for (int i = 0; i < 5; ++i) CHECK(sample(12, 0) == 1);  // still waiting for a response
+    for (int i = 0; i < 15; ++i) sample(12, 0);
+    CHECK(follow.value == 0);
+    for (int i = 0; i < 20; ++i) CHECK(sample(0, 0) == 0);  // a menu remains paused
+    for (int i = 0; i < 5; ++i) sample(-15, -15 * sensitivity);
+    CHECK(follow.value == 1);
+    for (int i = 0; i < 30; ++i) sample(10, -1);
+    CHECK(follow.value == 0);
+    for (int i = 0; i < 30; ++i) sample(10, 0, 1);
+    CHECK(follow.value == 0);
+    for (int i = 0; i < 30; ++i) sample(0, 1, 0, true);
+    CHECK(follow.value == 1);
+    for (int i = 0; i < 30; ++i) sample(0, 1);
+    CHECK(follow.value == 0);
+    // Reversals in an unrelated, constant-speed scripted pan must not wake
+    // the overlay. A true one-frame-delayed turn must wake it, even at low gain.
+    for (int i = 0; i < 180; ++i)
+        CHECK(sample(std::round(40 * std::cos(i * 0.104719755)), 1) == 0);
+    follow = {};
+    for (int i = 0; i < 60; ++i) {
+        time += freq / 30;
+        const Step s{time, 1, 0, i ? 0.008 : 0.0, 0, i ? 0.008 : 0.0};
+        CHECK(follow.observe(s, freq, 0.008, -0.008, false, false, false) != 0);
+    }
+    CHECK(follow.value == 1);
+    std::printf("Camera follow OK: %u turns at 24-240 fps, reversals, easing, pitch limit, idle, menus, scripts and gamepad\n", cases);
+}
+
 int main() {
     using namespace r2w::fg;
+    check_camera_response();
     Cadence c;
     const auto group = [&](uint32_t id, unsigned count) {
         for (unsigned i = 0; i < count; ++i) c.next(id);
@@ -79,6 +155,31 @@ int main() {
     group(0, 1);
     CHECK(c.size == 4 && c.generated() && c.fraction() == 0.25f);
     std::puts("Cadence OK: 1500 generated + 300 originals, dropped present, 6x/2x/1x, gap, wrap");
+
+    // One bad group must not change the marker estimate. Matched reports take
+    // effect at the start of a group, never halfway through a repeated picture.
+    c = {};
+    for (uint32_t frame = 10; frame < 14; ++frame) group(frame, 4);
+    CHECK(c.size == 4 && !c.reported);
+    c.next(14, 6);
+    CHECK(c.size == 6 && c.reported);
+    c.next(14, 2);
+    CHECK(c.size == 6 && c.place == 1 && c.reported);
+    group(14, 4);
+    c.next(15);
+    CHECK(c.size == 4 && !c.reported);
+    c.next(17, 99);
+    CHECK(!c.size && !c.reported);
+    for (uint32_t frame = 18; frame < 618; ++frame) {
+        const unsigned size = 2 + frame % 5;
+        for (unsigned i = 0; i < size; ++i) {
+            c.next(frame, i ? 0 : size);
+            CHECK(c.reported && c.size == size && c.place == i);
+            CHECK(c.fraction() == float(i + 1) / size);
+            CHECK(c.original() == (i + 1 == size));
+        }
+    }
+    std::puts("FG timing OK: 600 changing 2x-6x groups, partial reports, marker fallback and gap");
 
     Menu menu;
     for (unsigned i = 0; i < 600; ++i) {

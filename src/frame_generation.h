@@ -8,10 +8,10 @@ namespace r2w::fg {
 // group can be partial. One short group should not change the next frame's timing.
 struct Cadence {
     uint32_t index = 0, place = 0, size = 0;
-    uint32_t candidate = 0, repeats = 0;
-    bool have_index = false, complete = false;
+    uint32_t candidate = 0, repeats = 0, estimate = 0;
+    bool have_index = false, complete = false, reported = false;
 
-    uint32_t next(uint32_t frame) {
+    uint32_t next(uint32_t frame, uint32_t batch_size = 0) {
         if (have_index && frame == index) {
             ++place;
             return 0;
@@ -21,11 +21,16 @@ struct Cadence {
         if (count && count <= 8) {
             repeats = count == candidate ? repeats + 1 : 1;
             candidate = count;
-            if (repeats >= 2) size = count;
+            if (repeats >= 2) estimate = count;
         } else {
             repeats = 0;
-            if (!adjacent) size = 0;
+            if (!adjacent) estimate = 0;
         }
+        // Dynamic MFG can change the multiplier every game frame. A verified
+        // count belongs only to this token. Never retime a group partway through
+        // or let a single report change the independent marker-based estimate.
+        reported = batch_size >= 2 && batch_size <= 8;
+        size = reported ? batch_size : estimate;
         complete = adjacent;
         have_index = true;
         index = frame;

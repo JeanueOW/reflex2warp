@@ -139,7 +139,7 @@ struct WarpStatus {
     // percentile) and how long it runs (median), in ms; frames queued ahead of the display.
     float gpu_wait_ms = 0.0f, gpu_wait_hi_ms = 0.0f, gpu_work_ms = 0.0f;
     int queued_frames = 1;
-    bool fg_on = false, fg_steady = false, fg_native_ui = false;
+    bool fg_on = false, fg_steady = false, fg_native_ui = false, fg_reported = false;
     bool fg_paired_ui = false, fg_reused_ui = false, hud_guarded = false;
     uint32_t fg_size = 1;
 };

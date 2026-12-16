@@ -254,13 +254,13 @@ void draw_overlay(reshade::api::effect_runtime*) {
             const int follow = camera::follows_mouse();
             ImGui::Text("Game camera:");
             ImGui::SameLine();
-            if (follow < 0 && st.direct_camera)
+            if (follow < 0 && (st.direct_camera || st.camera_match))
                 ImGui::TextDisabled("waiting for camera motion and player input");
             else if (follow < 0)
                 ImGui::TextDisabled("no game camera data (sensitivity and field of view come from the Advanced settings)");
             else
-                ImGui::TextColored(follow ? kGood : kWarn, "%s",
-                                   follow ? "turns with the mouse or gamepad" : "not turned by player input (menu or cutscene): Frame Warp pauses");
+                ImGui::TextColored(follow ? kGood : kWarn, "%s%s", camera::follow_reason(),
+                                   !follow && s.skip_when_camera_still ? " (Frame Warp paused)" : "");
             if (((st.overlay_mode && st.overlay_shown) || (!st.overlay_mode && s.enabled)) && st.turn_source) {
                 const char* sources[] = {"", "the mouse",
                                          st.movement_warped ? "the game's camera (turning and movement)"
@@ -327,6 +327,8 @@ void draw_overlay(reshade::api::effect_runtime*) {
         if (st.fg_on) {
             if (!s.fg_support)
                 ImGui::TextColored(kWarn, "DLSS Frame Generation is on: Frame Warp pauses (warping with it is off under Advanced).");
+            else if (st.fg_steady && st.fg_reported)
+                ImGui::TextColored(kGood, "DLSS Frame Generation: %ux matched to the game camera", st.fg_size);
             else if (st.fg_steady)
                 ImGui::TextColored(st.fg_size > 1 ? kGood : kWarn, "DLSS Frame Generation: estimated %ux from observed presents", st.fg_size);
             else

@@ -853,6 +853,10 @@ struct FgState {
     bool prev_ok = false, current_ok = false;
     uint64_t made = 0, own = 0, unknown = 0, unmatched = 0, composed = 0, sizes[8] = {};
     uint64_t recovered = 0, untimed = 0, paired_depth = 0, protected_pictures = 0;
+    uint64_t batches = 0, reported = 0;
+    struct TimingMisses {
+        uint64_t cadence = 0, pose = 0, depth = 0, cut = 0, interval = 0;
+    } misses;
     uint64_t masks = 0, differences = 0, rejected = 0, lost = 0;
     uint64_t draws = 0, rejected_draws = 0, unwarped = 0;
     bool logged_draw = false;
@@ -876,6 +880,7 @@ void track_fg() {
     const bool on = ms_since(last_fg) < 1000.0;
     if (on != g_fg.on) {
         if (!on) {
+            camera::clear_batches();
             // Retain fresh game tags that arrived during the NGX activity timeout.
             std::lock_guard<std::mutex> lock(g_tags_mutex);
             g_snapshot_depth_qpc = 0;
@@ -918,13 +923,19 @@ void track_fg() {
         g_fg.direct_camera = {};
         ++g_fg.lost;
     } else {
-        if (!cadence.have_index || g_fg.index != cadence.index) {
+        const bool first = !cadence.have_index || g_fg.index != cadence.index;
+        if (first) {
             g_fg.direct_camera = {};
             g_fg.prev_ok = g_fg.current_ok && cadence.have_index && g_fg.index == cadence.index + 1;
             if (g_fg.prev_ok) g_fg.prev = g_fg.current;
             g_fg.current_ok = false;
         }
-        const uint32_t count = cadence.next(g_fg.index);
+        const uint32_t batch = first && g_settings.fg_support ? camera::batch_size(g_fg.index, qpc_now()) : 0;
+        const uint32_t count = cadence.next(g_fg.index, batch);
+        if (first) {
+            ++g_fg.batches;
+            if (cadence.reported) ++g_fg.reported;
+        }
         if (count) ++g_fg.sizes[std::min<uint32_t>(count, 7)];
         if (cadence.generated()) ++g_fg.made;
         else if (cadence.original()) ++g_fg.own;
@@ -934,7 +945,7 @@ void track_fg() {
     if (ms_since(last_log) > 10000.0) {
         last_log = qpc_now();
         logf(Log::info,
-             "frame generation: groups 1/2/3/4/5/6/7+ = %llu/%llu/%llu/%llu/%llu/%llu/%llu, estimate %ux; "
+             "frame generation: groups 1/2/3/4/5/6/7+ = %llu/%llu/%llu/%llu/%llu/%llu/%llu, %s %ux; "
              "generated %llu, original %llu, unknown %llu, no marker %llu, missing previous camera %llu; "
              "HUD masks: native %llu, difference %llu, over limit %llu, composite passes %llu; "
              "HUD-less tag at a group's first picture: found %llu, not tagged yet %llu, only newer frames tagged %llu, "
@@ -942,12 +953,20 @@ void track_fg() {
              "pictures with an earlier frame's HUD mask %llu, without HUD separation %llu",
              (unsigned long long)g_fg.sizes[1], (unsigned long long)g_fg.sizes[2], (unsigned long long)g_fg.sizes[3],
              (unsigned long long)g_fg.sizes[4], (unsigned long long)g_fg.sizes[5], (unsigned long long)g_fg.sizes[6],
-             (unsigned long long)g_fg.sizes[7], cadence.size, g_fg.made, g_fg.own, g_fg.unknown, g_fg.lost, g_fg.unmatched,
+             (unsigned long long)g_fg.sizes[7], cadence.reported ? "matched" : "estimate", cadence.size,
+             g_fg.made, g_fg.own, g_fg.unknown, g_fg.lost, g_fg.unmatched,
              g_fg.masks, g_fg.differences, g_fg.rejected, g_fg.composed, g_fg.tag_first, g_fg.tag_not_yet, g_fg.tag_newer,
              g_fg.tag_late, g_fg.tag_copied, g_fg.reused, g_fg.bare);
         logf(Log::info, "FG pictures: recovered previous camera for %llu groups, %llu pictures without a safe correction, "
              "%llu with matched depth, %llu with character protection", g_fg.recovered, g_fg.untimed,
              g_fg.paired_depth, g_fg.protected_pictures);
+        const auto& m = g_fg.misses;
+        logf(Log::info, "FG timing: %llu/%llu groups with a matched count, %llu/%llu indexed evaluations matched a camera; "
+             "skipped pictures: cadence %llu, camera %llu, depth %llu, cut %llu, interval %llu",
+             g_fg.reported, g_fg.batches, hooks::g_info.fg_matches.exchange(0), hooks::g_info.fg_reports.exchange(0),
+             m.cadence, m.pose, m.depth, m.cut, m.interval);
+        g_fg.batches = g_fg.reported = 0;
+        g_fg.misses = {};
         logf(Log::info, "FG HUD: %llu masks from pre-interpolation draws (%llu over limit), %llu estimated originals, "
              "%llu own presentation pictures held unwarped for missing HUD data",
              g_fg.draws, g_fg.rejected_draws, g_fg.differences - g_fg.draws, g_fg.unwarped);
@@ -1646,6 +1665,7 @@ void stop_presenter();
 
 void teardown() {
     stop_presenter();
+    camera::clear_batches();
     std::unique_lock<std::shared_mutex> dev_lock(g_dev_lock);
     stop_latch();
     wait_idle();
@@ -2111,7 +2131,7 @@ const char* skip_reason(bool foreground) {
     if (g_calibrating) return "paused while calibrating";
     if (!testing && !foreground) return "paused: the game is not the foreground window";
     if (!testing && g_settings.skip_when_cursor && cursor_visible()) return "paused: mouse cursor visible (menu or ReShade overlay)";
-    if (!testing && camera_ignores_mouse()) return "paused: no player input turns the camera (menu or cutscene)";
+    if (!testing && camera_ignores_mouse()) return camera::follow_reason();
     if (g_fg.on && !g_settings.fg_support) return "paused: DLSS Frame Generation is on (warping with it is off under Advanced)";
     if (g_settings.skip_when_no_dlss && ms_since(hooks::g_info.dlss_qpc.load()) > 250.0) return "paused: no DLSS in this frame";
     if (!testing && !g_input.alive()) return "paused: mouse helper (reflex2warp_input.exe) is not running";
@@ -2131,6 +2151,7 @@ void publish(WarpStatus& st, uint64_t frame) {
     st.fg_on = g_fg.on;
     st.fg_steady = g_fg.cadence.size >= 2 && g_fg.cadence.place < g_fg.cadence.size;
     st.fg_size = g_fg.cadence.size;
+    st.fg_reported = g_fg.cadence.reported;
     if (g_calibrating) {
         int64_t x, y;
         g_input.read(x, y);
@@ -3284,18 +3305,21 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target) {
                   !(p.fg_depth_cached && p.depth_match != 2) && c.base.pos_ok && c.base.scale > 0.0f;
     if (!g_fg.on) return true;
     const auto& cadence = g_fg.cadence;
-    if (!p.by_index || cadence.size < 2 || cadence.place >= cadence.size || !g_fg.prev_ok || !g_fg.current_ok ||
-        c.missing_subject_depth) return false;
+    auto& misses = g_fg.misses;
+    const auto skip = [](uint64_t& reason) { ++reason; return false; };
+    if (!p.by_index || cadence.size < 2 || cadence.place >= cadence.size) return skip(misses.cadence);
+    if (!g_fg.prev_ok || !g_fg.current_ok) return skip(misses.pose);
+    if (c.missing_subject_depth) return skip(misses.depth);
     const auto& a = g_fg.prev;
     const auto& b = g_fg.current;
     if (g_settings.follow_game_camera && (!a.base.ok || !b.base.ok || !c.base.ok) &&
-        (a.base.ok || b.base.ok || c.direct || p.cam.has_index)) return false;
+        (a.base.ok || b.base.ok || c.direct || p.cam.has_index)) return skip(misses.pose);
     if (a.base.ok && b.base.ok && (!camera::continuous(a.base, b.base, b.orbit) ||
-        std::fabs(a.vfov - b.vfov) > 0.2f)) return false;
+        std::fabs(a.vfov - b.vfov) > 0.2f)) return skip(misses.cut);
     const int64_t before = target.follow ? a.base.t : a.ref_qpc;
     const int64_t after = target.follow ? b.base.t : b.ref_qpc;
     const int64_t span = after - before;
-    if (before <= 0 || span <= 0 || span > qpc_freq() / 10) return false;
+    if (before <= 0 || span < cadence.size || span > qpc_freq() / 10) return skip(misses.interval);
     target.lead = std::min(span / cadence.size, qpc_freq() / 60);
     return target.lead > 0;
 }
@@ -4114,7 +4138,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
             std::snprintf(hide, sizeof(hide), "mouse cursor visible");
         } else if (wanted && !testing && camera_ignores_mouse()) {
             wanted = false;
-            std::snprintf(hide, sizeof(hide), "no player input turns the camera (menu or cutscene)");
+            std::snprintf(hide, sizeof(hide), "%s", camera::follow_reason());
         }
         if (!wanted || !have_set || !g_dev.ready.load()) {
             const char* reason = !wanted ? (hide[0] ? hide : "no game frames") : "waiting for the first captured frame";
@@ -4488,8 +4512,8 @@ void log_camera_changes() {
     const int follow = camera::follows_mouse();
     if (follow != last_follow) {
         if (last_follow != -2 && ms_since(last_follow_log) > 2000.0) {
-            logf(Log::info, "game camera: %s",
-                 follow == 1 ? "turns with the mouse or gamepad" : follow == 0 ? "not turned by player input (menu or cutscene), Frame Warp pauses" : "no camera data");
+            logf(Log::info, "game camera: %s%s", follow < 0 ? "waiting for camera data or input" : camera::follow_reason(),
+                 !follow && g_settings.skip_when_camera_still ? ", Frame Warp pauses" : "");
             last_follow_log = qpc_now();
         }
         last_follow = follow;
@@ -4563,6 +4587,7 @@ void Warp::on_init_swapchain(reshade::api::swapchain*) {
 
 void Warp::on_destroy_swapchain(reshade::api::swapchain*) {
     hide_overlay("the game recreates its swap chain");
+    camera::clear_batches();
     // Our lists that use the back buffers must finish before the game resizes or releases them.
     if (g_dev.ready.load()) wait_idle();
 }

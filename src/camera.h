@@ -31,12 +31,19 @@ struct FrameCam {
     float near_dist = 0.0f;  // view distance of the near plane
     int inverted = -1;       // the game's depth is reversed (-1 unknown)
     // Compare the game's motion vectors to static scenery projected into the previous frame.
-    bool motion_ok = false;
+    bool motion_ok = false, clip_ok = false;
     float clip_to_prev[16] = {}, mv_scale[2] = {};
+    uint32_t batch_size = 0;  // generated pictures plus the original, if this camera was uniquely matched
 };
 
 // Hook side (a game thread).
 void on_constants(const FrameCam& c);
+
+// Use a frame-generation evaluation only when its transform identifies one
+// recent Streamline camera. The present marker must still name that camera.
+bool note_batch(const float clip_to_prev[16], uint32_t picture, uint32_t generated, int64_t now);
+uint32_t batch_size(uint32_t index, int64_t now);
+void clear_batches();
 
 // The matching Streamline camera (2), else the newest recent camera (1), or none (0).
 // Never borrow a direct DLSS camera from a later local present.
@@ -49,6 +56,7 @@ float pivot_estimate(int* samples = nullptr);
 // 1: the camera turns with the mouse (or turns while the mouse rests: a gamepad); 0: the mouse moves but the
 // camera does not (a menu with the game's own cursor, a cutscene); -1: unknown (no camera data recently).
 int follows_mouse();
+const char* follow_reason();
 // Marks player input (used by tests; the add-on polls the mouse, XInput and movement keys itself).
 void note_input_activity();
 

@@ -568,6 +568,19 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
             remember(handle, feature);
         }
     }
+    // Optional inputs observed by MFG Unlock 1.13.0. Copy them before the
+    // evaluation returns and use them only after a successful interpolation.
+    unsigned int picture = 0, generated = 0;
+    float clip_to_prev[16];
+    bool batch = false;
+    if (feature == NVSDK_NGX_Feature_FrameGeneration && g_settings.fg_support && g_info.sl_frame_tokens.load()) {
+        void* matrix = nullptr;
+        batch = params->Get("DLSSG.MultiFrameIndex", &picture) == NVSDK_NGX_Result_Success && picture &&
+                params->Get("DLSSG.MultiFrameCount", &generated) == NVSDK_NGX_Result_Success &&
+                picture <= generated && generated <= 7 &&
+                params->Get("DLSSG.ClipToPrevClip", &matrix) == NVSDK_NGX_Result_Success && matrix &&
+                safe_read(matrix, clip_to_prev, sizeof(clip_to_prev));
+    }
     NVSDK_NGX_Result r;
     {
         std::lock_guard<std::recursive_mutex> lock(g_ngx_mutex);
@@ -579,7 +592,14 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
         unsigned int enable = 1;
         if (params->Get("DLSSG.EnableInterp", &enable) != NVSDK_NGX_Result_Success) enable = 1;
         ++g_info.fg_calls;
-        if (enable) g_info.fg_qpc = qpc_now();
+        if (enable) {
+            const int64_t now = qpc_now();
+            if (batch) {
+                ++g_info.fg_reports;
+                if (camera::note_batch(clip_to_prev, picture, generated, now)) ++g_info.fg_matches;
+            }
+            g_info.fg_qpc = now;
+        }
     } else if (is_dlss(feature) && depth && list) {
         ++g_info.dlss_calls;
         g_info.dlss_qpc = qpc_now();
@@ -1060,12 +1080,15 @@ void handle_constants(const void* values, const void* frame, const void* viewpor
     c.depth_ok = linearization(proj, planes[0], planes[1], c.inverted, c.lin_a, c.lin_b);
     // Only use 2D, current-to-previous vectors with camera motion, outside a history reset.
     uint8_t flags[3]{};  // cameraMotionIncluded, motionVectors3D, reset
-    if (character_protection(g_settings) && c.has_index && c.inverted >= 0 &&
-        safe_read(b + 445, flags, sizeof(flags)) && flags[0] == 1 && flags[1] == 0 && flags[2] == 0 &&
-        safe_read(b + 224, c.clip_to_prev, sizeof(c.clip_to_prev)) && safe_read(b + 360, c.mv_scale, sizeof(c.mv_scale))) {
-        c.motion_ok = true;
-        for (float v : c.clip_to_prev) c.motion_ok &= ok(v);
-        for (float s : c.mv_scale) c.motion_ok &= ok(s) && std::fabs(s) > 1e-8f && std::fabs(s) <= 4.0f;
+    const bool motion = character_protection(g_settings) && c.inverted >= 0;
+    if ((motion || g_settings.fg_support) && c.has_index && safe_read(b + 445, flags, sizeof(flags)) && flags[2] == 0 &&
+        safe_read(b + 224, c.clip_to_prev, sizeof(c.clip_to_prev))) {
+        c.clip_ok = true;
+        for (float v : c.clip_to_prev) c.clip_ok &= ok(v);
+        if (motion && c.clip_ok && flags[0] == 1 && flags[1] == 0 && safe_read(b + 360, c.mv_scale, sizeof(c.mv_scale))) {
+            c.motion_ok = true;
+            for (float s : c.mv_scale) c.motion_ok &= ok(s) && std::fabs(s) > 1e-8f && std::fabs(s) <= 4.0f;
+        }
     }
     if (c.depth_ok) {
         const auto dist = [&](float d) {

@@ -46,7 +46,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 - 游戏里打开菜单（游戏自己画的光标、镜头不跟鼠标转）时，插件会发现"鼠标在动、镜头不动"，自动暂停并隐藏覆盖层。
   用手柄打开菜单时，插件还会检查 *Largest HUD share of the screen*（默认 40%）。关闭帧生成时，之前成功分离过 HUD 的来源超过上限就会触发暂停。开启帧生成时，游戏提供的 UI 透明度遮罩连续三个游戏帧超限才会触发菜单暂停。
   小一些的菜单当作 HUD 保持不动（半透明面板后面的画面也不动）。
-- **帧生成**：开着 DLSS 帧生成时，面板 Status 显示游戏帧率、含帧生成的帧率和覆盖层的帧率，以及从游戏的 Present 估出的倍数（`DLSS Frame Generation: estimated 6x from observed presents`）。
+- 开启 **DLSS 帧生成**时，面板 **Status** 会显示游戏帧率、含帧生成的帧率、覆盖层帧率和当前倍数。倍数来自与游戏相机匹配的 DLSS-G 数据，或根据实际呈现次数估算。
   想让动画最流畅，把游戏锁在"游戏帧率 × 倍数 = 刷新率"，比如 240Hz 时 6x 配 40 帧（见"限制"）。
 - **F9**：开始/结束灵敏度校准：按一下，镜头正好转一整圈（360 度），再按一下（会自动切到手动灵敏度）。
 - **F10**：把接下来两帧里游戏对"屏幕大小的纹理"做的事（绘制、compute、屏障、拷贝、清屏）写进 `ReShade.log`。
@@ -136,11 +136,11 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
   镜头切换（两帧之间转了二十多度，或者位置跳得很远）不插值，直接用较近的那一帧。
   移动按渲染时相机的水平右方、世界的上方、水平前方三个方向算，近处物体的视差来自游戏的深度。游戏这一帧没给相机数据时，两帧之间退回只按鼠标转。
 - **帧生成**按相邻两次 Reflex 呈现标记分组。跟随游戏相机时，插件按画面在组内的位置计算视角，避免给延迟到达的画面叠加新一轮鼠标转向。
+  动态多帧生成的倍数可以逐组变化。如果 DLSS-G 提供了生成帧序号、数量和相机变换矩阵，插件会核对近期的 Streamline 相机。只有矩阵唯一匹配且呈现标记指向同一帧时，才采用该组报告的倍数。数据缺失或匹配不唯一时，仍按呈现次数估算。组内不会中途改倍数。
   如果游戏只在提交 Streamline 标签时提供深度、运动矢量或无 HUD 画面，插件会尽可能按帧编号保存快照，供同组画面共用。相机不连续或人物保护所需的深度已过期时，跳过本次补偿。
   两种呈现模式都优先使用游戏提供的 UI 透明度遮罩。如果游戏短暂提供无 HUD 画面，随后在副本上绘制 UI，插件会在插帧前对比这两张画面。识别成功时，**Status** 会显示 *paired before interpolation*。无法配对时，插件会根据帧组时序推定原帧。生成帧共用遮罩，UI 颜色取自各自的画面。
   差异面积超限时，插件可以短暂沿用最近的有效遮罩，新出现或移动的界面元素可能稍晚才被识别。**独立呈现**下，若两张遮罩都超限，或原本可用的 HUD 数据短暂缺失，插件会保留当前画面，重复刷新时不再转动它。此时背景可能暂时没那么流畅。游戏完全不提供无 HUD 画面时，插件仍可对整张画面做 Warp。
-- **灵敏度测量**：每个游戏帧的相机朝向（Streamline 常量）对比这一帧 Reflex 输入标记时刻的鼠标计数，取若干帧一段的转角/计数，
-  最近 31 段的中位数就是灵敏度（水平、垂直分开测，垂直方向的正负号就是"是否反转 Y"）。
+- **鼠标与相机跟随**会分开比较水平和垂直方向的输入与镜头转动，允许游戏延后响应。鼠标左右折返后回到原位也算移动。使用 Streamline 相机时，自动校准会用匹配的输入计算灵敏度，跳过折返幅度大的区间，取最近 31 段有效测量的中位数。
 - **游戏帧内模式**在 Present 时直接更新后缓冲。关闭帧生成时，鼠标转向直接用最新输入，手柄转向跟随游戏相机。
   开启帧生成后，每张画面从自己的相机时刻最多向前推一个输出帧间隔（上限 16.7 ms），并限制转角和平移来减轻边缘拉伸。无法可靠判断帧组时序时保留原画面。
 - 两种模式都可以通过矩阵缓冲区更新视角，线程每 0.5 ms 刷新一次。**Clean warp** 会在录制命令时直接给出两个相机的矩阵，适用于转角小于 1.9° 且预计视差很小的画面。绕角色转动时，相机本身的位移也算在内。这些阈值来自 Latewarp 310.7.0 的合成场景测试，具体渲染方式由运行时决定，其他版本的表现可能不同。
@@ -198,6 +198,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | `waiting for the game's first DLSS frame` | 还没看到 DLSS 运行：确认 DLSS 已开；NGX hooked 应为 yes |
 | `DLSS Frame Generation is on: Frame Warp pauses` | Advanced → Frame generation and artefacts 里的 Warp with DLSS Frame Generation on 关着：打开它，或者关掉帧生成 |
 | `DLSS Frame Generation: waiting for stable frame markers` | 帧生成开着，但还没法按游戏的 Reflex 标记把它的 Present 分组；一般几秒内就会稳定。一直这样的话请提 issue，附上 `ReShade.log` 里 `frame generation:` 开头的行 |
+| `matched to the game camera` 或 `estimated … from observed presents` | 两种倍数来源都能使用 Warp。若转动镜头时效果间歇消失，可在 `ReShade.log` 搜索 `FG timing:` 查看跳过补偿的原因，搜索 `own presentation hidden:` 查看独立呈现暂停的原因。 |
 | `HUD: waiting for a mask` | **独立呈现**正在等待 HUD 数据，重复刷新时会保持当前画面不动。如果持续出现，请检查 **Advanced → HUD and weapon** 中的两个 HUD 来源是否都已开启，并在 `ReShade.log` 中搜索 `FG HUD:`。 |
 | `mouse helper ... is not running` | `reflex2warp_input.exe` 不在插件旁边，或被安全软件拦了；`ReShade.log` 里写着找过哪些目录。装了 REFramework 的游戏（RE 引擎）里，Windows 会把游戏的 DLL 记成 `_storage_` 里的副本，插件会到自己真正所在的目录去找，所以两个文件都放在游戏目录就行 |
 | `finding the native command list behind ReShade's proxy failed` | ReShade 版本不对，换最新的完整插件版 |
@@ -230,6 +231,7 @@ build.bat
 - MinHook（BSD-2-Clause），编译时拉取到 `deps/minhook`，静态链接进插件。
 - NGX SDK 头文件（NVIDIA 的许可），编译时从 NVIDIA 的公开 Streamline 仓库拉取，不在本仓库里。
 - 固定相机矩阵、镜像补边和第三人称环绕伪影的处理思路参考了 [tomk134](https://github.com/tomk134) 公开的 Reflex 2 Frame Warp 技术笔记。
+- 分轴匹配鼠标响应延迟、通过相机变换矩阵核对生成帧数量的思路参考了 mavismmg 的 [MFG Unlock 1.13.0](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/releases/tag/1.13.0)。
 - Latewarp（NGX 功能 15）的调用方式参考了 chasmlol 的 [Warp Lab](https://github.com/chasmlol/reflex2-warp-lab)（MIT）。
 - 帧生成画面和 HUD 的合成、第一人称近处遮罩和边缘涂抹基于 chasmlol 的 [reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade)（MIT）。
 - HUD 捕获和独立呈现覆盖层的思路参考了 xPoiler 的 [Reshade-Asynchronous-Reprojection](https://github.com/xPoiler/Reshade-Asynchronous-Reprojection)（GPL-3.0），只借鉴思路，没有复制代码。
