@@ -52,6 +52,37 @@ struct SlTag {
 // True while the add-on records its own commands into a command list (the HUD tracker ignores them).
 extern thread_local bool t_own_commands;
 
+// A transient scene tag can precede a separate command list which copies the picture
+// into a presentation texture and draws the UI over it. Track just this short sequence
+// on the tagging thread. An FG worker's Present is not a boundary for these draws.
+struct HudDraw {
+    int64_t tagged = 0;
+    uint32_t index = 0;
+    const void* list = nullptr;
+    uint64_t target = 0;
+    bool rendering = false, blended = false;
+
+    void copy(const void* cmd, uint64_t dst) {
+        if (!tagged) return;
+        list = cmd;
+        target = dst;
+        rendering = blended = false;
+    }
+    void begin(const void* cmd, uint64_t dst) {
+        if (target && dst == target && cmd == list) rendering = true;
+    }
+    void draw(const void* cmd, uint64_t dst, bool alpha) {
+        if (rendering && dst == target && cmd == list) {
+            if (alpha) blended = true;
+            else copy(nullptr, 0);
+        }
+    }
+    bool finished(const void* cmd, uint64_t dst) const {
+        return blended && dst == target && cmd == list;
+    }
+};
+extern thread_local HudDraw t_hud_draw;
+
 // How each submitted warp supplied its camera, or why it kept late updates.
 enum class WarpRoute : int { clean, off, turn, moving, live, no_mask, invalid, unsupported, stable_depth, count };
 constexpr int kRoutes = int(WarpRoute::count);
@@ -109,6 +140,7 @@ struct WarpStatus {
     float gpu_wait_ms = 0.0f, gpu_wait_hi_ms = 0.0f, gpu_work_ms = 0.0f;
     int queued_frames = 1;
     bool fg_on = false, fg_steady = false, fg_native_ui = false;
+    bool fg_paired_ui = false, fg_reused_ui = false, hud_guarded = false;
     uint32_t fg_size = 1;
 };
 
@@ -134,6 +166,7 @@ public:
     // `extent` (top, left, width, height; optional): the part of the texture that holds the picture.
     bool capture_hudless(ID3D12GraphicsCommandList* list, ID3D12Resource* source_texture, uint32_t state, HudSource source,
                          const uint32_t* extent = nullptr);
+    bool capture_hud_draw(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state);
     void invalidate_capture(HudSource source);
 
     uint64_t present_count() const;

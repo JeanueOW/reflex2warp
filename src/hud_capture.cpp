@@ -63,6 +63,7 @@ std::atomic<uint64_t> g_trace_lines{0}, g_trace_last_lines{0};
 // Per thread: the command list being recorded and its relevant state.
 struct ListState {
     command_list* cmd = nullptr;
+    uint64_t bound = 0;  // the actual binding, independent of the shared final-texture cache
     int target = -1;     // render target 0 as an index into g_targets
     uint64_t cand = 0;   // render target 0 when it could become a composite
     bool dsv = false;
@@ -263,6 +264,7 @@ void on_bind_pipeline(command_list* cmd, pipeline_stage, pipeline pipe) {
 // Render target 0 changed to `res`.
 void bind_target(command_list* cmd, ListState& s, uint64_t res) {
     flush_run(s);
+    s.bound = res;
     s.target = find_target(res);
     s.cand = 0;
     if (!res) return;
@@ -311,6 +313,7 @@ bool on_end_render_pass(command_list* cmd) {
 }
 
 void on_reset_command_list(command_list* cmd) {
+    if (t_hud_draw.list == cmd) t_hud_draw.copy(nullptr, 0);
     if (t_list.cmd == cmd) {
         flush_run(t_list);
         t_list = ListState{};
@@ -336,6 +339,8 @@ void on_draw_any(command_list* cmd, bool full_screen) {
         else if (blend == kBlendOff && full_screen)
             ++s.run_full;
     }
+    if (t_hud_draw.rendering)
+        t_hud_draw.draw(cmd, s.bound, known && !depth_tested && !s.in_pass && blend == kBlendAlpha);
     if (!known || depth_tested || !patterns_on()) return;  // depth-tested draws are 3D geometry, not HUD
     const uint64_t frame = g_warp.present_count();
 
@@ -420,11 +425,28 @@ void on_barrier(command_list* cmd, uint32_t count, const resource* resources, co
             s.trace_dispatches = true;
         }
         if (!patterns) continue;
+        const bool special_before = (before & kSpecialUsage) != 0, special_after = (after & kSpecialUsage) != 0;
+        const bool rt_before = !special_before && (before & uint32_t(resource_usage::render_target));
+        // A swap-chain wrapper may never copy the original target to a real back
+        // buffer once interpolation starts. Do not depend on the finals cache here.
+        if (t_hud_draw.target == res && t_hud_draw.list == cmd) {
+            if (before == uint32_t(resource_usage::copy_dest) && after == uint32_t(resource_usage::render_target)) {
+                t_hud_draw.begin(cmd, res);
+            } else {
+                if (rt_before && !s.in_pass && t_hud_draw.finished(cmd, res) &&
+                    (after == uint32_t(resource_usage::general) || after == uint32_t(resource_usage::present) ||
+                     after == uint32_t(resource_usage::copy_source))) {
+                    const auto state = special_after ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    if (g_warp.capture_hud_draw(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd->get_native()),
+                                                reinterpret_cast<ID3D12Resource*>(res), state) && trace)
+                        trace_line(frame, "copied the finished UI draw before interpolation");
+                }
+                t_hud_draw.copy(nullptr, 0);
+            }
+        }
         const int ti = find_target(res);
         if (ti < 0) continue;
         Target& t = g_targets[ti];
-        const bool special_before = (before & kSpecialUsage) != 0, special_after = (after & kSpecialUsage) != 0;
-        const bool rt_before = !special_before && (before & uint32_t(resource_usage::render_target));
         const bool srv_before = !special_before && (before & uint32_t(resource_usage::shader_resource));
         const bool uav_before = !special_before && (before & uint32_t(resource_usage::unordered_access));
         const bool uav_after = !special_after && (after & uint32_t(resource_usage::unordered_access));
@@ -453,10 +475,12 @@ void on_barrier(command_list* cmd, uint32_t count, const resource* resources, co
 bool on_clear_render_target_view(command_list* cmd, resource_view rtv, const float color[4], uint32_t, const rect*) {
     if (!watching()) return false;
     const uint64_t frame = g_warp.present_count();
-    if (!tracing(frame)) return false;
+    const bool trace = tracing(frame);
+    if (!trace && !(t_hud_draw.rendering && t_hud_draw.list == cmd)) return false;
     device* dev = cmd->get_device();
     const uint64_t res = dev->get_resource_from_view(rtv).handle;
-    if (!traced_resource(dev, res)) return false;
+    if (t_hud_draw.list == cmd && t_hud_draw.target == res) t_hud_draw.copy(nullptr, 0);
+    if (!trace || !traced_resource(dev, res)) return false;
     ListState& s = list_state(cmd);
     flush_run(s);
     char name[128];
@@ -486,8 +510,16 @@ void add_final(uint64_t res, uint64_t frame) {
 }
 
 // A copy into a back buffer: its source is the game's finished picture.
-void on_copy_to(command_list* cmd, uint64_t src, uint64_t dst) {
+void on_copy_to(command_list* cmd, uint64_t src, uint64_t dst, bool full_copy = true) {
     const uint64_t frame = g_warp.present_count();
+    if (t_hud_draw.tagged && patterns_on()) {
+        if (ms_since(t_hud_draw.tagged) > 100.0)
+            t_hud_draw = {};
+        else if (full_copy)
+            t_hud_draw.copy(cmd, dst);
+        else if (dst == t_hud_draw.target)
+            t_hud_draw.copy(nullptr, 0);
+    }
     if (tracing(frame) && (traced_resource(cmd->get_device(), src) || traced_resource(cmd->get_device(), dst))) {
         ListState& s = list_state(cmd);
         flush_run(s);
@@ -519,11 +551,15 @@ bool on_copy_resource(command_list* cmd, resource src, resource dst) {
 }
 
 bool on_copy_texture_region(command_list* cmd, resource src, uint32_t src_sub, const subresource_box* src_box, resource dst, uint32_t dst_sub,
-                            const subresource_box*, filter_mode) {
-    if (!watching() || src_sub != 0 || dst_sub != 0) return false;
-    if (src_box && (src_box->left != 0 || src_box->top != 0 || src_box->right != g_bb_w.load() || src_box->bottom != g_bb_h.load()))
+                            const subresource_box* dst_box, filter_mode) {
+    if (!watching() || dst_sub != 0) return false;
+    if (src_sub != 0 || (src_box && (src_box->left || src_box->top || src_box->right != g_bb_w.load() ||
+                                    src_box->bottom != g_bb_h.load()))) {
+        if (dst.handle == t_hud_draw.target && t_hud_draw.list == cmd) t_hud_draw.copy(nullptr, 0);
         return false;
-    on_copy_to(cmd, src.handle, dst.handle);
+    }
+    on_copy_to(cmd, src.handle, dst.handle, !dst_box ||
+               (!dst_box->left && !dst_box->top && dst_box->right == g_bb_w.load() && dst_box->bottom == g_bb_h.load()));
     return false;
 }
 

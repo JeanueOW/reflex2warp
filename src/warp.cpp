@@ -36,6 +36,7 @@ namespace r2w {
 
 Warp g_warp;
 thread_local bool t_own_commands = false;
+thread_local HudDraw t_hud_draw;
 
 const char* hud_source_name(HudSource s) {
     switch (s) {
@@ -53,7 +54,7 @@ namespace {
 // ----------------------------------------------------------------------------------------------------
 
 constexpr int kSlots = 4;                 // game-queue frames the add-on can have in flight
-constexpr UINT kSlotDescriptors = 36;
+constexpr UINT kSlotDescriptors = 44;
 constexpr int kDepthEntries = 3;          // ring of DLSS depth copies (weapon mask)
 constexpr UINT kDepthSets = 16;           // descriptor sets for the depth copies recorded into game lists
 constexpr UINT kDepthSetSize = 8;
@@ -81,11 +82,11 @@ enum : UINT {
     kCovUav = 4,    // u0 UI layer, u1 statistics
     kMaskSrv = 8,   // t0 depth, t1 optional motion
     kMaskUav = 12,  // u0 no-warp mask
-    kBlitSrv = 16,  // t0 warped, t1 UI layer, t2 no-warp mask
-    kFillUav = 20,  // u0 the warp's depth (filled with the far plane)
-    kConvSrv = 24,  // t0 the game's depth
-    kConvUav = 28,  // u0 the warp's depth (converted), u1 optional depth probes
-    kComposeSrv = 32, // t0 finished frame, t1 HUD-less, t2 mask, t3 mask count
+    kBlitSrv = 16,  // t0 warped, t1 UI layer, t2 no-warp mask (graphics tables cover t0..t4)
+    kFillUav = 24,  // u0 the warp's depth (filled with the far plane)
+    kConvSrv = 28,  // t0 the game's depth
+    kConvUav = 32,  // u0 the warp's depth (converted), u1 optional depth probes
+    kComposeSrv = 36, // t0 finished frame, t1 HUD-less, t2 mask, t3 mask counts, t4 previous mask
 };
 bool slot_descriptor_is_uav(UINT local) {
     return (local >= kCovUav && local < kMaskSrv) || (local >= kMaskUav && local < kBlitSrv) || (local >= kFillUav && local < kConvSrv) ||
@@ -489,9 +490,9 @@ struct Slot {
     float probe_near = 0, probe_far = 0;
     uint32_t stats_pixels = 0;
     uint32_t stats_index = 0;
-    bool stats_native = false;
+    bool stats_native = false, stats_draw = false;
     HudSource stats_source = HudSource::none;  // where the measured frame's HUD-less picture came from
-    ComPtr<ID3D12Resource> held[6];           // game resources this slot's list reads
+    ComPtr<ID3D12Resource> held[7];           // game resources this slot's list reads
     std::mutex cam_mutex;
     CamParams cam;
     GameTarget target;
@@ -645,12 +646,16 @@ struct Frame {
     ComPtr<ID3D12Resource> ui, out, mask, depth;  // warp in the game's frames
     ComPtr<ID3D12Resource> gen;                // warp in the game's frames: what Latewarp moves of a picture frame generation made
     Set sets[kSets];                           // own presentation
-    // Snapshots shared only by the pictures of a single FG group. The difference
-    // mask can also be used for the following group's interpolated pictures.
-    ComPtr<ID3D12Resource> fg_color, fg_depth, last_ui, mask_count;
+    // Only coverage can carry over to interpolated pictures. Keep an adjacent
+    // difference mask until the GPU has validated the new one, never old UI colours.
+    ComPtr<ID3D12Resource> fg_color, fg_depth, last_ui, previous_ui, mask_count;
+    uint32_t mask_slot = 0, previous_index = 0;
+    bool previous_ok = false;
+    int64_t mask_time = 0;  // most recent picture of the mask's own group, never extended by reuse
     ComPtr<ID3D12Resource> fg_character;  // computed with fg_depth before the game's motion texture can be reused
     bool character_ok = false, character_motion = false;
-    bool color_ok = false, depth_ok = false, last_ui_ok = false, native_ui = false;
+    bool color_ok = false, depth_ok = false, last_ui_ok = false, native_ui = false, draw_ui = false;
+    int64_t scene_tag = 0, color_time = 0;
     uint32_t color_index = 0, depth_index = 0, mask_index = 0;  // the game frame each snapshot belongs to
     float depth_near = 0, depth_far = 0;
     DepthPivot depth_pivot;
@@ -674,6 +679,7 @@ struct TagEntry {
     uint32_t index = 0;
     uint64_t present = 0;     // g_presents when it was tagged
     int64_t qpc = 0;
+    int64_t scene_tag = 0;    // exact tag that preceded the finished UI draw, even if tokens repeat
     bool stale = false;       // (pick_tag's result) tagged more than a couple of frames ago
     bool snapshot = false;
     uint64_t read_until = 0;
@@ -685,7 +691,7 @@ struct TagRing {
     int next = 0;
 };
 std::mutex g_tags_mutex;
-TagRing g_tags_hudless, g_tags_depth, g_tags_motion, g_tags_ui, g_tags_alpha;
+TagRing g_tags_hudless, g_tags_draw, g_tags_depth, g_tags_motion, g_tags_ui, g_tags_alpha;
 std::atomic<int64_t> g_sl_depth_qpc{0};
 std::atomic<int64_t> g_snapshot_depth_qpc{0};
 
@@ -838,6 +844,7 @@ bool g_overlay_mode = false;  // the mode of the last present
 // Generated pictures precede the rendered one (chasmlol's reflex2-framewarp-reshade, MIT).
 struct FgState {
     bool on = false, by_index = false;
+    int64_t started = 0;
     uint32_t index = 0;
     fg::Cadence cadence;
     fg::Menu menu;
@@ -847,15 +854,18 @@ struct FgState {
     uint64_t made = 0, own = 0, unknown = 0, unmatched = 0, composed = 0, sizes[8] = {};
     uint64_t recovered = 0, untimed = 0, paired_depth = 0, protected_pictures = 0;
     uint64_t masks = 0, differences = 0, rejected = 0, lost = 0;
+    uint64_t draws = 0, rejected_draws = 0, unwarped = 0;
+    bool logged_draw = false;
     // The HUD-less tag of a group's game frame, looked for at the group's first picture: found there, not tagged yet,
     // only newer frames tagged; found at a later picture of the group. Pictures that kept the HUD in place with an
     // earlier frame's mask, and pictures warped together with their HUD.
-    uint64_t tag_first = 0, tag_not_yet = 0, tag_newer = 0, tag_late = 0, reused = 0, bare = 0;
+    uint64_t tag_first = 0, tag_not_yet = 0, tag_newer = 0, tag_late = 0, tag_copied = 0, reused = 0, bare = 0;
 } g_fg;
 
 // A group's game frame may lack its own tags (see pick_fg_tag): the HUD-less picture, HUD mask and depth of the
 // frame before (or the one before that) stand in.
 constexpr uint32_t kFgReuse = 2;
+constexpr double kDifferenceLifetimeMs = 250.0;  // never carry a difference mask through a long pause
 // The game may tag a frame a little after its Reflex present marker: the first pictures of a group may still take it.
 constexpr uint32_t kFgLatePlaces = 2;
 
@@ -869,7 +879,7 @@ void track_fg() {
             // Retain fresh game tags that arrived during the NGX activity timeout.
             std::lock_guard<std::mutex> lock(g_tags_mutex);
             g_snapshot_depth_qpc = 0;
-            for (auto* ring : {&g_tags_hudless, &g_tags_depth, &g_tags_motion, &g_tags_ui, &g_tags_alpha})
+            for (auto* ring : {&g_tags_hudless, &g_tags_draw, &g_tags_depth, &g_tags_motion, &g_tags_ui, &g_tags_alpha})
                 for (auto& e : ring->e) {
                     if (e.snapshot) bury(std::move(e.res));
                     if (e.snapshot || e.qpc <= last_fg || ms_since(e.qpc) > 100.0) e = {};
@@ -877,9 +887,12 @@ void track_fg() {
         }
         g_fg = {};
         g_fg.on = on;
+        if (on) g_fg.started = qpc_now();
         g_big_ui_until = g_hud_untrusted_until = 0;
         g_last_coverage = -1.0f;
         g_frame.color_ok = g_frame.depth_ok = g_frame.character_ok = g_frame.last_ui_ok = false;
+        g_frame.scene_tag = g_frame.color_time = 0;
+        g_frame.previous_ok = false;
         std::fill_n(g_hud_proven, 4, false);
         g_frame.depth_pivot = {};
         g_frame.protection = {};
@@ -892,10 +905,12 @@ void track_fg() {
     g_fg.by_index = hooks::present_frame(g_fg.index, on);
     if (!on) return;
     auto& cadence = g_fg.cadence;
-    // (The snapshots of a group's game frame stay: each knows its frame, see kFgReuse.)
+    // A missing or discontinuous marker breaks the identity of cached HUD data.
+    // An indexed tag can still be picked up when the next marker arrives.
     if (!g_fg.by_index || !cadence.have_index || (g_fg.index != cadence.index && g_fg.index != cadence.index + 1)) {
         g_fg.menu = {};
         g_big_ui_until = 0;
+        g_frame.last_ui_ok = g_frame.previous_ok = g_frame.color_ok = false;
     }
     if (!g_fg.by_index) {
         cadence = {};
@@ -923,20 +938,25 @@ void track_fg() {
              "generated %llu, original %llu, unknown %llu, no marker %llu, missing previous camera %llu; "
              "HUD masks: native %llu, difference %llu, over limit %llu, composite passes %llu; "
              "HUD-less tag at a group's first picture: found %llu, not tagged yet %llu, only newer frames tagged %llu, "
-             "found at a later picture %llu; pictures with an earlier frame's HUD mask %llu, warped with their HUD %llu",
+             "found at a later picture %llu, matched temporary copies %llu; "
+             "pictures with an earlier frame's HUD mask %llu, without HUD separation %llu",
              (unsigned long long)g_fg.sizes[1], (unsigned long long)g_fg.sizes[2], (unsigned long long)g_fg.sizes[3],
              (unsigned long long)g_fg.sizes[4], (unsigned long long)g_fg.sizes[5], (unsigned long long)g_fg.sizes[6],
              (unsigned long long)g_fg.sizes[7], cadence.size, g_fg.made, g_fg.own, g_fg.unknown, g_fg.lost, g_fg.unmatched,
              g_fg.masks, g_fg.differences, g_fg.rejected, g_fg.composed, g_fg.tag_first, g_fg.tag_not_yet, g_fg.tag_newer,
-             g_fg.tag_late, g_fg.reused, g_fg.bare);
+             g_fg.tag_late, g_fg.tag_copied, g_fg.reused, g_fg.bare);
         logf(Log::info, "FG pictures: recovered previous camera for %llu groups, %llu pictures without a safe correction, "
              "%llu with matched depth, %llu with character protection", g_fg.recovered, g_fg.untimed,
              g_fg.paired_depth, g_fg.protected_pictures);
+        logf(Log::info, "FG HUD: %llu masks from pre-interpolation draws (%llu over limit), %llu estimated originals, "
+             "%llu own presentation pictures held unwarped for missing HUD data",
+             g_fg.draws, g_fg.rejected_draws, g_fg.differences - g_fg.draws, g_fg.unwarped);
+        g_fg.draws = g_fg.rejected_draws = g_fg.unwarped = 0;
         g_fg.recovered = g_fg.untimed = g_fg.paired_depth = g_fg.protected_pictures = 0;
         std::memset(g_fg.sizes, 0, sizeof(g_fg.sizes));
         g_fg.made = g_fg.own = g_fg.unknown = g_fg.lost = g_fg.unmatched = g_fg.composed = 0;
         g_fg.masks = g_fg.differences = g_fg.rejected = 0;
-        g_fg.tag_first = g_fg.tag_not_yet = g_fg.tag_newer = g_fg.tag_late = g_fg.reused = g_fg.bare = 0;
+        g_fg.tag_first = g_fg.tag_not_yet = g_fg.tag_newer = g_fg.tag_late = g_fg.tag_copied = g_fg.reused = g_fg.bare = 0;
     }
 }
 
@@ -1642,6 +1662,7 @@ void teardown() {
     {
         std::lock_guard<std::mutex> lock(g_tags_mutex);
         g_tags_hudless = TagRing{};
+        g_tags_draw = TagRing{};
         g_tags_depth = TagRing{};
         g_tags_motion = TagRing{};
         g_tags_ui = TagRing{};
@@ -2108,7 +2129,6 @@ void publish(WarpStatus& st, uint64_t frame) {
     st.big_ui = frame < g_big_ui_until;
     st.calibrating = g_calibrating;
     st.fg_on = g_fg.on;
-    st.fg_native_ui = g_fg.on && g_frame.last_ui_ok && g_frame.native_ui && g_frame.mask_index == g_fg.index;
     st.fg_steady = g_fg.cadence.size >= 2 && g_fg.cadence.place < g_fg.cadence.size;
     st.fg_size = g_fg.cadence.size;
     if (g_calibrating) {
@@ -2165,6 +2185,8 @@ struct Prep {
     ID3D12Resource* hudless = nullptr;
     HudSource hud_source = HudSource::none;
     ComPtr<ID3D12Resource> sl_res;  // the Streamline HUD-less tag, copied at present
+    ComPtr<ID3D12Resource> hud_draw;  // rendered picture with UI, before interpolation
+    int64_t scene_tag = 0;
     D3D12_RESOURCE_STATES sl_state = D3D12_RESOURCE_STATE_COMMON;
     bool sl_has_index = false, sl_stale = false;
     uint32_t sl_index = 0;
@@ -2247,15 +2269,17 @@ int pick_tag(const TagRing& ring, uint64_t frame, bool by_index, uint32_t index,
 // With frame generation only the tag of the group's own game frame (by its index) is read, at the group's first
 // picture: later the game may draw the next frame into the same texture. The game may also tag a frame a little after
 // its Reflex present marker, so the next pictures (up to kFgLatePlaces) may still take it while no newer frame is
-// tagged. (A ring holds a few frames; how old a tag is does not matter, only its frame.)
+// tagged. A private snapshot has no such restriction. Expire old tokens even if the index repeats.
 enum class FgTag { found, late, too_late, not_yet, newer_only, none };
-FgTag pick_fg_tag(TagRing& ring, uint32_t index, uint32_t place, TagEntry& out) {
+FgTag pick_fg_tag(TagRing& ring, uint32_t index, uint32_t place, TagEntry& out, int64_t scene_tag = 0) {
     std::lock_guard<std::mutex> lock(g_tags_mutex);
     int match = -1;
     bool newer = false, older = false;
+    const double lifetime = (&ring == &g_tags_hudless || &ring == &g_tags_draw) ? kDifferenceLifetimeMs : 1000.0;
     for (int k = 0; k < kTagRing + kSlots; ++k) {
         const TagEntry& e = ring.e[k];
-        if (!e.res || !e.has_index || ms_since(e.qpc) > 1000.0) continue;
+        if (!e.res || !e.has_index || (scene_tag && e.scene_tag != scene_tag)) continue;
+        if (ms_since(e.qpc) > lifetime) continue;
         const int32_t d = int32_t(e.index - index);
         if (d == 0) {
             if (match < 0 || e.qpc > ring.e[match].qpc) match = k;  // (tagged again: the newest)
@@ -2355,12 +2379,18 @@ void store_tag(TagRing& ring, const SlTag& t) {
     e.qpc = qpc_now();
 }
 
+bool saving_fg_tags() {
+    return g_settings.fg_support && ms_since(hooks::g_info.fg_qpc.load()) < 1000.0;
+}
+
 // A volatile tag can be overwritten as soon as the tagging call returns.
 // Copy only plane zero while it is valid. No dispatch or descriptor changes
 // on the game's list. The group's first present converts this into its own snapshot.
-bool snapshot_fg_tag(TagRing& ring, const SlTag& t) {
-    if (!t.has_index || !t.list || !g_settings.fg_support || ms_since(hooks::g_info.fg_qpc.load()) >= 1000.0 ||
-        t.state == ~0u || !(t.state & kNpsr) || t.list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
+bool snapshot_fg_tag(TagRing& ring, const SlTag& t, int64_t scene_tag = 0) {
+    // Both colour snapshots may already be copy sources without being compute shader inputs.
+    const bool color = t.type == 2;
+    if (!t.has_index || !t.list || !saving_fg_tags() ||
+        t.state == ~0u || (!color && !(t.state & kNpsr)) || t.list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return false;
     std::shared_lock<std::shared_mutex> device(g_dev_lock, std::try_to_lock);
     if (!device.owns_lock() || !g_dev.ready.load()) return false;
     ComPtr<ID3D12Device> dev;
@@ -2370,7 +2400,17 @@ bool snapshot_fg_tag(TagRing& ring, const SlTag& t) {
         d.MipLevels != 1 || uint64_t(t.extent[1]) + t.extent[2] > d.Width || uint64_t(t.extent[0]) + t.extent[3] > d.Height)
         return false;
     auto format = d.Format;
-    if (t.type == 0) {
+    uint32_t width = uint32_t(d.Width), height = d.Height;
+    HudCopy copy;
+    if (color) {
+        std::lock_guard<std::mutex> lock(g_hud_mutex);
+        if (!g_frame.bb_copy) return false;
+        copy = hud_copy(t.resource, t.extent);
+        if (!copy.ok) return false;
+        width = g_frame.w;
+        height = g_frame.h;
+        format = typed_format(g_frame.format);
+    } else if (t.type == 0) {
         if (depth_srv_format(format) == DXGI_FORMAT_UNKNOWN) return false;
         if (format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) format = DXGI_FORMAT_R32G8X24_TYPELESS;
         if (format == DXGI_FORMAT_D24_UNORM_S8_UINT) format = DXGI_FORMAT_R24G8_TYPELESS;
@@ -2381,43 +2421,60 @@ bool snapshot_fg_tag(TagRing& ring, const SlTag& t) {
 
     std::lock_guard<std::mutex> lock(g_tags_mutex);
     const uint64_t done = g_dev.fence->GetCompletedValue();
-    TagEntry* slot = nullptr;
+    TagEntry *slot = nullptr, *empty = nullptr;
     for (int k = kTagRing; k < kTagRing + kSlots; ++k) {
         auto& e = ring.e[k];
         if (!e.res) {
-            if (!slot || slot->res) slot = &e;
+            if (!empty) empty = &e;
             continue;
         }
         // Repeated tags for a token share a slot, even when several are issued
         // before Present. Once selected, the group's source stays immutable.
-        if (e.has_index && e.index == t.index && ms_since(e.qpc) < 250.0) {
-            if (e.read_until) return true;
-            slot = &e;
-            break;
+        if (e.has_index && e.index == t.index && ms_since(e.qpc) < kDifferenceLifetimeMs) {
+            if (e.scene_tag == scene_tag) {
+                if (e.read_until) return true;
+                slot = &e;
+                break;
+            }
+            // A re-tagged scene supersedes its earlier unconsumed draw. A late
+            // callback for the old tag must not displace the newer pair.
+            if (scene_tag && e.scene_tag < scene_tag && !e.read_until) {
+                slot = &e;
+                break;
+            }
         }
         if (e.read_until > done) continue;
-        if (e.has_index && int32_t(t.index - e.index) < 3 && ms_since(e.qpc) < 250.0) continue;
+        // After the capture, later presents use the group's own scene and mask.
+        // Reuse completed full-resolution allocations before growing either ring.
+        const bool consumed = color && e.read_until && int32_t(t.index - e.index) > 0;
+        if (!consumed && e.has_index && int32_t(t.index - e.index) < 3 && ms_since(e.qpc) < kDifferenceLifetimeMs) continue;
         if (!slot || e.qpc < slot->qpc) slot = &e;
     }
+    if (empty && (!slot || (!color && slot->index != t.index))) slot = empty;
     if (!slot) return false;
     auto& e = *slot;
     if (e.snapshot) {
         const auto old = e.res->GetDesc();
-        if (old.Width != d.Width || old.Height != d.Height || old.Format != format) bury(std::move(e.res));
+        if (old.Width != width || old.Height != height || old.Format != format) bury(std::move(e.res));
     } else e = {};
     if (!e.res) {
-        e.res = make_texture(uint32_t(d.Width), d.Height, format, D3D12_RESOURCE_FLAG_NONE, kNpsr,
-                             t.type == 0 ? L"Reflex2Warp tagged depth" : L"Reflex2Warp tagged motion");
+        e.res = make_texture(width, height, format, D3D12_RESOURCE_FLAG_NONE, kNpsr,
+                                     scene_tag ? L"Reflex2Warp picture before interpolation" : color ? L"Reflex2Warp tagged scene" :
+                                     t.type == 0 ? L"Reflex2Warp tagged depth" : L"Reflex2Warp tagged motion");
         if (!e.res) { e = {}; return false; }
     }
-    record_copy(t.list, t.resource, D3D12_RESOURCE_STATES(t.state), e.res.Get());
+    record_copy(t.list, t.resource, D3D12_RESOURCE_STATES(t.state), e.res.Get(), copy.use_box ? &copy.box : nullptr);
     e.state = kNpsr;
-    std::memcpy(e.extent, t.extent, sizeof(e.extent));
+    if (color) std::fill_n(e.extent, 4, 0u);  // the snapshot already contains only the tagged display area
+    else std::memcpy(e.extent, t.extent, sizeof(e.extent));
     e.snapshot = e.has_index = true;
     e.index = t.index;
     e.present = g_presents.load();
     e.qpc = qpc_now();
+    e.scene_tag = scene_tag;
     e.read_until = 0;
+    if (&ring == &g_tags_hudless && g_settings.hud_patterns)
+        t_hud_draw = {e.qpc, t.index};
     return true;
 }
 
@@ -2490,6 +2547,14 @@ bool begin_frame(Prep& p, WarpStatus& st) {
             const bool within = g_last_coverage <= g_settings.hud_max_coverage;
             if (g_fg.on) {
                 if (!within) ++g_fg.rejected;
+                if (s.stats_draw) {
+                    if (!within) ++g_fg.rejected_draws;
+                    if (!g_fg.logged_draw) {
+                        logf(Log::info, "FG HUD: first paired draw before interpolation, frame %u, coverage %.2f%% (%s)",
+                             s.stats_index, g_last_coverage * 100.0f, within ? "accepted" : "over limit");
+                        g_fg.logged_draw = true;
+                    }
+                }
                 if (s.stats_native && g_fg.by_index && g_fg.index - s.stats_index <= kSlots) {
                     g_fg.menu.observe(s.stats_index, !within);
                     g_big_ui_until = g_fg.menu.paused ? p.frame + 16 : 0;
@@ -2534,10 +2599,16 @@ bool begin_frame(Prep& p, WarpStatus& st) {
     // over a tag from long ago (a game may tag its HUD-less texture once, see the log).
     Frame& f = g_frame;
     if (g_fg.on) {
+        if (!p.by_index || !g_settings.hud_enable || !g_settings.hud_streamline ||
+            (f.color_ok && ms_since(f.color_time) > kDifferenceLifetimeMs))
+            f.last_ui_ok = f.previous_ok = f.color_ok = false;
+        else if (f.last_ui_ok && ms_since(f.mask_time) > kDifferenceLifetimeMs)
+            f.last_ui_ok = f.previous_ok = false;
         if (g_settings.hud_enable && g_settings.hud_streamline && p.by_index && ensure_fg_snapshots()) {
             // This game frame's HUD-less picture and UI alpha, once per group (see pick_fg_tag).
             const uint32_t place = g_fg.cadence.place;
             const bool own_color = f.color_ok && f.color_index == p.present_index;
+            if (own_color) p.scene_tag = f.scene_tag;
             if (!own_color) {
                 TagEntry tag;
                 const FgTag got = pick_fg_tag(g_tags_hudless, p.present_index, place, tag);
@@ -2545,6 +2616,10 @@ bool begin_frame(Prep& p, WarpStatus& st) {
                 if (got == FgTag::found || got == FgTag::late) {
                     p.sl_copy = hud_copy(tag.res.Get(), tag.extent);
                     if (p.sl_copy.ok) {
+                        if (tag.snapshot) {
+                            ++g_fg.tag_copied;
+                            p.scene_tag = tag.qpc;
+                        }
                         p.sl_res = tag.res;
                         p.sl_state = tag.state;
                     }
@@ -2553,6 +2628,15 @@ bool begin_frame(Prep& p, WarpStatus& st) {
             const bool own = own_color || p.sl_res != nullptr;
             const bool own_mask = f.last_ui_ok && f.native_ui && f.mask_index == p.present_index;
             if (own && !own_mask && !pick_ui(p, g_tags_alpha, true)) pick_ui(p, g_tags_ui, false);
+            // Use a finished draw even if a generated picture arrived first. Do not
+            // borrow colour from it: only the coverage computation may read it.
+            if (p.scene_tag && g_settings.hud_patterns && !p.sl_ui.res && !own_mask &&
+                (!f.last_ui_ok || f.mask_index != p.present_index || !f.draw_ui)) {
+                TagEntry draw;
+                const FgTag got = pick_fg_tag(g_tags_draw, p.present_index, place, draw, p.scene_tag);
+                if ((got == FgTag::found || got == FgTag::late) && hud_copy(draw.res.Get(), nullptr).ok)
+                    p.hud_draw = draw.res;
+            }
             // Else the HUD-less picture of a frame before: the scene behind the HUD a frame or two earlier.
             if (own || (f.color_ok && uint32_t(p.present_index - f.color_index) <= kFgReuse)) {
                 p.hudless = f.fg_color.Get();
@@ -2763,6 +2847,22 @@ void record_character_mask(Prep& p, ID3D12Resource* depth, ID3D12Resource* mask)
     }
 }
 
+// In a long group the estimated original may still be interpolated. Retain one adjacent
+// difference mask so the GPU can reject a scene-wide mismatch without waiting for readback.
+void prepare_fg_mask(Frame& f, uint32_t index, bool native) {
+    if (!native && f.last_ui_ok && !f.native_ui && index == f.mask_index) return;  // late draw replaces an estimate
+    f.previous_ok = false;
+    if (native || !f.last_ui_ok || f.native_ui || index != f.mask_index + 1) return;
+    if (!f.previous_ui)
+        f.previous_ui = make_texture(f.w, f.h, kMaskFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                     kAllSrv, L"Reflex2Warp previous FG HUD mask");
+    if (!f.previous_ui) return;
+    f.last_ui.Swap(f.previous_ui);
+    f.mask_slot ^= 1;
+    f.previous_index = f.mask_index;
+    f.previous_ok = true;
+}
+
 // Frame copy, HUD-less copy, the warp's depth (into `depth_target`), HUD layer (into `ui_target`) and no-warp
 // mask (into `mask_target`). The back buffer goes from PRESENT to `bb_after`.
 void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_target, ID3D12Resource* depth_target,
@@ -2774,7 +2874,7 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
     const DXGI_FORMAT view_format = typed_format(f.format);
 
     // Descriptors of this slot (the GPU reads them when it runs the list).
-    write_srv(base + kCovSrv + 0, f.bb_copy.Get(), view_format);
+    write_srv(base + kCovSrv + 0, p.hud_draw ? p.hud_draw.Get() : f.bb_copy.Get(), view_format);
     write_srv(base + kCovSrv + 1, p.hudless, view_format);  // (null when there is none)
     write_srv(base + kCovSrv + 2, p.sl_ui.res.Get(), p.sl_ui.res ? p.ui_format : DXGI_FORMAT_R8G8B8A8_UNORM);
     write_uav(base + kCovUav + 0, g_fg.on ? nullptr : ui_target, kWarpFormat);
@@ -2795,13 +2895,14 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
                                        transition(f.bb_copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kNpsr)};
         L->ResourceBarrier(2, a);
     }
-    // 2. A Streamline HUD-less tag that is valid until present.
+    // 2. A Streamline HUD-less tag or its private, frame-indexed copy.
     if (p.sl_res) {
         record_copy(L, p.sl_res.Get(), p.sl_state, p.hudless, p.sl_copy.use_box ? &p.sl_copy.box : nullptr);
         s.held[0] = p.sl_res;
         if (g_fg.on) {
             f.color_ok = true;
             f.color_index = p.present_index;
+            f.scene_tag = p.scene_tag;
         }
         ++g_captures[int(HudSource::streamline)];
     }
@@ -2923,15 +3024,18 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
         }
     }
 
-    // 4. Use the native alpha once per group. Without it (a game that tags none) only compare the estimated original
-    //    with its own frame's HUD-less picture, never a generated or unclassified picture.
+    // 4. Native alpha, then an exact before/after pair, then a cadence estimate.
+    // Never overwrite a mask made from the pair with an estimated original.
     const bool native = p.sl_ui.res != nullptr;
     const bool recent_native = f.last_ui_ok && f.native_ui && uint32_t(p.present_index - f.mask_index) <= kFgReuse;
-    p.hud_measured = p.hudless && (!g_fg.on || native || (!recent_native && p.hud_match == 2 && g_fg.cadence.original()));
+    const bool estimate = (!f.last_ui_ok || f.mask_index != p.present_index) && g_fg.cadence.original();
+    p.hud_measured = p.hudless && (!g_fg.on || native || (p.hud_match == 2 && (p.hud_draw || (!recent_native && estimate))));
     if (p.hud_measured) {
+        if (g_fg.on) prepare_fg_mask(f, p.present_index, native);
         ID3D12Resource* dest = g_fg.on ? f.last_ui.Get() : ui_target;
         write_uav(base + kCovUav + 2, g_fg.on ? dest : nullptr, kMaskFormat);
         s.held[4] = p.sl_ui.res;
+        s.held[6] = p.hud_draw;
         if (s.probe_qpc) barrier(L, s.stats.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         L->CopyBufferRegion(s.stats.Get(), 0, g_dev.zeros.Get(), 0, sizeof(uint32_t));
         D3D12_RESOURCE_BARRIER b[2] = {transition(s.stats.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
@@ -2956,22 +3060,30 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
         s.stats_pixels = p.w * p.h;
         s.stats_source = p.hud_source;
         s.stats_native = native;
+        s.stats_draw = p.hud_draw != nullptr;
         s.stats_index = p.present_index;
         if (g_fg.on) {
-            L->CopyBufferRegion(f.mask_count.Get(), 0, s.stats.Get(), 0, sizeof(uint32_t));
+            L->CopyBufferRegion(f.mask_count.Get(), f.mask_slot * sizeof(uint32_t), s.stats.Get(), 0, sizeof(uint32_t));
             barrier(L, f.mask_count.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             f.mask_index = p.present_index;
             f.last_ui_ok = true;
             f.native_ui = native;
+            f.draw_ui = p.hud_draw != nullptr;
             ++(native ? g_fg.masks : g_fg.differences);
+            if (p.hud_draw) ++g_fg.draws;
         }
     }
-    // Frame generation: this frame's mask, else a recent native one (the HUD rarely moves within a frame or two), else
-    // the difference mask of the frame before for generated pictures.
+    // A short group can miss its original. Bridge just that gap if the new
+    // scene is an exact match. Do not extend the life of a reused mask.
     if (g_fg.on) {
         const bool own_mask = f.last_ui_ok && f.mask_index == p.present_index;
+        if (p.hud_match == 2) {
+            f.color_time = qpc_now();
+            if (own_mask) f.mask_time = f.color_time;
+        }
         const bool reuse_native = f.last_ui_ok && f.native_ui && uint32_t(p.present_index - f.mask_index) <= kFgReuse;
-        const bool reuse_difference = p.generated && f.last_ui_ok && !f.native_ui && f.mask_index + 1 == p.present_index;
+        const bool reuse_difference = (p.generated || (g_overlay_mode && p.hud_match == 2)) && f.last_ui_ok && !f.native_ui &&
+            (f.mask_index + 1 == p.present_index || (p.hud_match == 2 && uint32_t(p.present_index - f.mask_index) == kFgReuse));
         p.hud_used = p.hudless && (own_mask || reuse_native || reuse_difference);
     } else {
         p.hud_used = p.hud_measured && p.frame >= g_hud_untrusted_until;
@@ -3094,6 +3206,11 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
     st.depth_pivot = c.depth_pivot;
     st.depth_source = p.depth_source;
     st.hud_match = p.hud_match;
+    if (g_fg.on && p.hud_used) {
+        st.fg_native_ui = g_frame.native_ui;
+        st.fg_paired_ui = g_frame.draw_ui;
+        st.fg_reused_ui = g_frame.mask_index != p.present_index;
+    }
     st.hud_stale = p.sl_stale;
     st.depth_match = p.depth_match;
     st.camera_match = p.cam_match;
@@ -3185,15 +3302,17 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target) {
 
 // The blit's root parameters: its constants, the warp's matrix buffer (the edge smear works out where the warp made
 // pixels up with it) and its textures.
-// (`hud_limit`: ps_compose leaves out a HUD mask that covers more of the screen than the limit.)
+// For composition, the GPU checks each difference mask against the coverage limit.
 void set_blit_params(ID3D12GraphicsCommandList* L, uint32_t view, uint32_t convert, uint32_t w, uint32_t h, ID3D12Resource* matrix,
-                     D3D12_GPU_DESCRIPTOR_HANDLE table, bool hud_limit = true) {
+                     D3D12_GPU_DESCRIPTOR_HANDLE table, bool hud_limit = true, uint32_t mask_slot = 0, bool previous = false,
+                     bool protect_repeats = false) {
     struct {
         uint32_t view, convert;
         float w, h, strength;
-        uint32_t max_hud_pixels, pad[2];
+        uint32_t max_hud_pixels, slot, mask_flags;
     } c{view, convert, float(w), float(h), std::clamp(g_settings.edge_blur, 0.0f, 2.0f),
-        hud_limit ? uint32_t(w * h * std::clamp(g_settings.hud_max_coverage, 0.0f, 1.0f)) : 0xFFFFFFFFu, {0, 0}};
+        hud_limit ? uint32_t(w * h * std::clamp(g_settings.hud_max_coverage, 0.0f, 1.0f)) : 0xFFFFFFFFu, mask_slot,
+        uint32_t(previous) | (protect_repeats ? 2u : 0u)};
     L->SetGraphicsRoot32BitConstants(0, 8, &c, 0);
     L->SetGraphicsRootConstantBufferView(1, matrix->GetGPUVirtualAddress());
     L->SetGraphicsRootDescriptorTable(2, table);
@@ -3222,8 +3341,12 @@ bool record_compose(Prep& p, ID3D12Resource* color_target, ID3D12Resource* ui_ta
     count.Format = DXGI_FORMAT_R32_UINT;
     count.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     count.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    count.Buffer.NumElements = 1;
+    count.Buffer.NumElements = 2;
     g_dev.dev->CreateShaderResourceView(f.mask_count.Get(), &count, cpu_at(table + 3));
+    // Check continuity when accepting a group. Do not age out its fallback
+    // halfway through the same uninterrupted sequence of generated pictures.
+    const bool previous = f.previous_ok && p.hud_match == 2 && uint32_t(p.present_index - f.previous_index) <= kFgReuse;
+    write_srv(table + 4, previous ? f.previous_ui.Get() : nullptr, kMaskFormat);
     const UINT r0 = UINT(kSlots + kPSlots) + UINT(p.slot_index) * 2;
     const D3D12_CPU_DESCRIPTOR_HANDLE rtv[2] = {rtv_at(r0), rtv_at(r0 + 1)};
     D3D12_RENDER_TARGET_VIEW_DESC rd{};
@@ -3250,7 +3373,7 @@ bool record_compose(Prep& p, ID3D12Resource* color_target, ID3D12Resource* ui_ta
     L->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     // The game's own UI alpha marks its UI, however much of the screen that is (a menu opening: it stays in place
     // until the menu check pauses Frame Warp). A difference mask that large compared the wrong pictures.
-    set_blit_params(L, 0, 0, p.w, p.h, p.slot->matrix.Get(), gpu_at(table), !f.native_ui);
+    set_blit_params(L, 0, 0, p.w, p.h, p.slot->matrix.Get(), gpu_at(table), !f.native_ui, f.mask_slot, previous, g_overlay_mode);
     L->DrawInstanced(3, 1, 0, 0);
     {
         D3D12_RESOURCE_BARRIER a[] = {transition(color_target, D3D12_RESOURCE_STATE_RENDER_TARGET, color_rest),
@@ -3467,6 +3590,21 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     }
 }
 
+// The capture can outlive the frame group. Withhold correction for this picture
+// (including every repeat) when a normally available HUD source drops out.
+// Games without a HUD-less source and users who disable it keep whole-frame warp.
+bool protect_unmasked_picture(const Prep& p, CamParams& cam) {
+    if (!cam.grouped || p.hud_used || !g_settings.hud_enable || !g_settings.hud_streamline) return false;
+    // The first transient tag can precede the first FG evaluation. Give it one
+    // short start-up window, without pausing games with permanently unusable tags.
+    if (!p.hudless && ms_since(g_frame.color_time) > kDifferenceLifetimeMs &&
+        (ms_since(g_fg.started) > kDifferenceLifetimeMs || ms_since(hooks::g_info.sl_hudless_qpc.load()) > kDifferenceLifetimeMs))
+        return false;
+    cam.refresh = {};
+    cam.extra_yaw = 0;
+    return true;
+}
+
 // Own presentation: the finished frame, HUD layer and mask go into a set for the presenter.
 void capture_for_presenter(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64_t frame, WarpStatus& st) {
     const D3D12_RESOURCE_DESC bbd = bb->GetDesc();
@@ -3528,7 +3666,6 @@ void capture_for_presenter(reshade::api::command_queue* queue, ID3D12Resource* b
         if (g_fg.on) p.hud_used = false;
         record_copy(p.L, p.hud_used ? p.hudless : g_frame.bb_copy.Get(), kNpsr, W.color.Get());
     }
-    if (g_fg.on && g_settings.hud_enable && !p.hud_used) ++g_fg.bare;
     if (FAILED(p.L->Close())) {
         s.stats_pending = false;
         s.probe_qpc = 0;
@@ -3538,7 +3675,12 @@ void capture_for_presenter(reshade::api::command_queue* queue, ID3D12Resource* b
     CamParams cam = make_cam(p, st);
     fg_camera(p, cam);
 
-    if (cam.grouped) {
+    const bool keep_picture = protect_unmasked_picture(p, cam);
+    st.hud_guarded = keep_picture;
+    if (keep_picture) {
+        ++g_fg.unwarped;
+    } else if (cam.grouped) {
+        if (g_settings.hud_enable && !p.hud_used) ++g_fg.bare;
         if (!game_target(p, cam, cam.refresh)) {
             cam.refresh = {};
             ++g_fg.untimed;
@@ -3601,7 +3743,8 @@ void capture_for_presenter(reshade::api::command_queue* queue, ID3D12Resource* b
              g_pres_gpu_wait_hi.load(), g_pres_gpu_work.load(), g_pres_queued.load());
         next_report = qpc_now() + 60 * qpc_freq();
     }
-    const char* hud = p.hud_used ? hud_source_name(p.hud_source)
+    const char* hud = keep_picture ? "showing this picture unwarped while waiting for HUD data"
+                      : p.hud_used ? hud_source_name(p.hud_source)
                       : p.hud_measured ? "not kept in place: the HUD-less picture covered too much of the screen"
                                        : "not kept in place: no HUD-less picture this frame";
     if (frame < g_big_ui_until)
@@ -4467,15 +4610,38 @@ void Warp::invalidate_capture(HudSource source) {
     if (cur >= 0 && g_hud_frame[cur].load() == g_presents.load() && g_hud_source[cur].load() == int(source)) g_hud_frame[cur] = ~0ull;
 }
 
+bool Warp::capture_hud_draw(ID3D12GraphicsCommandList* list, ID3D12Resource* texture, uint32_t state) {
+    // The tracking record is thread-local. Never guess a token from another
+    // thread's most recent Present, and never retain the game's resource.
+    const HudDraw draw = t_hud_draw;
+    t_hud_draw = {};
+    if (!texture || !draw.blended || draw.target != reinterpret_cast<uint64_t>(texture) || ms_since(draw.tagged) > 100.0 ||
+        !g_settings.enabled || !g_settings.hud_enable || !g_settings.hud_streamline || !g_settings.hud_patterns)
+        return false;
+    SlTag t;
+    t.type = 2;
+    t.list = list;
+    t.resource = texture;
+    t.state = state;
+    t.has_index = true;
+    t.index = draw.index;
+    return snapshot_fg_tag(g_tags_draw, t, draw.tagged);
+}
+
 void Warp::on_sl_tag(const SlTag& t) {
     if (!t.resource || !g_settings.enabled) return;
     if (t.type == 2) {  // HUD-less colour
+        t_hud_draw = {};
         if (!g_settings.hud_enable || !g_settings.hud_streamline) return;
         if (t.until_present) {
             // Still valid at present, maybe not yet drawn now: copied when the frame is captured.
             store_tag(g_tags_hudless, t);
-        } else if (t.list && t.list->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-            capture_hudless(t.list, t.resource, t.state, HudSource::streamline, t.extent);  // valid only now
+        } else if (t.has_index && saving_fg_tags()) {
+            // FG matches the game frame. Never substitute an unindexed copy if the ring is busy.
+            snapshot_fg_tag(g_tags_hudless, t);
+        } else if (t.state != ~0u) {
+            // Ordinary capture only needs the picture for this Present.
+            capture_hudless(t.list, t.resource, t.state, HudSource::streamline, t.extent);
         }
     } else if (t.type == 23 || t.type == 69) {
         if (t.until_present && t.has_index && g_settings.hud_enable && g_settings.hud_streamline)
@@ -4661,6 +4827,15 @@ void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchai
             st.movement_warped = g_status.movement_warped;
             st.direct_camera = g_status.direct_camera;
             st.direct_matched = g_status.direct_matched;
+            if (g_settings.hud_enable && g_status.fg_on == g_fg.on && overlay_mode == g_status.overlay_mode) {
+                st.hud_source = g_status.hud_source;
+                st.hud_match = g_status.hud_match;
+                st.hud_stale = g_status.hud_stale;
+                st.fg_native_ui = g_status.fg_native_ui;
+                st.fg_paired_ui = g_status.fg_paired_ui;
+                st.fg_reused_ui = g_status.fg_reused_ui;
+                st.hud_guarded = g_status.hud_guarded;
+            }
             if (st.direct_camera) {
                 st.depth_source = g_status.depth_source;
                 st.camera_match = g_status.camera_match;
@@ -4669,7 +4844,6 @@ void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchai
                 st.sens_yaw = g_status.sens_yaw;
                 st.sens_pitch = g_status.sens_pitch;
                 std::memcpy(st.sens_source, g_status.sens_source, sizeof(st.sens_source));
-                st.hud_source = g_status.hud_source;
             }
             if (character_protection(g_settings)) {
                 st.character_mask = g_status.character_mask;

@@ -1583,6 +1583,315 @@ static int check_module_folders() {
     return 0;
 }
 
+// A game can supply only a transient HUD-less colour, with no UI alpha.
+// The source is overwritten immediately and a newer frame can be tagged before
+// the matching Present. Only the rendered pictures may establish a difference mask.
+static int check_transient_hud(ID3D12CommandQueue* queue, bool paired = false) {
+    using namespace r2w;
+    constexpr UINT w = 32, h = 16, pitch = 256, stride = pitch * (h + 2);
+    constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    constexpr auto dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    constexpr auto copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    constexpr auto tagged = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | copy;
+    REQUIRE(ensure_frame(w, h, format) && ensure_sets() && ensure_inband_textures());
+    auto back = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, dest, L"Test FG picture");
+    auto source = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, dest, L"Test transient scene");
+    auto padded = make_texture(w + 8, h + 2, format, D3D12_RESOURCE_FLAG_NONE, dest, L"Test scene with padding");
+    auto upload = make_buffer(6 * stride, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                              D3D12_RESOURCE_STATE_GENERIC_READ, L"Test HUD input");
+    auto readback = make_buffer(2 * stride, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, dest, L"Test HUD readback");
+    REQUIRE(back && source && padded && upload && readback);
+    g_settings = Settings{};
+    g_settings.hud_dilate = 0;
+    g_fg = {};
+    g_fg.on = g_fg.by_index = true;
+    // At startup the game can already supply temporary scene tags before
+    // the first FG evaluation tells us to keep a copy. Only bridge that gap.
+    {
+        Prep p{};
+        CamParams cam{};
+        cam.grouped = true;
+        g_frame.color_time = 0;
+        g_fg.started = qpc_now();
+        hooks::g_info.sl_hudless_qpc = 0;
+        REQUIRE(!protect_unmasked_picture(p, cam));
+        hooks::g_info.sl_hudless_qpc = g_fg.started;
+        REQUIRE(protect_unmasked_picture(p, cam));
+        g_settings.hud_streamline = false;
+        REQUIRE(!protect_unmasked_picture(p, cam));
+        g_settings.hud_streamline = true;
+        g_fg.started -= qpc_freq();
+        REQUIRE(!protect_unmasked_picture(p, cam));
+        hooks::g_info.sl_hudless_qpc = 0;
+        g_frame.color_time = qpc_now();
+        REQUIRE(protect_unmasked_picture(p, cam));
+        g_frame.color_time -= qpc_freq();
+        REQUIRE(!protect_unmasked_picture(p, cam));
+    }
+    const auto covered = [paired](UINT x, UINT y, UINT group) {
+        return (x < 5 && y >= 11) || (x >= 9 && x <= 22 && y == 13) ||
+               (x < 8 && y == 3 + (paired && group >= 3 && group < 5 ? 2 : 0));
+    };
+    // Warm up, exercise both modes for a full group each, then a dropped
+    // original and a long group whose sixth picture is still interpolated.
+    constexpr uint32_t first = 8000;
+    constexpr UINT sizes[] = {1, 6, 6, 6, 5, 6, 7, 6, 6, 6, 6, 1};
+    TagEntry late_draw;
+    int late_slot = -1;
+    const auto scene = [first](UINT frame) { return 0xff001000u + (frame - first + 1) * 0x1000u; };
+    UINT group = 0, pos = 0;
+    for (UINT i = 0; group < std::size(sizes); ++i) {
+        const bool seed = group == 0, own = group == 3 || group == 4 || group == 7 || (paired && group >= 5 && group <= 9);
+        const bool regular = group == std::size(sizes) - 1;
+        const bool to_regular = group == std::size(sizes) - 2 && pos == 5;
+        const bool crop = group == 2 || group == 3;
+        const bool visible = group < 8 || (!paired && group == 8 && pos < 5) || group >= 10;
+        const uint32_t index = first - 1 + group;
+        const bool last = pos + 1 == sizes[group];
+        g_overlay_mode = own;
+        g_settings.present_mode = own ? 1 : 0;
+        g_presents = i + 2;
+        if (regular) {
+            REQUIRE(g_fg.tag_copied == 10 && g_fg.differences == (paired ? 11 : 9) && g_fg.masks == 0);
+            REQUIRE(g_fg.draws == (paired ? 10 : 0) && g_fg.rejected == (paired ? 3 : 1));
+            REQUIRE(g_fg.rejected_draws == (paired ? 2 : 0));
+            track_fg();
+            REQUIRE(!g_fg.on && !g_frame.last_ui_ok && !g_frame.previous_ok && !g_frame.color_ok);
+            for (const auto& e : g_tags_hudless.e) REQUIRE(!e.snapshot);
+            for (const auto& e : g_tags_draw.e) REQUIRE(!e.snapshot);
+        } else {
+            g_fg.index = index;
+            g_fg.cadence.next(index);
+            if (group == 1) g_fg.cadence.size = 6;
+            REQUIRE(g_fg.cadence.place == pos && (seed || g_fg.cadence.size == 6));
+            hooks::g_info.fg_qpc = qpc_now();
+        }
+        if (paired && group == 6) {
+            // The exact draw arrives after the estimate on picture six. It must
+            // replace the estimate without erasing the adjacent valid fallback.
+            if (!pos) {
+                for (int k = kTagRing; k < kTagRing + kSlots; ++k) {
+                    auto& e = g_tags_draw.e[k];
+                    if (e.res && e.index == index && (!late_draw.res || e.qpc > late_draw.qpc)) {
+                        late_draw = e;
+                        late_slot = k;
+                    }
+                }
+                REQUIRE(late_slot >= 0);
+                g_tags_draw.e[late_slot] = {};
+            } else if (last) {
+                REQUIRE(g_frame.previous_ok && !g_frame.draw_ui && g_frame.mask_index == index);
+                g_tags_draw.e[late_slot] = std::move(late_draw);
+            }
+        }
+        if (group == 10 && !pos) {
+            // A token can be reused on resume. Never trust cached pixels for
+            // that token after a long interruption, even with fresh markers.
+            g_frame.color_index = g_frame.mask_index = index;
+            g_frame.color_time -= qpc_freq();
+            g_frame.mask_time -= qpc_freq();
+        }
+        const uint32_t rendered = scene(index);
+        // Every displayed picture can be different from the tagged scene, even
+        // where the marker cadence says "original". Only the UI survives.
+        const uint32_t bg = regular || (!paired && last && sizes[group] >= 6) ? rendered : 0xff300000u + pos * 0x100000u;
+        const uint32_t text = 0xff000080u + (i * 13 % 128);
+        void* ptr = nullptr;
+        REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &ptr)));
+        auto* pixels = static_cast<uint32_t*>(ptr);
+        std::fill_n(pixels, 6 * stride / 4, 0xfff0f0f0u);
+        for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+            const UINT k = y * pitch / 4 + x;
+            const UINT offset = crop ? pitch / 4 + 4 : 0;
+            pixels[k] = visible && covered(x, y, group) ? text : bg;
+            pixels[stride / 4 + offset + k] = scene(index + 1);
+            pixels[2 * stride / 4 + offset + k] = scene(index + 2);
+            for (UINT ahead = 1; ahead <= 2; ++ahead) {
+                const UINT next = group + ahead;
+                const bool ui = (next < 8 || next >= 10) && covered(x, y, next);
+                // Two consecutive mismatches: use the last good coverage once,
+                // then protect the whole current picture. A valid empty mask clears both.
+                pixels[(3 + ahead) * stride / 4 + k] = (next == 6 || next == 7) ? 0xffbbaaccu :
+                                                      ui ? 0xff0000ffu : scene(index + ahead);
+            }
+        }
+        upload->Unmap(0, nullptr);
+        Prep p{};
+        p.frame = g_presents.load();
+        p.w = w;
+        p.h = h;
+        p.bb = back.Get();
+        WarpStatus st{};
+        REQUIRE(begin_frame(p, st));
+        auto* list = p.L;
+        const auto fill = [&](ID3D12Resource* tex, UINT slot) {
+            D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+            from.pResource = upload.Get();
+            from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            from.PlacedFootprint.Offset = slot * stride;
+            const auto d = tex->GetDesc();
+            from.PlacedFootprint.Footprint = {format, UINT(d.Width), d.Height, 1, pitch};
+            to.pResource = tex;
+            list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        };
+        if (last && !regular) {
+            auto* src = crop ? padded.Get() : source.Get();
+            if (to_regular) {
+                hooks::g_info.fg_qpc = 0;
+                ++g_presents;
+            }
+            for (UINT ahead = 1; ahead <= (to_regular ? 1u : 2u); ++ahead) {
+                fill(src, ahead);
+                barrier(list, src, dest, tagged);
+                SlTag t{};
+                t.type = 2;
+                t.has_index = !to_regular;
+                t.index = index + ahead;
+                t.list = list;
+                t.resource = src;
+                t.extent[0] = crop ? 1 : 0;
+                t.extent[1] = crop ? 4 : 0;
+                t.extent[2] = w;
+                t.extent[3] = h;
+                t.state = tagged;
+                g_warp.on_sl_tag(t);
+                barrier(list, src, tagged, dest);
+                if (paired && !to_regular) {
+                    REQUIRE(t_hud_draw.tagged && t_hud_draw.index == t.index);
+                    auto* finished = source.Get();
+                    fill(finished, 3 + ahead);
+                    const uint64_t target = reinterpret_cast<uint64_t>(finished);
+                    t_hud_draw.copy(list, target);
+                    t_hud_draw.begin(&t, target);
+                    t_hud_draw.draw(list, target, true);
+                    REQUIRE(!t_hud_draw.finished(list, target));
+                    t_hud_draw.begin(list, target);
+                    t_hud_draw.draw(&t, target, true);
+                    REQUIRE(!t_hud_draw.finished(list, target));
+                    t_hud_draw.draw(list, target, true);
+                    t_hud_draw.draw(list, target, false);
+                    REQUIRE(!t_hud_draw.finished(list, target));
+                    t_hud_draw.copy(list, target);
+                    t_hud_draw.begin(list, target);
+                    t_hud_draw.draw(list, target, true);
+                    REQUIRE(t_hud_draw.finished(list, target) && !t_hud_draw.finished(&t, target));
+                    barrier(list, finished, dest, D3D12_RESOURCE_STATE_COMMON);
+                    const int64_t scene_tag = t_hud_draw.tagged;
+                    if (!g_warp.capture_hud_draw(list, finished, D3D12_RESOURCE_STATE_COMMON)) {
+                        std::fprintf(stderr, "Missing draw for frame %u during group %u, fence %llu\n", t.index, group, g_dev.fence_next);
+                        for (const auto& e : g_tags_draw.e)
+                            if (e.res) std::fprintf(stderr, "  stored frame %u reserved through %llu\n", e.index, e.read_until);
+                        REQUIRE(false);
+                    }
+                    REQUIRE(!t_hud_draw.tagged);
+                    TagEntry mismatch{};
+                    REQUIRE(pick_fg_tag(g_tags_draw, t.index, 0, mismatch, scene_tag - 1) != FgTag::found && !mismatch.res);
+                    for (const auto& e : g_tags_draw.e)
+                        if (e.scene_tag == scene_tag) REQUIRE(!e.read_until);
+                    barrier(list, finished, D3D12_RESOURCE_STATE_COMMON, dest);
+                    fill(finished, 3);
+                }
+            }
+            fill(src, 3);
+        }
+        if (regular) {
+            REQUIRE(p.hud_source == HudSource::streamline && p.hudless && !p.sl_res);
+        } else if (!seed) {
+            REQUIRE(p.hud_match == 2 && p.hudless && p.sl_index == index);
+            REQUIRE((p.sl_res != nullptr) == (pos == 0) && p.sl_res.Get() != source.Get() && p.sl_res.Get() != padded.Get());
+        }
+        auto& f = g_frame;
+        auto& set = f.sets[0];
+        auto* color = own ? set.color.Get() : f.gen.Get();
+        auto* ui = own ? set.ui.Get() : f.ui.Get();
+        fill(back.Get(), 0);
+        barrier(list, back.Get(), dest, D3D12_RESOURCE_STATE_PRESENT);
+        record_common(p, ui, own ? set.mask.Get() : f.mask.Get(), own ? set.depth.Get() : f.depth.Get(), dest);
+        const bool late = paired && group == 6;
+        const bool measured = regular || (!seed && (late ? pos >= 5 : pos == (paired ? 0 : 5)));
+        const bool protected_ui = (paired ? !seed : (group >= 2 && group < 10)) || measured;
+        REQUIRE((p.hud_draw != nullptr) == (paired && !regular && !seed && (late ? last : !pos)));
+        if (late && last) REQUIRE(f.draw_ui && f.previous_ok && f.previous_index == index - 1);
+        if (!regular) {
+            CamParams c{};
+            c.grouped = true;
+            c.first_shown = qpc_now();
+            c.extra_yaw = 0.1f;
+            c.refresh.lead = qpc_freq() / 100;
+            const bool expect_guard = !protected_ui && !seed;
+            REQUIRE(protect_unmasked_picture(p, c) == expect_guard);
+            if (expect_guard) {
+                REQUIRE(!c.extra_yaw && !c.refresh.lead);
+                GroupRefresh repeat{};
+                for (int j = 0; j < 6; ++j) {
+                    const auto v = presenter_view(c.first_shown + j * qpc_freq() / 240, c, &repeat);
+                    REQUIRE(!v.yaw && !v.pitch && !v.eye[0] && !v.eye[1] && !v.eye[2]);
+                }
+                g_settings.hud_enable = false;
+                REQUIRE(!protect_unmasked_picture(p, c));
+                g_settings.hud_enable = true;
+            }
+        }
+        if (p.hud_used != protected_ui) std::fprintf(stderr, "HUD mismatch in group %u at picture %u\n", group, pos + 1);
+        REQUIRE(p.hud_measured == measured && p.hud_used == protected_ui);
+        // The panel reports the source of the mask in use, including the brief
+        // estimate before a late pair arrives and the return to ordinary frames.
+        make_cam(p, st);
+        REQUIRE(!st.fg_native_ui);
+        REQUIRE(st.fg_paired_ui == (paired && !seed && !regular && !(late && pos == 5)));
+        REQUIRE(st.fg_reused_ui == (protected_ui && !regular && (!paired || late) && pos < 5));
+        if (protected_ui) {
+            if (regular) color = p.hudless;
+            else REQUIRE(record_compose(p, color, ui, kNpsr));
+            const auto read = [&](ID3D12Resource* tex, D3D12_RESOURCE_STATES state, UINT offset) {
+                D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+                from.pResource = tex;
+                to.pResource = readback.Get();
+                to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                to.PlacedFootprint.Offset = offset;
+                to.PlacedFootprint.Footprint = {tex->GetDesc().Format, w, h, 1, pitch};
+                barrier(list, tex, state, copy);
+                list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                barrier(list, tex, copy, state);
+            };
+            read(color, kNpsr, 0);
+            read(ui, kAllSrv, stride);
+        }
+        REQUIRE(SUCCEEDED(list->Close()));
+        ID3D12CommandList* lists[] = {p.slot->exec};
+        queue->ExecuteCommandLists(1, lists);
+        p.slot->fence_value = ++g_dev.fence_next;
+        REQUIRE(SUCCEEDED(queue->Signal(g_dev.fence.Get(), p.slot->fence_value)));
+        wait_idle();
+        REQUIRE(g_dev.fence->GetCompletedValue() == p.slot->fence_value);
+        if (protected_ui) {
+            REQUIRE(SUCCEEDED(readback->Map(0, nullptr, &ptr)));
+            for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+                const auto rgb = static_cast<const uint32_t*>(ptr)[y * pitch / 4 + x];
+                const auto* rgba = static_cast<const uint16_t*>(ptr) + (stride + y * pitch) / 2 + x * 4;
+                const bool hud = visible && covered(x, y, group);
+                const bool hold = paired && group == 7;
+                const uint32_t want = hud ? (hold ? text : rendered) : bg;
+                if (rgb != want) std::fprintf(stderr, "HUD colour mismatch in group %u at picture %u, %u,%u\n", group, pos + 1, x, y);
+                REQUIRE(rgb == want);
+                REQUIRE(rgba[3] == (hud || hold ? 0x3c00 : 0));
+                const auto r = DirectX::PackedVector::XMConvertHalfToFloat(rgba[0]);
+                REQUIRE(std::fabs(r - (hud ? float(text & 255) / 255.0f : 0.0f)) < 0.001f);
+            }
+            readback->Unmap(0, nullptr);
+        }
+        if (last) {
+            ++group;
+            pos = 0;
+        } else ++pos;
+    }
+    g_overlay_mode = false;
+    g_settings = Settings{};
+    std::puts(paired ? "Paired HUD OK: startup, late draws, shifted markers, moving UI, consecutive rejects, reused tokens, both modes" :
+                       "Transient HUD OK: 6x, overwrite, render ahead, crop, short/long groups, both modes, vanishing UI, expiry, FG off");
+    return 0;
+}
+
 int main() {
     using namespace r2w;
     REQUIRE(check_module_folders() == 0);
@@ -1602,6 +1911,8 @@ int main() {
     stop_latch();
     REQUIRE(check_edges(queue.Get()) == 0);
     REQUIRE(check_character(queue.Get()) == 0);
+    REQUIRE(check_transient_hud(queue.Get()) == 0);
+    REQUIRE(check_transient_hud(queue.Get(), true) == 0);
     constexpr UINT w = 32, h = 16;
     constexpr auto format = DXGI_FORMAT_R10G10B10A2_UNORM;
     constexpr auto writable = D3D12_RESOURCE_STATE_COPY_DEST;

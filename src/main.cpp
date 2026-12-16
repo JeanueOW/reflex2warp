@@ -309,17 +309,20 @@ void draw_overlay(reshade::api::effect_runtime*) {
                 ImGui::TextWrapped("Character ghosting reduction is waiting for a third-person camera and depth data.");
         }
         draw_route_status(st, s);
-        ImGui::Text("HUD: %s", st.hud_source == HudSource::none ? "not kept in place (no HUD-less picture)" : hud_source_name(st.hud_source));
-        if (st.hud_source == HudSource::streamline) {
+        const char* hud = !s.hud_enable ? "off" : st.hud_guarded ? "waiting for a mask, showing the current picture without warp"
+                          : st.hud_source == HudSource::none ? "no HUD separation" : hud_source_name(st.hud_source);
+        ImGui::TextWrapped("HUD: %s", hud);
+        if (s.hud_enable && st.hud_source == HudSource::streamline) {
             ImGui::SameLine();
-            ImGui::TextDisabled(st.fg_native_ui ? "(native UI alpha)" : st.hud_stale ? "(tagged long ago)" :
+            ImGui::TextDisabled(st.fg_reused_ui ? "(recent mask)" : st.fg_native_ui ? "(native UI alpha)" :
+                                st.fg_paired_ui ? "(paired before interpolation)" : st.fg_on ? "(estimated original)" :
+                                st.hud_stale ? "(tagged long ago)" :
                                 st.hud_match == 2 ? "(this frame's)" : "(newest)");
         }
-        if (st.hud_coverage >= 0.0f) {
-            ImGui::SameLine();
+        if (s.hud_enable && st.hud_coverage >= 0.0f) {
             const bool good = st.hud_trusted && !st.big_ui;
-            ImGui::TextColored(good ? kGood : kWarn, " %.1f%% of the screen%s", st.hud_coverage * 100.0f,
-                               st.big_ui ? ": a menu or another large UI, Frame Warp pauses" : st.hud_trusted ? "" : ": too much, not used");
+            ImGui::TextColored(good ? kGood : kWarn, "Last HUD measurement  %.1f%% of the screen%s", st.hud_coverage * 100.0f,
+                               st.big_ui ? " (large UI, warp paused)" : st.hud_trusted ? "" : " (over limit)");
         }
         if (st.fg_on) {
             if (!s.fg_support)
@@ -464,6 +467,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
         ImGui::BeginDisabled(!s.hud_enable);
         changed(ImGui::Checkbox("HUD-less picture from Streamline", &s.hud_streamline));
         changed(ImGui::Checkbox("Copy the picture before the HUD is drawn", &s.hud_patterns));
+        ImGui::SetItemTooltip("With Frame Generation, leave both HUD sources on to detect UI draws before interpolation.");
         changed(ImGui::SliderFloat("HUD colour difference", &s.hud_threshold, 0.005f, 0.2f, "%.3f", 0));
         changed(ImGui::SliderInt("HUD border (pixels)", &s.hud_dilate, 0, 4, "%d", 0));
         changed(ImGui::SliderFloat("Largest HUD share of the screen", &s.hud_max_coverage, 0.05f, 1.0f, "%.2f", 0));

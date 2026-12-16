@@ -252,14 +252,15 @@ void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 tid : 
 // the overlay's when the overlay could not use the game's colour space: 1 = HDR10 (PQ, BT.2020) to scRGB,
 // 2 = sRGB to scRGB.
 constexpr const char* kBlit = R"hlsl(
-#define RS "RootConstants(num32BitConstants=8, b0), CBV(b1, flags = DATA_VOLATILE), DescriptorTable(SRV(t0, numDescriptors=4), visibility=SHADER_VISIBILITY_PIXEL)"
-cbuffer Params : register(b0) { uint debug_view; uint convert; float2 size; float strength; uint max_hud_pixels; float2 unused; };
+#define RS "RootConstants(num32BitConstants=8, b0), CBV(b1, flags = DATA_VOLATILE), DescriptorTable(SRV(t0, numDescriptors=5), visibility=SHADER_VISIBILITY_PIXEL)"
+cbuffer Params : register(b0) { uint debug_view; uint convert; float2 size; float strength; uint max_hud_pixels; uint mask_slot; uint mask_flags; };
 // Latewarp's matrix buffer of this warp (row vectors): the shown view's clip space -> the drawn picture's, and back.
 cbuffer Cameras : register(b1) { row_major float4x4 to_drawn; row_major float4x4 from_drawn; };
 Texture2D<float4> warped : register(t0);
 Texture2D<float4> ui : register(t1);
 Texture2D<float> mask : register(t2);
 Buffer<uint> mask_count : register(t3);
+Texture2D<float> previous_mask : register(t4);
 struct V { float4 pos : SV_Position; };
 [RootSignature(RS)]
 V vs_main(uint id : SV_VertexID)
@@ -326,7 +327,18 @@ Composed ps_compose(V i)
 {
     const int3 p = int3(i.pos.xy, 0);
     const float4 m = warped.Load(p);
-    const float a = mask_count[0] <= max_hud_pixels ? mask.Load(p) : 0;
+    float a = 0;
+    [branch] if (mask_count[mask_slot] <= max_hud_pixels)
+        a = mask.Load(p);
+    else if ((mask_flags & 1) && mask_count[mask_slot ^ 1] <= max_hud_pixels)
+        a = previous_mask.Load(p);
+    else if (mask_flags & 2) {
+        // Both candidates failed. Keep this picture stationary for every repeat.
+        // Neither the mismatched scene nor the previous frame should be visible.
+        Composed original;
+        original.color = original.ui = float4(m.rgb, 1.0);
+        return original;
+    }
     const float3 under = ui.Load(p).rgb;
     Composed o;
     o.color = float4(lerp(m.rgb, under, a), 1.0);
