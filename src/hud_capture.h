@@ -8,7 +8,7 @@
 //  * the game finishes its picture in its own texture and copies that onto the back buffer at the end
 //    of the frame: once that texture is known, it is copied before the first alpha-blended draw into it;
 //  * the game draws its picture into the back buffer (or a texture of the same size and format) and then
-//    composites the HUD with compute shaders (RE Engine games such as Monster Hunter Wilds): the texture
+//    composites the HUD with compute shaders. The texture
 //    is copied when it turns from a render target into an unordered-access resource.
 // Draws with depth testing are never taken for HUD draws, and nothing is copied inside a render pass.
 //

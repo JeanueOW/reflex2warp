@@ -53,8 +53,13 @@ struct SlTag {
 extern thread_local bool t_own_commands;
 
 // How each submitted warp supplied its camera, or why it kept late updates.
-enum class WarpRoute : int { clean, off, turn, moving, live, no_mask, invalid, unsupported, count };
+enum class WarpRoute : int { clean, off, turn, moving, live, no_mask, invalid, unsupported, stable_depth, count };
 constexpr int kRoutes = int(WarpRoute::count);
+
+struct TurnStats {
+    int count = 0, extra = 0, changed = 0, active = 0, missing = 0;
+    float peak = 0, peak_px = 0;
+};
 
 struct WarpStatus {
     char state[256] = "starting";   // what the warp does this frame, or why it does not
@@ -77,7 +82,9 @@ struct WarpStatus {
     bool depth_seen = false;        // a DLSS depth copy is available (weapon mask)
     DepthSource depth_source = DepthSource::none;  // the depth this frame's warp used (none: rotation only)
     bool character_mask = false, character_motion = false;
+    bool depth_pivot = false;
     int hud_match = 0, depth_match = 0, camera_match = 0;  // 2: the presented frame's own, 1: the newest, 0: none
+    bool direct_camera = false, direct_matched = false;  // a direct DLSS evaluation, paired by local present or FG group
     bool hud_stale = false;         // the Streamline HUD-less tag used was not tagged for this frame
     float pivot = 0.0f;             // the camera turns around a point this far in front of it (0: around itself)
     float sens_yaw = 0.0f, sens_pitch = 0.0f;  // degrees per count the warp used (signed, see camera.h)
@@ -89,6 +96,7 @@ struct WarpStatus {
     char queue[256] = "";           // the presenter's GPU queue (priority, NVIDIA hints)
     float game_fps = 0.0f, picture_fps = 0.0f, presented_fps = 0.0f;
     float shown_fps = 0.0f;         // distinct pictures the presenter moved on to per second
+    TurnStats turns;  // last active second, direct DLSS
     int turn_source = 0;            // last warp: 1 mouse, 2 game camera, 3 both
     bool movement_warped = false;   // ...and moves it with the camera's position (else it turns around the pivot)
     float route_share[kRoutes] = {-1.0f};  // last active second by WarpRoute, -1 until measured
@@ -117,7 +125,7 @@ public:
 
     // From the NGX hook, right after a successful DLSS evaluation on a game render thread.
     void on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t bx, uint32_t by, uint32_t w, uint32_t h,
-                       bool inverted);
+                       bool inverted, int64_t camera_qpc = 0);
     // From the Streamline hook: the game's depth and HUD-less colour.
     void on_sl_tag(const SlTag& tag);
 

@@ -4,6 +4,8 @@
 //  * _nvngx.dll (the driver's NGX core): NVSDK_NGX_D3D12_CreateFeature / EvaluateFeature. Every DLSS
 //    evaluation hands over the frame's depth buffer (copied for the warp), and DLSS Frame Generation
 //    evaluations tell that frame generation is on (every picture it shows is then warped, see warp.cpp).
+//    DLSS Ray Reconstruction also hands over its WorldToView and ViewToClip matrices; when there are no
+//    Streamline constants (frameworks that call NGX directly), the camera is built from them.
 //    The add-on's own Latewarp feature is created on the game's NGX context with the same exports.
 //  * sl.interposer.dll (Streamline, when the game uses it): slSetTag / slSetTagForFrame for the depth
 //    and HUD-less picture a game hands over for frame generation, slSetConstants for its camera
@@ -19,11 +21,20 @@ struct ID3D12Resource;
 struct NVSDK_NGX_Parameter;
 struct NVSDK_NGX_Handle;
 
+namespace r2w::camera { struct FrameCam; }
+
 namespace r2w::hooks {
 
 bool init();      // MinHook
 void shutdown();  // disables every hook
 void poll();      // installs hooks for libraries loaded since the last call (present thread)
+
+// Decode one direct DLSS evaluation without publishing its pose or changing input history.
+bool decode_camera(const float world_to_view[16], const float view_to_clip[16], int inverted, camera::FrameCam& out);
+
+// Hooks a function the way the hooks above are installed: with MinHook, or with a far hook when MinHook finds
+// no free memory within 1 GB of it (see hooks.cpp). For the developer checks; shutdown() removes it.
+bool hook_function(void* target, void* detour, void** original, const char* what);
 
 // NGX entry points, the originals (callable whether or not they are hooked). nullptr until _nvngx.dll is loaded.
 struct NgxApi {
@@ -47,6 +58,8 @@ struct Info {
     std::atomic<int64_t> fg_qpc{0};          // last DLSS frame generation evaluation with interpolation on
     std::atomic<int64_t> marker_qpc{0};      // last Reflex marker
     std::atomic<int64_t> constants_qpc{0};   // last Streamline constants with a camera
+    std::atomic<int64_t> ngx_camera_qpc{0};  // last DLSS Ray Reconstruction camera matrices
+    std::atomic<uint64_t> ngx_camera_calls{0};  // camera matrices received from DLSS Ray Reconstruction
     std::atomic<int64_t> sl_hudless_qpc{0};  // last Streamline HUD-less tag
     std::atomic<uint64_t> dlss_calls{0}, fg_calls{0}, marker_calls{0}, sl_tag_calls{0}, sl_constants_calls{0};
     std::atomic<int> dlss_depth_inverted{-1};  // from the DLSS create flags (-1 unknown)

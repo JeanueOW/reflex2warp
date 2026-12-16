@@ -430,10 +430,8 @@ void on_barrier(command_list* cmd, uint32_t count, const resource* resources, co
         const bool uav_after = !special_after && (after & uint32_t(resource_usage::unordered_access));
         const bool rt_after = !special_after && (after & uint32_t(resource_usage::render_target));
         if ((rt_before || srv_before) && uav_after && !uav_before) {
-            // The finished picture is about to be changed by compute shaders: that is how RE Engine games
-            // composite their HUD (Monster Hunter Wilds: picture render target -> shader resource -> the HUD layer is
-            // blended in by a compute pass). The event comes after the barrier: the texture is an unordered-access
-            // resource now.
+            // A compute pass may be about to blend the HUD onto the finished picture.
+            // The event comes after the barrier, so the texture is already an unordered-access resource.
             if (t.scene_frame.load() == frame && t.captured_frame.load() != frame)
                 capture(cmd, ti, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, frame, true);
         } else if (uav_before && !uav_after && rt_after) {

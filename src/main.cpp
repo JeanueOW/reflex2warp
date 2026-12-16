@@ -166,7 +166,7 @@ void draw_route_status(const WarpStatus& st, const Settings& s) {
     if (!s.enabled || s.clean_warp <= 0 || st.route_share[0] < 0.0f) return;
     ImGui::Text("Clean warp (last active second)  %.0f%%", st.route_share[0] * 100.0f);
     static const char* const reasons[] = {"", "off", "large turn", "parallax", "live or predicted input",
-                                          "no character mask", "invalid camera", "runtime rejected fixed cameras"};
+                                          "no character mask", "invalid camera", "runtime rejected fixed cameras", "consistent depth edges"};
     static_assert(sizeof(reasons) / sizeof(*reasons) == kRoutes);
     const float* most = std::max_element(st.route_share + 1, st.route_share + kRoutes);
     if (*most >= 0.005f) {
@@ -211,9 +211,12 @@ void draw_overlay(reshade::api::effect_runtime*) {
                 s.latency_reduction = std::clamp(percent / 100.0f, 0.0f, 1.0f);
                 changed(true);
             }
-            ImGui::TextWrapped("0%%: the camera moves smoothly at the display's rate with the game's own delay; the warp only fills in the motion "
-                               "between the game's frames (small warps, few artefacts). 100%%: aimed at the newest mouse position like Reflex 2 "
-                               "(lowest mouse latency in this mode, but at low frame rates the warps get large and the screen edges and the HUD stretch).");
+            if (st.fg_on)
+                ImGui::TextWrapped("At 0%% each new picture starts at its own camera. Extra refreshes fill in motion. "
+                                   "Higher values advance the view by up to one Frame Generation interval.");
+            else
+                ImGui::TextWrapped("0%% fills in camera motion between game frames. Higher values aim closer to the latest input "
+                                   "and may stretch edges and the HUD. Direct DLSS limits prediction to reduce sudden jumps.");
         }
     }
 
@@ -251,11 +254,13 @@ void draw_overlay(reshade::api::effect_runtime*) {
             const int follow = camera::follows_mouse();
             ImGui::Text("Game camera:");
             ImGui::SameLine();
-            if (follow < 0)
-                ImGui::TextDisabled("no Streamline camera data (sensitivity and field of view come from the Advanced settings)");
+            if (follow < 0 && st.direct_camera)
+                ImGui::TextDisabled("waiting for camera motion and player input");
+            else if (follow < 0)
+                ImGui::TextDisabled("no game camera data (sensitivity and field of view come from the Advanced settings)");
             else
                 ImGui::TextColored(follow ? kGood : kWarn, "%s",
-                                   follow ? "turns with the mouse or gamepad" : "does not turn with the mouse (menu): Frame Warp pauses");
+                                   follow ? "turns with the mouse or gamepad" : "not turned by player input (menu or cutscene): Frame Warp pauses");
             if (((st.overlay_mode && st.overlay_shown) || (!st.overlay_mode && s.enabled)) && st.turn_source) {
                 const char* sources[] = {"", "the mouse",
                                          st.movement_warped ? "the game's camera (turning and movement)"
@@ -264,6 +269,23 @@ void draw_overlay(reshade::api::effect_runtime*) {
                                          "the game's camera, and the mouse past it"};
                 ImGui::SameLine();
                 ImGui::TextDisabled("  (last warp followed %s)", sources[std::clamp(st.turn_source, 0, 3)]);
+            }
+        }
+        if (st.direct_camera) {
+            if (!st.direct_matched && s.follow_game_camera)
+                ImGui::TextColored(kWarn, "Direct DLSS  |  No matching camera. Skipping this correction.");
+            else if (st.depth_source == DepthSource::none)
+                ImGui::TextColored(kWarn, "Direct DLSS  |  No matching depth. Small turns only.");
+            else
+                ImGui::TextDisabled("Direct DLSS  |  Camera and depth paired. Fast turns are limited to reduce stretching.");
+            const auto& t = st.turns;
+            if (s.follow_game_camera && (!st.overlay_mode || s.latency_reduction == 0.0f) && t.count) {
+                if (st.overlay_mode)
+                    ImGui::Text("Last active second  |  Turn changes >= 0.25 px on %d/%d extra refreshes", t.changed, t.extra);
+                else
+                    ImGui::Text("Last active second  |  Turns >= 0.25 px at submission on %d/%d frames", t.active, t.count);
+                ImGui::Text("Peak turn %.3f deg (est. %.1f px at centre)  |  Missing views %d/%d",
+                            t.peak, t.peak_px, t.missing, t.count);
             }
         }
         ImGui::Text("Sensitivity: %.4f deg per count horizontally, %.4f vertically%s", std::fabs(st.sens_yaw), std::fabs(st.sens_pitch),
@@ -277,7 +299,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
             ImGui::Text("Depth: %s", sources[ds]);
             if (st.pivot > 0.0f) {
                 ImGui::SameLine();
-                ImGui::Text("  third-person pivot %.2f units ahead", st.pivot);
+                ImGui::Text("  third-person pivot %.2f units ahead%s", st.pivot, st.depth_pivot ? " (from scene depth)" : "");
             }
         }
         if (character_protection(s)) {
@@ -347,10 +369,12 @@ void draw_overlay(reshade::api::effect_runtime*) {
         ImGui::SameLine();
         ImGui::Text("  reference from markers this frame: %s", st.reference_from_markers ? "yes" : "no");
         yes_no("Streamline:", info.sl_hooked.load() && info.sl_constants_calls.load() > 0, "camera constants received", "no constants");
+        if (info.ngx_camera_calls.load() > 0) yes_no("DLSS camera matrices:", true, "received");
         yes_no("Mouse helper:", g_input.alive(), g_input.status(), g_input.status());
         ImGui::Text("Frame %ux%u, camera pitch %.1f deg, camera data: %s", st.width, st.height, st.pitch_deg,
-                    st.camera_match == 2 ? "this frame's" : st.camera_match == 1 ? "newest" : "none");
-        ImGui::Text("Depth: %s", st.depth_match == 2 ? "this frame's Streamline tag" : st.depth_match == 1 ? "newest Streamline tag" : "no Streamline tag");
+                    st.direct_matched ? "direct DLSS" : st.camera_match == 2 ? "this frame's" : st.camera_match == 1 ? "newest" : "none");
+        ImGui::Text("Depth: %s", st.depth_source == DepthSource::dlss ? "DLSS depth copy" : st.depth_match == 2 ? "this frame's Streamline tag"
+                               : st.depth_match == 1 ? "newest Streamline tag" : "no Streamline tag");
         {
             int samples = 0;
             const float estimate = camera::pivot_estimate(&samples);
@@ -389,8 +413,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
     if (ImGui::CollapsingHeader("Camera", 0)) {
         changed(ImGui::Checkbox("Measure the sensitivity from the game's camera", &s.sens_auto));
         if (s.sens_auto) {
-            ImGui::TextWrapped("Measured while you turn the camera with the mouse (Streamline camera data and Reflex markers), and kept for the "
-                               "next start. Nothing to set.");
+            ImGui::TextWrapped("Measured from the game's camera as you turn with the mouse. Saved for the next start.");
         } else {
             changed(ImGui::DragFloat("Yaw degrees per mouse count", &s.sens_yaw, 0.0001f, 0.0001f, 1.0f, "%.5f", 0));
             changed(ImGui::DragFloat("Pitch degrees per mouse count", &s.sens_pitch, 0.0001f, 0.0001f, 1.0f, "%.5f", 0));
@@ -413,7 +436,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
                               "Smooth background motion as you move on the main panel.");
         if (s.follow_game_camera && !s.warp_movement)
             ImGui::TextDisabled("(off: turning only; a third-person camera orbits the estimated pivot)");
-        changed(ImGui::Checkbox("Field of view from the game (Streamline)", &s.auto_fov));
+        changed(ImGui::Checkbox("Field of view from the game", &s.auto_fov));
         ImGui::BeginDisabled(s.auto_fov && st.camera_match);
         changed(ImGui::SliderFloat("Field of view", &s.fov, 30.0f, 150.0f, "%.1f deg", 0));
         changed(ImGui::Checkbox("Field of view is horizontal", &s.fov_horizontal));
@@ -450,7 +473,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
         changed(ImGui::SliderFloat("Weapon depth", &s.weapon_depth, 0.001f, 1.0f, "%.3f", 0));
         ImGui::EndDisabled();
         changed(ImGui::Checkbox("Pause while a mouse cursor is visible", &s.skip_when_cursor));
-        changed(ImGui::Checkbox("Pause while the game's camera does not turn with the mouse (menus with the game's own cursor)",
+        changed(ImGui::Checkbox("Pause while the game's camera does not turn with the mouse (menus, cutscenes)",
                                 &s.skip_when_camera_still));
         changed(ImGui::Checkbox("Pause in frames without DLSS", &s.skip_when_no_dlss));
     }

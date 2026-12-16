@@ -28,9 +28,10 @@ void main(uint3 id : SV_DispatchThreadID)
 // depth value d is at distance w = |lin_b / (d - lin_a)|. Nearest sample of the source area
 // (base, extent) for every output pixel.
 constexpr const char* kDepthConvert = R2W_CS_RS R"hlsl(
-cbuffer Params : register(b0) { uint2 size; uint2 base; uint2 extent; float lin_a; float lin_b; float near_o; float far_o; uint2 unused; };
+cbuffer Params : register(b0) { uint2 size; uint2 base; uint2 extent; float lin_a; float lin_b; float near_o; float far_o; uint probe; uint unused; };
 Texture2D<float> src : register(t0);
 RWTexture2D<float> dst : register(u0);
+RWByteAddressBuffer stats : register(u1);
 [RootSignature(RS)]
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -42,6 +43,15 @@ void main(uint3 id : SV_DispatchThreadID)
     float w = abs(lin_b / (d - lin_a));
     w = (w < far_o) ? max(w, near_o) : far_o;  // the far plane, infinity and NaN: far
     dst[id.xy] = far_o / (far_o - near_o) * (1.0 - near_o / w);
+    // Concentrate samples around the centre where a narrow subject can pass between columns.
+    // The first word belongs to HUD coverage.
+    [branch] if (probe && id.x < 13 && id.y < 9) {
+        const float xs[13] = {0.085, 0.18, 0.34, 0.41, 0.455, 0.478, 0.50, 0.522, 0.545, 0.59, 0.66, 0.82, 0.915};
+        float2 at = float2(xs[id.x], 0.44 + 0.04 * id.y);
+        int2 k = int2(base) + min(int2(at * extent), int2(extent) - 1);
+        float z = abs(lin_b / (src.Load(int3(k, 0)) - lin_a));
+        stats.Store(4 * (1 + id.y * 13 + id.x), asuint(z > near_o && z < far_o ? z : far_o));
+    }
 }
 )hlsl";
 
@@ -154,6 +164,7 @@ cbuffer Params : register(b0) {
     float pivot; float lin_a; float lin_b; uint radius;
     uint2 mv_size; float2 mv_scale;
     row_major float4x4 to_previous;
+    uint depth_pivot;
 };
 Texture2D<float> depth : register(t0);
 Texture2D<float2> motion : register(t1);
@@ -177,6 +188,12 @@ bool foreground(int2 p, float z)
     float right = max(distance_at(p + int2(dx, 0)), distance_at(p + int2(3 * dx, 0)));
     left = max(left, distance_at(p - int2(6 * dx, 0)));
     right = max(right, distance_at(p + int2(6 * dx, 0)));
+    // A wide foreground can span both outer probes. Check the same side
+    // columns used to confirm the depth estimate before ruling it out.
+    [branch] if (depth_pivot && uv.x > 0.085 && uv.x < 0.915) {
+        left = max(left, distance_at(int2(size.x * 0.085, p.y)));
+        right = max(right, distance_at(int2(size.x * 0.915, p.y)));
+    }
     bool silhouette = min(left, right) > z * 1.09;
     [branch] if (mv_size.x != 0) {
         float4 prev = mul(float4(uv * float2(2,-2) + float2(-1,1), lin_a + lin_b / z, 1), to_previous);

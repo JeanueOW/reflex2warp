@@ -6,13 +6,19 @@
 #include <MinHook.h>
 #include <d3d11.h>
 #include <d3d12.h>
+#include <hde/hde64.h>
 #include <nvsdk_ngx_defs.h>
 #include <nvsdk_ngx_params.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace r2w::hooks {
 
@@ -35,12 +41,406 @@ bool safe_read(const void* p, void* out, size_t n) {
     }
 }
 
+HMODULE module_of(const void* p) {
+    HMODULE m = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            static_cast<LPCWSTR>(p), &m))
+        return nullptr;
+    return m;
+}
+
+// For ReShade.log: "module.dll+0x1234", or the kind of memory and where its allocation starts.
+std::string describe(const void* p) {
+    char text[512];
+    if (HMODULE m = module_of(p)) {
+        wchar_t path[MAX_PATH];
+        const DWORD n = GetModuleFileNameW(m, path, MAX_PATH);
+        std::wstring name(path, n < MAX_PATH ? n : 0);
+        name = name.substr(name.find_last_of(L"\\/") + 1);
+        std::snprintf(text, sizeof(text), "%s+0x%llX", utf8(name).c_str(),
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p) - reinterpret_cast<uintptr_t>(m)));
+        return text;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(p, &mbi, sizeof(mbi))) {
+        std::snprintf(text, sizeof(text), "%p", p);
+        return text;
+    }
+    std::snprintf(text, sizeof(text), "%p (%s memory allocated at %p)", p,
+                  mbi.Type == MEM_IMAGE ? "image" : mbi.Type == MEM_MAPPED ? "mapped" : "private", mbi.AllocationBase);
+    return text;
+}
+
+// ----------------------------------------------------------------------------------------------------
+// Far hooks, for when MinHook finds no free memory near a function
+// ----------------------------------------------------------------------------------------------------
+// MinHook keeps a hook's relay and trampoline within 1 GB of the function and gives up with
+// MH_ERROR_MEMORY_ALLOC when nothing there is free. This can happen beside _nvngx.dll in a process with
+// many large modules. A far hook needs less: only its relay
+// (an absolute jump to the detour) has to be within reach of the 32-bit jump that replaces the function's
+// first instructions. The relay goes into fresh memory within 2 GB if there is any, otherwise into the unused
+// end of a nearby module's code section (zero bytes after the code, up to the end of its last page; the
+// module never runs or reads them). The trampoline (the moved first instructions and a jump back) can then be
+// anywhere, so the moved instructions must not use relative addresses.
+
+constexpr int64_t kReach = 0x7FFF0000;   // what a 32-bit jump reaches, with a margin
+constexpr size_t kRelaySize = 16;        // jmp qword ptr [rip] (6 bytes) and the 8-byte address, padded
+constexpr size_t kTrampolineSize = 32;   // up to 16 bytes of moved instructions and a 14-byte jump back
+
+bool in_reach(uintptr_t next_ip, uintptr_t to) {
+    const int64_t d = static_cast<int64_t>(to - next_ip);
+    return d > -kReach && d < kReach;
+}
+
+// jmp qword ptr [rip]; dq to
+void put_jump(uint8_t* at, const void* to) {
+    static const uint8_t op[6] = {0xFF, 0x25, 0, 0, 0, 0};
+    const uint64_t address = reinterpret_cast<uint64_t>(to);
+    std::memcpy(at, op, sizeof(op));
+    std::memcpy(at + 6, &address, sizeof(address));
+}
+
+// Writes into code, which other threads may be running (made writable only for the moment).
+bool write_code(void* at, const void* bytes, size_t n) {
+    DWORD old = 0;
+    if (!VirtualProtect(at, n, PAGE_EXECUTE_READWRITE, &old)) return false;
+    std::memcpy(at, bytes, n);
+    VirtualProtect(at, n, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, n);
+    return true;
+}
+
+struct CodeArea {
+    uint8_t* begin = nullptr;
+    size_t size = 0, used = 0;
+    HMODULE module = nullptr;  // the module whose unused code bytes these are; nullptr for allocated memory
+};
+CodeArea g_relay_areas[16];
+int g_relay_area_count = 0;
+CodeArea g_trampoline_area;
+
+uint8_t* take(CodeArea& a, size_t n, uintptr_t next_ip) {
+    if (!a.begin || a.size - a.used < n) return nullptr;
+    uint8_t* p = a.begin + a.used;
+    if (next_ip && !(in_reach(next_ip, reinterpret_cast<uintptr_t>(p)) && in_reach(next_ip, reinterpret_cast<uintptr_t>(p + n))))
+        return nullptr;
+    a.used += n;
+    return p;
+}
+
+// A relay slot in an area already in reach: allocated memory, or else (caves) unused code bytes.
+uint8_t* take_relay(uintptr_t next_ip, bool caves, HMODULE& module) {
+    for (int i = 0; i < g_relay_area_count; ++i) {
+        CodeArea& a = g_relay_areas[i];
+        if ((a.module != nullptr) != caves) continue;
+        if (uint8_t* p = take(a, kRelaySize, next_ip)) {
+            module = a.module;
+            return p;
+        }
+    }
+    return nullptr;
+}
+
+// A fresh executable page, as near to `origin` as there is free memory within reach (anywhere when `origin` is 0).
+// `nearest` receives the distance to the nearest free memory that was found.
+uint8_t* new_page(uintptr_t origin, uint64_t* nearest = nullptr) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const uintptr_t page = si.dwPageSize, grain = si.dwAllocationGranularity;
+    if (nearest) *nearest = 0;
+    if (!origin) return static_cast<uint8_t*>(VirtualAlloc(nullptr, page, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READ));
+    const uintptr_t lowest = reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress);
+    const uintptr_t highest = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+    const uintptr_t reach = static_cast<uintptr_t>(kReach);
+    const uintptr_t lo = origin > lowest + reach ? origin - reach : lowest;
+    const uintptr_t hi = origin < highest - reach ? origin + reach : highest;
+    std::vector<std::pair<uint64_t, uintptr_t>> free_spots;  // distance, address
+    for (uintptr_t p = lo; p < hi;) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi))) break;
+        const uintptr_t region = reinterpret_cast<uintptr_t>(mbi.BaseAddress), region_end = region + mbi.RegionSize;
+        if (mbi.State == MEM_FREE) {
+            const uintptr_t first = (std::max(region, lo) + grain - 1) / grain * grain;  // allocations start on the granularity
+            const uintptr_t end = std::min(region_end, hi);
+            if (end > first && end - first >= page) {
+                const uintptr_t last = (end - page) / grain * grain;
+                const uintptr_t at = origin <= first ? first : origin >= last ? last : origin / grain * grain;
+                free_spots.emplace_back(at > origin ? at - origin : origin - at, at);
+            }
+        }
+        if (region_end <= p) break;
+        p = region_end;
+    }
+    std::sort(free_spots.begin(), free_spots.end());
+    if (nearest && !free_spots.empty()) *nearest = free_spots.front().first;
+    for (size_t i = 0; i < free_spots.size() && i < 64; ++i)
+        if (void* m = VirtualAlloc(reinterpret_cast<void*>(free_spots[i].second), page, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READ))
+            return static_cast<uint8_t*>(m);
+    return nullptr;
+}
+
+// The unused end of each code section of a module: from the end of its code (rounded up to 16 bytes) to the
+// end of its last page, where the loader left zeros. Only the part that is still all zeros, counted from the end.
+void add_code_caves(HMODULE m) {
+    if (!m) return;
+    for (int i = 0; i < g_relay_area_count; ++i)
+        if (g_relay_areas[i].module == m) return;
+    auto* base = reinterpret_cast<uint8_t*>(m);
+    IMAGE_DOS_HEADER dos;
+    IMAGE_NT_HEADERS64 nt;
+    if (!safe_read(base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) return;
+    if (!safe_read(base + dos.e_lfanew, &nt, sizeof(nt)) || nt.Signature != IMAGE_NT_SIGNATURE ||
+        nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+        return;
+    const uint8_t* table = base + dos.e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + nt.FileHeader.SizeOfOptionalHeader;
+    std::vector<IMAGE_SECTION_HEADER> sections(nt.FileHeader.NumberOfSections);
+    if (sections.empty() || !safe_read(table, sections.data(), sections.size() * sizeof(IMAGE_SECTION_HEADER))) return;
+    for (const IMAGE_SECTION_HEADER& s : sections) {
+        if (!(s.Characteristics & IMAGE_SCN_MEM_EXECUTE) || !s.Misc.VirtualSize) continue;
+        // Never past the next section (sections share pages when aligned to less than a page).
+        uintptr_t limit = nt.OptionalHeader.SizeOfImage;
+        for (const IMAGE_SECTION_HEADER& o : sections)
+            if (o.VirtualAddress > s.VirtualAddress && o.VirtualAddress < limit) limit = o.VirtualAddress;
+        const uintptr_t code_end = uintptr_t(s.VirtualAddress) + s.Misc.VirtualSize;
+        uint8_t* begin = base + ((code_end + 15) & ~uintptr_t(15));
+        uint8_t* end = base + std::min((code_end + 0xFFF) & ~uintptr_t(0xFFF), limit);
+        uint8_t* free_from = end;
+        uint8_t block[16];
+        while (free_from - begin >= 16 && safe_read(free_from - 16, block, sizeof(block)) &&
+               std::all_of(block, block + sizeof(block), [](uint8_t b) { return b == 0; }))
+            free_from -= 16;
+        MEMORY_BASIC_INFORMATION mbi;
+        if (size_t(end - free_from) < kRelaySize || !VirtualQuery(free_from, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+            !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+            continue;
+        if (g_relay_area_count >= int(std::size(g_relay_areas))) return;
+        g_relay_areas[g_relay_area_count++] = {free_from, size_t(end - free_from), 0, m};
+    }
+}
+
+// Every other thread of the process stays suspended while code changes (as MinHook does). Nothing may allocate
+// meanwhile: a suspended thread may hold the heap's lock (the lists are destroyed after the threads resume).
+struct Frozen {
+    std::vector<DWORD> ids;
+    std::vector<HANDLE> threads;
+    Frozen() = default;
+    Frozen(const Frozen&) = delete;
+    Frozen& operator=(const Frozen&) = delete;
+    ~Frozen() {
+        for (HANDLE h : threads) {
+            ResumeThread(h);
+            CloseHandle(h);
+        }
+    }
+    // `move(ip)` tells where a thread stopped at ip has to continue instead (0: where it is).
+    template <class Move>
+    bool freeze(Move move) {
+        const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) return false;
+        THREADENTRY32 te;
+        te.dwSize = sizeof(te);
+        const DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
+        for (BOOL more = Thread32First(snapshot, &te); more; more = Thread32Next(snapshot, &te)) {
+            if (te.dwSize >= FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(DWORD) && te.th32OwnerProcessID == pid &&
+                te.th32ThreadID != self)
+                ids.push_back(te.th32ThreadID);
+            te.dwSize = sizeof(te);
+        }
+        CloseHandle(snapshot);
+        threads.reserve(ids.size());
+        for (DWORD id : ids) {
+            const HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, id);
+            if (!h) continue;
+            if (SuspendThread(h) == DWORD(-1)) {
+                CloseHandle(h);
+                continue;
+            }
+            threads.push_back(h);  // reserved above: no allocation
+            CONTEXT c;
+            c.ContextFlags = CONTEXT_CONTROL;
+            if (GetThreadContext(h, &c)) {
+                if (const uintptr_t to = move(uintptr_t(c.Rip))) {
+                    c.Rip = to;
+                    SetThreadContext(h, &c);
+                }
+            }
+        }
+        return true;
+    }
+};
+
+// Bytes of whole instructions at the start of `code` (a copy, 32 bytes) that cover a 5-byte jump, if they can
+// run anywhere: no branch, return or relative address. 0 otherwise.
+size_t movable_start(const uint8_t* code) {
+    size_t n = 0;
+    while (n < 5) {
+        hde64s hs;
+        const unsigned length = hde64_disasm(code + n, &hs);
+        if (!length || (hs.flags & (F_ERROR | F_RELATIVE))) return 0;
+        if ((hs.flags & F_MODRM) && hs.modrm_mod == 0 && hs.modrm_rm == 5) return 0;  // [rip + displacement]
+        switch (hs.opcode) {
+            case 0xC2: case 0xC3: case 0xCA: case 0xCB: case 0xCC: case 0xCD: case 0xCF:
+                return 0;  // returns and interrupts
+            case 0xFF:
+                if (hs.modrm_reg >= 2 && hs.modrm_reg <= 5) return 0;  // indirect calls and jumps
+                break;
+            default:
+                break;
+        }
+        n += length;
+    }
+    return n <= 16 ? n : 0;
+}
+
+struct FarHook {
+    uint8_t* target = nullptr;
+    uint8_t* relay = nullptr;
+    uint8_t saved[5] = {};  // the function's first bytes
+    uint8_t jump[5] = {};   // what replaced them
+};
+FarHook g_far_hooks[8];
+int g_far_hook_count = 0;
+
+// `near_module`: another module whose unused code bytes may hold the relay (besides the function's own module).
+// `note` tells where the relay went, or why there is no hook.
+bool far_hook(void* function, void* detour, void** original, HMODULE near_module, std::string& note) {
+    auto* target = static_cast<uint8_t*>(function);
+    uint8_t code[32];
+    if (g_far_hook_count >= int(std::size(g_far_hooks))) {
+        note = "there are too many far hooks";
+        return false;
+    }
+    if (!safe_read(target, code, sizeof(code))) {
+        note = "its code cannot be read";
+        return false;
+    }
+    const size_t moved = movable_start(code);
+    if (!moved) {
+        note = "its first instructions cannot be moved (a branch or a relative address)";
+        return false;
+    }
+
+    // The relay, within reach of the jump: allocated memory if there is any, then unused code bytes.
+    const uintptr_t next_ip = reinterpret_cast<uintptr_t>(target) + 5;
+    HMODULE relay_module = nullptr;
+    uint64_t nearest = 0;
+    uint8_t* relay = take_relay(next_ip, false, relay_module);
+    if (!relay) {
+        if (uint8_t* page = new_page(next_ip, &nearest)) {
+            if (g_relay_area_count < int(std::size(g_relay_areas))) g_relay_areas[g_relay_area_count++] = {page, 4096, 0, nullptr};
+            relay = take_relay(next_ip, false, relay_module);
+        }
+    }
+    if (!relay) {
+        add_code_caves(module_of(target));
+        add_code_caves(near_module);
+        relay = take_relay(next_ip, true, relay_module);
+    }
+    if (!relay) {
+        char text[200];
+        if (nearest)
+            std::snprintf(text, sizeof(text), "free memory %llu MB away could not be allocated, and no unused code bytes are in reach",
+                          static_cast<unsigned long long>(nearest >> 20));
+        else
+            std::snprintf(text, sizeof(text), "there is no free memory within 2 GB, and no unused code bytes are in reach");
+        note = text;
+        return false;
+    }
+    uint8_t* trampoline = take(g_trampoline_area, kTrampolineSize, 0);
+    if (!trampoline) {
+        if (uint8_t* page = new_page(0)) g_trampoline_area = {page, 4096, 0, nullptr};
+        trampoline = take(g_trampoline_area, kTrampolineSize, 0);
+    }
+    if (!trampoline) {
+        note = "no memory for its trampoline";
+        return false;
+    }
+
+    uint8_t bytes[kTrampolineSize];
+    std::memset(bytes, 0xCC, sizeof(bytes));
+    std::memcpy(bytes, code, moved);
+    put_jump(bytes + moved, target + moved);
+    uint8_t relay_bytes[kRelaySize];
+    std::memset(relay_bytes, 0xCC, sizeof(relay_bytes));
+    put_jump(relay_bytes, detour);
+    if (!write_code(trampoline, bytes, sizeof(bytes)) || !write_code(relay, relay_bytes, sizeof(relay_bytes))) {
+        note = "its relay or trampoline could not be written";
+        return false;
+    }
+    // Ready before the jump goes in: a call can come as soon as it does.
+    *original = trampoline;
+
+    FarHook h;
+    h.target = target;
+    h.relay = relay;
+    std::memcpy(h.saved, code, sizeof(h.saved));
+    const int32_t rel = static_cast<int32_t>(static_cast<int64_t>(reinterpret_cast<uintptr_t>(relay) - next_ip));
+    h.jump[0] = 0xE9;
+    std::memcpy(h.jump + 1, &rel, sizeof(rel));
+    bool written = false;
+    {
+        // A thread stopped inside the instructions that move continues with their copies.
+        const uintptr_t from = reinterpret_cast<uintptr_t>(target), to = reinterpret_cast<uintptr_t>(trampoline);
+        Frozen frozen;
+        if (frozen.freeze([&](uintptr_t ip) -> uintptr_t { return ip > from && ip < from + moved ? to + (ip - from) : 0; }))
+            written = write_code(target, h.jump, sizeof(h.jump));
+    }
+    if (!written) {
+        *original = nullptr;
+        note = "its first bytes could not be replaced";
+        return false;
+    }
+    g_far_hooks[g_far_hook_count++] = h;
+
+    char text[256];
+    const uintptr_t a = reinterpret_cast<uintptr_t>(relay), b = reinterpret_cast<uintptr_t>(target);
+    const unsigned long long mb = (a > b ? a - b : b - a) >> 20;
+    if (relay_module)
+        std::snprintf(text, sizeof(text), "unused code bytes at %s, %llu MB away (no free memory within 2 GB)", describe(relay).c_str(), mb);
+    else
+        std::snprintf(text, sizeof(text), "memory allocated %llu MB away", mb);
+    note = text;
+    return true;
+}
+
+// Puts the functions' first bytes back, where they are still the far hooks' jumps. The relays and trampolines
+// stay: a thread may still be on its way through one.
+void remove_far_hooks() {
+    if (!g_far_hook_count) return;
+    {
+        Frozen frozen;
+        frozen.freeze([](uintptr_t ip) -> uintptr_t {
+            for (int i = 0; i < g_far_hook_count; ++i)  // about to leave for the detour: back to the function
+                if (ip == reinterpret_cast<uintptr_t>(g_far_hooks[i].relay)) return reinterpret_cast<uintptr_t>(g_far_hooks[i].target);
+            return 0;
+        });
+        for (int i = 0; i < g_far_hook_count; ++i) {
+            const FarHook& h = g_far_hooks[i];
+            uint8_t now[5];
+            if (safe_read(h.target, now, sizeof(now)) && std::memcmp(now, h.jump, sizeof(now)) == 0) write_code(h.target, h.saved, sizeof(h.saved));
+        }
+    }
+    g_far_hook_count = 0;
+}
+
+// MinHook, or a far hook when MinHook finds no free memory near the function (`near_module`: see far_hook).
 template <class T>
-bool install(void* target, void* detour, T& original, const char* what) {
+bool install(void* target, void* detour, T& original, const char* what, HMODULE near_module = nullptr) {
     if (!target || !g_mh_ready) return false;
     MH_STATUS s = MH_CreateHook(target, detour, reinterpret_cast<void**>(&original));
+    if (s == MH_ERROR_MEMORY_ALLOC) {
+        std::string note;
+        if (far_hook(target, detour, reinterpret_cast<void**>(&original), near_module, note)) {
+            logf(Log::info, "hooked %s at %s with a far hook (MinHook found no free memory within 1 GB); relay in %s", what,
+                 describe(target).c_str(), note.c_str());
+            return true;
+        }
+        logf(Log::error, "could not hook %s at %s: MinHook found no free memory within 1 GB, and a far hook failed: %s", what,
+             describe(target).c_str(), note.c_str());
+        return false;
+    }
     if (s != MH_OK && s != MH_ERROR_ALREADY_CREATED) {
-        logf(Log::error, "could not hook %s: %s", what, MH_StatusToString(s));
+        logf(Log::error, "could not hook %s at %s: %s", what, describe(target).c_str(), MH_StatusToString(s));
         return false;
     }
     s = MH_EnableHook(target);
@@ -114,6 +514,9 @@ int feature_of(const void* h) {
 
 bool is_dlss(int feature) { return feature == NVSDK_NGX_Feature_SuperSampling || feature == NVSDK_NGX_Feature_RayReconstruction; }
 
+bool linearization(const float* m, float near_plane, float far_plane, int inverted, float& a, float& b);
+int64_t on_ngx_camera(const float w2v[16], const float v2c[16]);
+
 NVSDK_NGX_Result NVSDK_CONV hk_create(ID3D12GraphicsCommandList* list, NVSDK_NGX_Feature feature, NVSDK_NGX_Parameter* params,
                                       NVSDK_NGX_Handle** out) {
     NVSDK_NGX_Result r;
@@ -144,6 +547,18 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
     int feature = feature_of(handle);
     ID3D12Resource* depth = nullptr;
     if (params->Get(NVSDK_NGX_Parameter_Depth, &depth) != NVSDK_NGX_Result_Success) depth = nullptr;
+    // DLSS Ray Reconstruction (and some super resolution paths) pass the camera matrices as void pointers.
+    // Read them before NGX runs: the game may release its parameter values after the evaluation.
+    float ngx_w2v[16], ngx_v2c[16];
+    bool ngx_camera = false;
+    if (feature < 0 || is_dlss(feature)) {
+        void* w2v = nullptr;
+        void* v2c = nullptr;
+        if (params->Get("WorldToViewMatrix", &w2v) == NVSDK_NGX_Result_Success &&
+            params->Get("ViewToClipMatrix", &v2c) == NVSDK_NGX_Result_Success && w2v && v2c &&
+            safe_read(w2v, ngx_w2v, sizeof(ngx_w2v)) && safe_read(v2c, ngx_v2c, sizeof(ngx_v2c)))
+            ngx_camera = true;
+    }
     if (feature < 0) {
         // Created before the hook was installed: an evaluation with depth and motion vectors is an upscaler.
         ID3D12Resource* motion = nullptr;
@@ -159,6 +574,7 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
         r = g_evaluate_orig(list, handle, params, callback);
     }
     if (!NVSDK_NGX_SUCCEED(r)) return r;
+    const int64_t camera_qpc = ngx_camera ? on_ngx_camera(ngx_w2v, ngx_v2c) : 0;
     if (feature == NVSDK_NGX_Feature_FrameGeneration) {
         unsigned int enable = 1;
         if (params->Get("DLSSG.EnableInterp", &enable) != NVSDK_NGX_Result_Success) enable = 1;
@@ -181,9 +597,54 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
         if (inverted < 0) inverted = 1;  // most engines that ship DLSS use reversed Z
         // Recorded after DLSS on the same command list: NGX has already replaced the list's descriptor
         // heaps and pipeline state, which the game restores after every evaluation.
-        g_warp.on_dlss_depth(list, depth, bx, by, w, h, inverted != 0);
+        g_warp.on_dlss_depth(list, depth, bx, by, w, h, inverted != 0, camera_qpc);
     }
     return r;
+}
+
+// Another add-on (MFG Unlocker / RTXMFG) may already hook an NGX entry with a hotpatch: the export starts
+// with a short jump to a long jump just before the function (EB F9 / E9). MinHook cannot relocate that
+// short jump (MH_ERROR_UNSUPPORTED_FUNCTION), so follow the existing detour and hook its target instead.
+// The call still goes through the other add-on first, then through this add-on, then to NGX.
+void* follow_detours(void* fn) {
+    auto* p = static_cast<uint8_t*>(fn);
+    for (int depth = 0; depth < 4 && p; ++depth) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(p, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+            break;
+        uint8_t code[16];
+        if (!safe_read(p, code, sizeof(code))) break;
+        if (code[0] == 0xE9) {
+            int32_t rel = 0;
+            std::memcpy(&rel, code + 1, sizeof(rel));
+            p = p + 5 + rel;
+            continue;
+        }
+        if (code[0] == 0xEB) {
+            int8_t rel = 0;
+            std::memcpy(&rel, code + 1, sizeof(rel));
+            p = p + 2 + rel;
+            continue;
+        }
+        if (code[0] == 0xFF && code[1] == 0x25) {
+            int32_t disp = 0;
+            std::memcpy(&disp, code + 2, sizeof(disp));
+            void* to = nullptr;
+            if (!safe_read(p + 6 + disp, &to, sizeof(to)) || !to || to == p) break;
+            p = static_cast<uint8_t*>(to);
+            continue;
+        }
+        if (code[0] == 0x48 && code[1] == 0xB8 && code[10] == 0xFF && code[11] == 0xE0) {
+            void* to = nullptr;
+            std::memcpy(&to, code + 2, sizeof(to));
+            if (!to || to == p) break;
+            p = static_cast<uint8_t*>(to);
+            continue;
+        }
+        break;
+    }
+    return p;
 }
 
 void install_ngx() {
@@ -201,8 +662,15 @@ void install_ngx() {
         logged = true;
         return;
     }
-    const bool c = install(create, reinterpret_cast<void*>(&hk_create), g_create_orig, "NVSDK_NGX_D3D12_CreateFeature");
-    const bool e = install(evaluate, reinterpret_cast<void*>(&hk_evaluate), g_evaluate_orig, "NVSDK_NGX_D3D12_EvaluateFeature");
+    void* create_target = follow_detours(create);
+    void* evaluate_target = follow_detours(evaluate);
+    if (create_target != create || evaluate_target != evaluate) {
+        logf(Log::info, "NGX entry points are behind another add-on's detour (CreateFeature -> %s, EvaluateFeature -> %s); hooking the detour targets",
+             describe(create_target).c_str(), describe(evaluate_target).c_str());
+    }
+    // A far hook's relay may go into _nvngx.dll's unused code bytes (the detours are within 2 GB of it).
+    const bool c = install(create_target, reinterpret_cast<void*>(&hk_create), g_create_orig, "NVSDK_NGX_D3D12_CreateFeature", m);
+    const bool e = install(evaluate_target, reinterpret_cast<void*>(&hk_evaluate), g_evaluate_orig, "NVSDK_NGX_D3D12_EvaluateFeature", m);
     g_api.create_feature = reinterpret_cast<decltype(g_api.create_feature)>(c ? reinterpret_cast<void*>(g_create_orig) : create);
     g_api.evaluate_feature = reinterpret_cast<decltype(g_api.evaluate_feature)>(e ? reinterpret_cast<void*>(g_evaluate_orig) : evaluate);
     g_api.allocate_parameters = reinterpret_cast<decltype(g_api.allocate_parameters)>(allocate);
@@ -451,6 +919,109 @@ bool unit(float* v) {
 
 std::atomic<uint32_t> g_main_viewport{~0u};
 
+}  // namespace
+
+bool decode_camera(const float in_w[16], const float in_p[16], int inverted, camera::FrameCam& c) {
+    c = {};
+    const auto ok = [](float v) { return std::isfinite(v) && std::fabs(v) < 1e20f; };
+    for (int i = 0; i < 16; ++i)
+        if (!ok(in_w[i]) || !ok(in_p[i])) return false;
+    float w[16], p[16];
+    std::memcpy(w, in_w, sizeof(w));
+    std::memcpy(p, in_p, sizeof(p));
+
+    // In row-vector convention a view matrix has its camera axes in the columns and the translation in row 3.
+    // Some engines pass the transposed (column-vector) form; accept both.
+    const auto read_axes = [&](const float* m, float right[3], float up[3], float zaxis[3]) {
+        right[0] = m[0]; right[1] = m[4]; right[2] = m[8];
+        up[0] = m[1]; up[1] = m[5]; up[2] = m[9];
+        zaxis[0] = m[2]; zaxis[1] = m[6]; zaxis[2] = m[10];
+        if (std::fabs(m[3]) > 1e-3f || std::fabs(m[7]) > 1e-3f || std::fabs(m[11]) > 1e-3f || std::fabs(m[15] - 1.0f) > 1e-2f) return false;
+        const float lr = std::sqrt(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
+        const float lu = std::sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+        const float lf = std::sqrt(zaxis[0] * zaxis[0] + zaxis[1] * zaxis[1] + zaxis[2] * zaxis[2]);
+        if (std::fabs(lr - 1.0f) > 0.02f || std::fabs(lu - 1.0f) > 0.02f || std::fabs(lf - 1.0f) > 0.02f) return false;
+        if (std::fabs(right[0] * up[0] + right[1] * up[1] + right[2] * up[2]) > 0.02f ||
+            std::fabs(right[0] * zaxis[0] + right[1] * zaxis[1] + right[2] * zaxis[2]) > 0.02f ||
+            std::fabs(up[0] * zaxis[0] + up[1] * zaxis[1] + up[2] * zaxis[2]) > 0.02f) return false;
+        return true;
+    };
+    float right[3], up[3], zaxis[3];
+    // At the world origin there is no translation to distinguish a view matrix from its
+    // transpose. The perspective divide gives a second clue about the storage order.
+    const auto unit_w = [](float x) { return std::fabs(std::fabs(x) - 1.0f) < 1e-3f; };
+    if ((!unit_w(p[11]) && unit_w(p[14])) || !read_axes(w, right, up, zaxis)) {
+        float wt[16];
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) wt[r * 4 + c] = w[c * 4 + r];
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c) p[r * 4 + c] = in_p[c * 4 + r];
+        std::memcpy(w, wt, sizeof(w));
+        if (!read_axes(w, right, up, zaxis)) return false;
+    }
+    if (!unit_w(p[11]) || std::fabs(p[15]) > 1e-5f || std::fabs(p[0]) < 0.05f || std::fabs(p[5]) < 0.05f) return false;
+    // View space looks along +Z in Direct3D's left-handed convention; a right-handed projection (negative P[11])
+    // has its column 2 pointing backwards. Use the actual view direction for the camera model.
+    const float fwd_sign = p[11] < 0.0f ? -1.0f : 1.0f;
+    float fwd[3] = {zaxis[0] * fwd_sign, zaxis[1] * fwd_sign, zaxis[2] * fwd_sign};
+    const float pos[3] = {
+        -(w[12] * right[0] + w[13] * up[0] + w[14] * zaxis[0]),
+        -(w[12] * right[1] + w[13] * up[1] + w[14] * zaxis[1]),
+        -(w[12] * right[2] + w[13] * up[2] + w[14] * zaxis[2]),
+    };
+    c.ngx = true;
+    c.vfov = 2.0f * std::atan(1.0f / std::fabs(p[5]));
+    c.aspect = std::fabs(p[5] / p[0]);
+    if (!(c.vfov > 0.05f && c.vfov < 3.0f && c.aspect > 0.1f && c.aspect < 16.0f)) return false;
+    c.inverted = inverted;
+    c.depth_ok = linearization(p, 0.0f, 0.0f, inverted, c.lin_a, c.lin_b);
+    if (c.depth_ok) {
+        const auto dist = [&](float d) {
+            const float d2 = std::fabs(c.lin_b / (d - c.lin_a));
+            return std::isfinite(d2) ? d2 : 3.0e38f;
+        };
+        c.near_dist = std::min(dist(0.0f), dist(1.0f));
+        c.depth_ok = c.near_dist > 0.0f && c.near_dist < 1e6f;
+    }
+    // A slight camera roll makes both components of "right" close to zero when looking along Y or Z.
+    // Break the tie with the up vector so a pan across that direction doesn't swap vertical axes.
+    const float ry = std::fabs(right[1]), rz = std::fabs(right[2]);
+    const int axis = std::fabs(ry - rz) < 0.08f ? (std::fabs(up[2]) > std::fabs(up[1]) ? 2 : 1) : (rz < ry ? 2 : 1);
+    const float side = up[axis] < 0.0f ? -1.0f : 1.0f;
+    c.up_axis = axis;
+    c.pitch = std::asin(std::clamp(fwd[axis] * side, -1.0f, 1.0f));
+    std::memcpy(c.right, right, sizeof(right));
+    std::memcpy(c.up, up, sizeof(up));
+    std::memcpy(c.fwd, fwd, sizeof(fwd));
+    c.orientation_ok = true;
+    if (ok(pos[0]) && ok(pos[1]) && ok(pos[2]) && std::fabs(pos[0]) < 1e7f && std::fabs(pos[1]) < 1e7f && std::fabs(pos[2]) < 1e7f) {
+        c.position_ok = true;
+        std::memcpy(c.pos, pos, sizeof(pos));
+    }
+    return true;
+}
+
+namespace {
+
+int64_t on_ngx_camera(const float in_w[16], const float in_p[16]) {
+    if (ms_since(g_info.constants_qpc.load()) < 500.0) return 0;
+    camera::FrameCam c;
+    const int inverted = g_info.dlss_depth_inverted.load();
+    if (!decode_camera(in_w, in_p, inverted >= 0 ? inverted : 1, c)) return 0;
+    c.qpc = qpc_now();
+    c.present = g_warp.present_count();
+    ++g_info.ngx_camera_calls;
+    g_info.ngx_camera_qpc = c.qpc;
+    camera::on_constants(c);
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true))
+        logf(Log::info,
+             "DLSS camera: WorldToView/ViewToClip from %s, vertical FOV %.1f deg, aspect %.3f, position (%g %g %g), forward (%.3f %.3f %.3f), "
+             "near %.3f, depth inverted %d",
+             "NGX", c.vfov * 57.2958f, c.aspect, c.pos[0], c.pos[1], c.pos[2], c.fwd[0], c.fwd[1], c.fwd[2], c.near_dist, c.inverted);
+    return c.qpc;
+}
+
 // sl::Constants (Streamline 2.x): BaseStructure (32 bytes), cameraViewToClip +32, clipToPrevClip +224, mvecScale +360, cameraPos +376,
 // cameraUp +388, cameraRight +400, cameraFwd +412, cameraNear +424, cameraFar +428, depthInverted (char) +444.
 void handle_constants(const void* values, const void* frame, const void* viewport) {
@@ -666,7 +1237,11 @@ std::wstring g_dlss_folder;
 
 void update_dlss_folder() {
     if (!g_dlss_folder.empty()) return;
+    // Some frameworks load DLSS through the driver's NGX core without a separate nvngx_dlss.dll module.
+    // Fall back to another loaded DLSS runtime such as the late-warp DLL, whose folder is a useful place too.
     HMODULE m = GetModuleHandleW(L"nvngx_dlss.dll");
+    if (!m) m = GetModuleHandleW(L"nvngx_dlssd.dll");
+    if (!m) m = GetModuleHandleW(L"nvngx_latewarp.dll");
     if (!m) return;
     // Where the file really is (a mod loader may list it elsewhere, see module_folder), without the last backslash.
     std::wstring folder = module_folder(m);
@@ -687,8 +1262,13 @@ bool init() {
 void shutdown() {
     if (!g_mh_ready) return;
     MH_DisableHook(MH_ALL_HOOKS);
+    remove_far_hooks();
     MH_Uninitialize();
     g_mh_ready = false;
+}
+
+bool hook_function(void* target, void* detour, void** original, const char* what) {
+    return install(target, detour, *original, what);
 }
 
 void poll() {
