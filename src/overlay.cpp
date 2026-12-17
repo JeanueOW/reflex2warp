@@ -1,5 +1,12 @@
 #include "overlay.h"
+#include <d3d11_4.h>
 #include <dcomp.h>
+#if __has_include(<presentation.h>)
+#include <presentation.h>
+#define R2W_COMPOSITION 1
+#else
+#define R2W_COMPOSITION 0
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -37,13 +44,12 @@ bool register_class() {
     return true;
 }
 
-using PfnCreateDevice = HRESULT(WINAPI*)(IDXGIDevice*, REFIID, void**);
-PfnCreateDevice dcomp_create_device() {
-    static PfnCreateDevice fn = [] {
-        HMODULE m = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        return m ? reinterpret_cast<PfnCreateDevice>(GetProcAddress(m, "DCompositionCreateDevice")) : nullptr;
-    }();
-    return fn;
+FARPROC dcomp_proc(const char* name) {
+    static HMODULE m = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return m ? GetProcAddress(m, name) : nullptr;
+}
+template <typename T> T dcomp_function(const char* name) {
+    return reinterpret_cast<T>(dcomp_proc(name));
 }
 
 // The presenter thread uses the DPI awareness of the game's window, so that window coordinates agree.
@@ -95,6 +101,199 @@ const char* space_name(DXGI_COLOR_SPACE_TYPE s) {
 
 }  // namespace
 
+// RTSS may draw its OSD into the second DXGI chain on the game's command queue. D3D12 rejects
+// that write (debug message 907) and removes the device. The Windows composition swapchain API
+// lets the presenter supply its own textures instead. The game keeps its normal DXGI presentation.
+struct Overlay::Composition {
+    UINT current = 0;
+    Feedback feedback;
+#if R2W_COMPOSITION
+    using Clock = DWORD(WINAPI*)(UINT, const HANDLE*, DWORD);
+    Clock clock = nullptr;
+    ComPtr<ID3D11Device5> dev;
+    ComPtr<ID3D11DeviceContext4> context;
+    ComPtr<ID3D11Fence> ready11;
+    ComPtr<ID3D12Fence> ready12;
+    UINT64 value = 0;
+    ComPtr<IPresentationManager> manager;
+    ComPtr<IPresentationSurface> surface;
+    ComPtr<IPresentationBuffer> buffers[kBuffers];
+    HANDLE available[kBuffers]{};
+    HANDLE lost = nullptr;
+    HANDLE statistics = nullptr;
+    UINT64 last_used = 0;
+
+    void poll_feedback() {
+        // A compositor frame may include the same present again. Only count a
+        // new ID when there is an actual display instance or independent flip.
+        for (int i = 0; statistics && i < 32 && WaitForSingleObject(statistics, 0) == WAIT_OBJECT_0; ++i) {
+            ComPtr<IPresentStatistics> item;
+            if (FAILED(manager->GetNextPresentStatistics(&item)) || !item) break;
+            const UINT64 id = item->GetPresentId();
+            switch (item->GetKind()) {
+                case PresentStatisticsKind_PresentStatus: {
+                    ComPtr<IPresentStatusPresentStatistics> status;
+                    if (SUCCEEDED(item.As(&status)) && status->GetPresentStatus() != PresentStatus_Queued) ++feedback.skipped;
+                    continue;
+                }
+                case PresentStatisticsKind_CompositionFrame: {
+                    ComPtr<ICompositionFramePresentStatistics> frame;
+                    if (FAILED(item.As(&frame))) continue;
+                    UINT count = 0;
+                    const CompositionFrameDisplayInstance* outputs = nullptr;
+                    frame->GetDisplayInstanceArray(&count, &outputs);
+                    if (!count) continue;
+                    break;
+                }
+                case PresentStatisticsKind_IndependentFlipFrame: break;
+                default: continue;
+            }
+            if (id > last_used) {
+                last_used = id;
+                ++feedback.used;
+            }
+        }
+    }
+
+    void release_buffers() {
+        for (UINT i = 0; i < kBuffers; ++i) {
+            if (available[i]) CloseHandle(available[i]);
+            available[i] = nullptr;
+            buffers[i].Reset();
+        }
+        current = 0;
+    }
+
+    ~Composition() {
+        release_buffers();
+        if (statistics) CloseHandle(statistics);
+        if (lost) CloseHandle(lost);
+    }
+
+    HRESULT init(Overlay& o, ID3D12Device* device) {
+        // Load on demand. Older Windows versions must still be able to load the add-on.
+        const auto make_factory = dcomp_function<decltype(&CreatePresentationFactory)>("CreatePresentationFactory");
+        const auto make_surface = dcomp_function<decltype(&DCompositionCreateSurfaceHandle)>("DCompositionCreateSurfaceHandle");
+        clock = dcomp_function<Clock>("DCompositionWaitForCompositorClock");
+        if (!make_factory || !make_surface || !clock) return DXGI_ERROR_UNSUPPORTED;
+        static HMODULE dll = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto create11 = dll ? reinterpret_cast<decltype(&D3D11CreateDevice)>(GetProcAddress(dll, "D3D11CreateDevice")) : nullptr;
+        if (!create11) return E_NOINTERFACE;
+
+        // Bind to the game's physical GPU, including on hybrid laptops. D3D11 only hands
+        // buffers to the presentation manager. All drawing stays on the presenter's D3D12 queue.
+        ComPtr<IDXGIFactory4> factory;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<ID3D11Device> base;
+        ComPtr<ID3D11DeviceContext> ctx;
+        HRESULT hr;
+        constexpr UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED |
+                               D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+        if (FAILED(hr = o.factory_->QueryInterface(IID_PPV_ARGS(&factory))) ||
+            FAILED(hr = factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) ||
+            FAILED(hr = create11(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &base, nullptr, &ctx)) ||
+            FAILED(hr = base.As(&dev)) || FAILED(hr = ctx.As(&context))) return hr;
+        ComPtr<IPresentationFactory> pf;
+        if (FAILED(hr = make_factory(dev.Get(), IID_PPV_ARGS(&pf)))) return hr;
+        if (!pf->IsPresentationSupported()) return DXGI_ERROR_UNSUPPORTED;
+        if (FAILED(hr = pf->CreatePresentationManager(&manager)) || FAILED(hr = manager->GetLostEvent(&lost))) return hr;
+        // Statistics are optional. Never fail a presentation over telemetry.
+        if (SUCCEEDED(manager->GetPresentStatisticsAvailableEvent(&statistics)) && statistics &&
+            SUCCEEDED(manager->EnablePresentStatisticsKind(PresentStatisticsKind_CompositionFrame, TRUE))) {
+            feedback.available = true;
+            manager->EnablePresentStatisticsKind(PresentStatisticsKind_IndependentFlipFrame, TRUE);
+            manager->EnablePresentStatisticsKind(PresentStatisticsKind_PresentStatus, TRUE);
+        }
+
+        HANDLE h = nullptr;
+        ComPtr<IUnknown> content;
+        if (FAILED(hr = make_surface(COMPOSITIONOBJECT_ALL_ACCESS, nullptr, &h))) return hr;
+        hr = manager->CreatePresentationSurface(h, &surface);
+        if (SUCCEEDED(hr)) hr = o.dcomp_->CreateSurfaceFromHandle(h, &content);
+        CloseHandle(h);
+        if (FAILED(hr) || FAILED(hr = surface->SetAlphaMode(DXGI_ALPHA_MODE_IGNORE))) return hr;
+
+        if (FAILED(hr = dev->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&ready11))) ||
+            FAILED(hr = ready11->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &h))) return hr;
+        hr = device->OpenSharedHandle(h, IID_PPV_ARGS(&ready12));
+        CloseHandle(h);
+        if (FAILED(hr) || FAILED(hr = o.visual_->SetContent(content.Get()))) return hr;
+        return o.dcomp_->Commit();
+    }
+
+    HRESULT resize(Overlay& o, const Config& c, DXGI_FORMAT format, DXGI_COLOR_SPACE_TYPE space) {
+        ComPtr<ID3D12Device> device;
+        HRESULT hr = c.queue->GetDevice(IID_PPV_ARGS(&device));
+        if (FAILED(hr)) return hr;
+        if (!manager && FAILED(hr = init(o, device.Get()))) return hr;
+        // DWM keeps previously submitted buffers alive while displaying them.
+        release_buffers();
+        RECT rect{0, 0, LONG(c.width), LONG(c.height)};
+        if (FAILED(hr = surface->SetColorSpace(space)) || FAILED(hr = surface->SetSourceRect(&rect))) return hr;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = c.width;
+        desc.Height = c.height;
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.Format = format;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        for (UINT i = 0; i < kBuffers; ++i) {
+            ComPtr<ID3D11Texture2D> tex;
+            ComPtr<IDXGIResource1> resource;
+            HANDLE h = nullptr;
+            if (FAILED(hr = dev->CreateTexture2D(&desc, nullptr, &tex)) ||
+                FAILED(hr = manager->AddBufferFromResource(tex.Get(), &buffers[i])) ||
+                FAILED(hr = buffers[i]->GetAvailableEvent(&available[i])) || FAILED(hr = tex.As(&resource)) ||
+                FAILED(hr = resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &h))) return hr;
+            hr = device->OpenSharedHandle(h, IID_PPV_ARGS(&o.buffers_[i]));
+            CloseHandle(h);
+            if (FAILED(hr)) return hr;
+        }
+        return S_OK;
+    }
+
+    HRESULT wait(bool sync_to_refresh) {
+        if (WaitForSingleObject(lost, 0) != WAIT_TIMEOUT) return DXGI_ERROR_ACCESS_LOST;
+        poll_feedback();
+        if (sync_to_refresh) {
+            const DWORD tick = clock(0, nullptr, 100);
+            constexpr DWORD screen_off = 0xC01E0006;  // STATUS_GRAPHICS_PRESENT_OCCLUDED
+            if (tick == screen_off || tick == WAIT_TIMEOUT) return DXGI_STATUS_OCCLUDED;
+            if (tick != 0) return HRESULT_FROM_NT(tick);
+        }
+        // Never reuse a texture that is displayed or still queued. With skipped frames the
+        // next free texture need not be the next one in the ring.
+        const DWORD r = WaitForMultipleObjects(kBuffers, available, FALSE, 100);
+        if (r == WAIT_TIMEOUT) return DXGI_STATUS_OCCLUDED;
+        if (r >= WAIT_OBJECT_0 + kBuffers) return E_FAIL;
+        current = r - WAIT_OBJECT_0;
+        return S_OK;
+    }
+
+    HRESULT submit(ID3D12CommandQueue* queue, int64_t due) {
+        // GPU-side hand-off only. The blit has already transitioned the texture to COMMON.
+        HRESULT hr = queue->Signal(ready12.Get(), ++value);
+        if (FAILED(hr) || FAILED(hr = context->Wait(ready11.Get(), value))) return hr;
+        context->Flush();
+        SystemInterruptTime target{};
+        const int64_t remaining = due - qpc_now();
+        if (remaining > 0) {
+            QueryInterruptTimePrecise(&target.value);
+            target.value += UINT64(remaining * 10000000 / qpc_freq());
+        }
+        if (FAILED(hr = surface->SetBuffer(buffers[current].Get())) || FAILED(hr = manager->SetTargetTime(target))) return hr;
+        return manager->Present();
+    }
+#else
+    HRESULT resize(Overlay&, const Config&, DXGI_FORMAT, DXGI_COLOR_SPACE_TYPE) { return DXGI_ERROR_UNSUPPORTED; }
+    HRESULT wait(bool) { return DXGI_ERROR_UNSUPPORTED; }
+    HRESULT submit(ID3D12CommandQueue*, int64_t) { return DXGI_ERROR_UNSUPPORTED; }
+#endif
+};
+
+Overlay::Overlay() = default;
+Overlay::~Overlay() { destroy(); }
+
 bool Overlay::create_window(HWND game, char* why, size_t why_size) {
     if (hwnd_ && game_ == game && IsWindow(hwnd_) && visual_) return true;
     destroy();
@@ -123,7 +322,7 @@ bool Overlay::create_window(HWND game, char* why, size_t why_size) {
     placed_ = RECT{origin.x, origin.y, origin.x + rc.right, origin.y + rc.bottom};
     shown_ = false;
 
-    const PfnCreateDevice create = dcomp_create_device();
+    const auto create = dcomp_function<decltype(&DCompositionCreateDevice)>("DCompositionCreateDevice");
     HRESULT hr = create ? create(nullptr, __uuidof(IDCompositionDevice), reinterpret_cast<void**>(dcomp_.ReleaseAndGetAddressOf())) : E_NOINTERFACE;
     if (FAILED(hr)) {
         std::snprintf(why, why_size, "DirectComposition is not available (0x%08X)", unsigned(hr));
@@ -146,6 +345,7 @@ void Overlay::release_swapchain() {
     waitable_ = nullptr;
     latency_ = 0;
     if (visual_) visual_->SetContent(nullptr);
+    composition_.reset();
     swapchain_.Reset();
     width_ = height_ = 0;
     format_ = DXGI_FORMAT_UNKNOWN;
@@ -160,7 +360,34 @@ void Overlay::get_buffers() {
 }
 
 bool Overlay::create_swapchain(const Config& c, DXGI_FORMAT format, bool fallback, char* why, size_t why_size) {
-    release_swapchain();
+    if (!c.composition || !composition_) release_swapchain();
+    // Prefer the game's colour space. The existing blit can also convert to scRGB.
+    DXGI_COLOR_SPACE_TYPE space = c.color_space;
+    conversion_ = kNone;
+    if (fallback) {
+        space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+        conversion_ = c.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? kPqToScrgb
+                      : c.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709   ? kNone
+                                                                                     : kSrgbToScrgb;
+    }
+    if (c.composition) {
+        if (!composition_) composition_ = std::make_unique<Composition>();
+        for (auto& b : buffers_) b.Reset();
+        const HRESULT r = composition_->resize(*this, c, format, space);
+        if (FAILED(r)) {
+            std::snprintf(why, why_size, "RTSS: Windows composition (format %d) failed (0x%08X)", int(format), unsigned(r));
+            release_swapchain();
+            return false;
+        }
+        width_ = c.width;
+        height_ = c.height;
+        format_ = format;
+        latency_ = c.latency;
+        buffer_count_ = kBuffers;
+        std::snprintf(description_, sizeof(description_), "%ux%u, format %d, %s (RTSS: Windows composition)",
+                      width_, height_, int(format_), space_name(space));
+        return true;
+    }
     DXGI_SWAP_CHAIN_DESC1 sd{};
     sd.Width = c.width;
     sd.Height = c.height;
@@ -186,15 +413,6 @@ bool Overlay::create_swapchain(const Config& c, DXGI_FORMAT format, bool fallbac
     width_ = made.Width;
     height_ = made.Height;
 
-    // Colours: the game's own colour space when the overlay can present it, otherwise scRGB with a conversion.
-    DXGI_COLOR_SPACE_TYPE space = c.color_space;
-    conversion_ = kNone;
-    if (fallback) {
-        space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
-        conversion_ = c.color_space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? kPqToScrgb
-                      : c.color_space == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709   ? kNone
-                                                                                     : kSrgbToScrgb;
-    }
     if (space != DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 || fallback) {
         UINT support = 0;
         if (FAILED(swapchain_->CheckColorSpaceSupport(space, &support)) || !(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) ||
@@ -237,10 +455,10 @@ bool Overlay::ensure(const Config& c, char* why, size_t why_size) {
     }
     if (!create_window(c.game, why, why_size)) return false;
 
-    const bool same_target = swapchain_ && queue_ == c.queue && factory_ == factory && game_format_ == c.format && game_space_ == c.color_space &&
-                             latency_ == c.latency;
-    if (same_target && width_ == c.width && height_ == c.height) return true;
-    if (same_target) {
+    if (matches(c)) return true;
+    if (composition_ && (queue_ != c.queue || factory_ != factory)) release_swapchain();
+    if (!c.composition && swapchain_ && queue_ == c.queue && factory_ == factory && game_format_ == c.format &&
+        game_space_ == c.color_space && latency_ == c.latency) {
         // Only the size changed.
         for (auto& b : buffers_) b.Reset();
         if (SUCCEEDED(swapchain_->ResizeBuffers(0, c.width, c.height, DXGI_FORMAT_UNKNOWN, kSwapFlags))) {
@@ -276,8 +494,29 @@ bool Overlay::ensure(const Config& c, char* why, size_t why_size) {
 
 bool Overlay::matches(const Config& c) const {
     IDXGIFactory2* const factory = c.factory ? c.factory : system_factory();
-    return hwnd_ && game_ == c.game && IsWindow(hwnd_) && visual_ && swapchain_ && queue_ == c.queue && factory_ == factory &&
-           game_format_ == c.format && game_space_ == c.color_space && width_ == c.width && height_ == c.height && latency_ == c.latency;
+    const bool ready = c.composition ? composed() : swapchain_ != nullptr;
+    return hwnd_ && game_ == c.game && IsWindow(hwnd_) && visual_ && ready && queue_ == c.queue && factory_ == factory &&
+           game_format_ == c.format && game_space_ == c.color_space && width_ == c.width && height_ == c.height &&
+           (c.composition || latency_ == c.latency);  // composition uses each frame's target time directly
+}
+
+HRESULT Overlay::wait_composition(bool sync_to_refresh) {
+    return composition_ ? composition_->wait(sync_to_refresh) : DXGI_ERROR_INVALID_CALL;
+}
+
+Overlay::Feedback Overlay::take_feedback() {
+    if (!composition_) return {};
+    const auto result = composition_->feedback;
+    composition_->feedback.used = composition_->feedback.skipped = 0;
+    return result;
+}
+
+HRESULT Overlay::present(int64_t due, bool sync_to_refresh) {
+    if (composition_) return composition_->submit(queue_, due);
+    if (!swapchain_) return DXGI_ERROR_INVALID_CALL;
+    // A monitoring overlay can start after our DXGI swap chain, even during recording.
+    if (rtss_loaded()) return S_FALSE;
+    return swapchain_->Present(sync_to_refresh ? 1 : 0, 0);
 }
 
 bool Overlay::track() {
@@ -326,6 +565,7 @@ void Overlay::pump() {
 }
 
 ID3D12Resource* Overlay::current_back_buffer() const {
+    if (composition_) return buffers_[composition_->current].Get();
     if (!swapchain_ || !buffer_count_) return nullptr;
     const UINT i = swapchain_->GetCurrentBackBufferIndex();
     return i < buffer_count_ ? buffers_[i].Get() : nullptr;

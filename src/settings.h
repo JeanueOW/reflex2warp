@@ -11,8 +11,8 @@ struct Settings {
     int trace_key = 0x79;      // VK_F10: write one frame's drawing steps to ReShade.log (HUD diagnostics)
 
     // How warped frames are shown.
-    int present_mode = 1;      // 1: own presentation in an overlay, at the display's refresh rate; 0: in the game's frames
-    int present_fps_cap = 0;   // own presentation: frames per second (0 = every display refresh)
+    int present_mode = 1;      // 1: own presentation in an overlay; 0: in the game's frames
+    int present_fps_cap = 0;   // 0: display refresh; positive: manual submissions per second, even above refresh
     // Own presentation: 0 = the camera moves smoothly between the game's frames with the game's own delay (small
     // warps); 1 = aimed at the newest mouse position (Reflex 2 style lowest latency, larger warps at low frame rates).
     float latency_reduction = 0.0f;
@@ -21,11 +21,12 @@ struct Settings {
     // DLSS Frame Generation's queues), so that its short frames get through while the game keeps the GPU busy.
     bool present_low_latency_queue = true;
     // Own presentation: frames handed to the GPU ahead of the display (1-3). More absorb the GPU getting to the
-    // presenter late while the game keeps it busy; each one shows the game's new frames one refresh later.
+    // presenter late while the game keeps it busy. The prediction step follows the submission interval.
     int present_queued_frames = 2;
     // Both presentation modes: while the mouse rests, turns follow the game's own camera
     // (Streamline constants): a gamepad, keys, or the game turning the camera itself.
     bool follow_game_camera = true;
+    bool ue4_camera = true; // UE4 view uniforms only when there is no native camera
     // ...its position too (warp for movement). Off: turning only, a third-person camera orbiting the estimated pivot.
     bool warp_movement = true;
     // ...a third-person camera's position as well. Off: a third-person camera only turns around its character between

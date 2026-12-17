@@ -2,6 +2,7 @@
 #include "camera.h"
 #include "input_client.h"
 #include "settings.h"
+#include "ue4_view.h"
 #include "warp.h"
 #include <MinHook.h>
 #include <d3d11.h>
@@ -480,42 +481,37 @@ std::recursive_mutex g_ngx_mutex;
 NgxApi g_api{};
 std::atomic<bool> g_api_ready{false};
 std::atomic<const NVSDK_NGX_Handle*> g_own_handle{nullptr};
-std::atomic<uint32_t> g_render_w{0}, g_render_h{0};
-
-// Feature handles are opaque: which handle belongs to which feature.
+// Different views can use different depth directions, render sizes and vector
+// resolutions. Keep the creation contract with its handle, even on a resize.
 struct HandleSlot {
-    std::atomic<const void*> handle{nullptr};
-    std::atomic<int> feature{-1};
+    const void* handle = nullptr;
+    int feature = -1, flags = -1;
+    unsigned int w = 0, h = 0, out_w = 0, out_h = 0;
 };
+std::mutex g_handles_mutex;
 HandleSlot g_handles[64];
 
-void remember(const void* h, int feature) {
-    for (auto& s : g_handles)
-        if (s.handle.load() == h) {
-            s.feature = feature;
-            return;
-        }
+void remember(const HandleSlot& entry) {
+    std::lock_guard<std::mutex> lock(g_handles_mutex);
     for (auto& s : g_handles) {
-        const void* expected = nullptr;
-        if (s.handle.compare_exchange_strong(expected, h)) {
-            s.feature = feature;
+        if (!s.handle || s.handle == entry.handle) {
+            s = entry;
             return;
         }
     }
-    auto& s = g_handles[(reinterpret_cast<uintptr_t>(h) >> 4) % 64];
-    s.handle = h;
-    s.feature = feature;
+    g_handles[(reinterpret_cast<uintptr_t>(entry.handle) >> 4) % 64] = entry;
 }
-int feature_of(const void* h) {
-    for (auto& s : g_handles)
-        if (s.handle.load() == h) return s.feature.load();
-    return -1;
+HandleSlot feature_of(const void* h) {
+    std::lock_guard<std::mutex> lock(g_handles_mutex);
+    for (const auto& s : g_handles)
+        if (s.handle == h) return s;
+    return {};
 }
 
 bool is_dlss(int feature) { return feature == NVSDK_NGX_Feature_SuperSampling || feature == NVSDK_NGX_Feature_RayReconstruction; }
 
 bool linearization(const float* m, float near_plane, float far_plane, int inverted, float& a, float& b);
-int64_t on_ngx_camera(const float w2v[16], const float v2c[16]);
+int64_t on_ngx_camera(const float w2v[16], const float v2c[16], int inverted);
 
 NVSDK_NGX_Result NVSDK_CONV hk_create(ID3D12GraphicsCommandList* list, NVSDK_NGX_Feature feature, NVSDK_NGX_Parameter* params,
                                       NVSDK_NGX_Handle** out) {
@@ -524,18 +520,38 @@ NVSDK_NGX_Result NVSDK_CONV hk_create(ID3D12GraphicsCommandList* list, NVSDK_NGX
         std::lock_guard<std::recursive_mutex> lock(g_ngx_mutex);
         r = g_create_orig(list, feature, params, out);
     }
-    if (NVSDK_NGX_SUCCEED(r) && out && *out) {
-        remember(*out, static_cast<int>(feature));
+    // Our own Latewarp request now comes through this callback, too. Keep
+    // those handles out of the game's per-view table during a resize.
+    if (NVSDK_NGX_SUCCEED(r) && out && *out && feature != NVSDK_NGX_Feature_Reserved15) {
+        HandleSlot entry{*out, int(feature)};
         if (is_dlss(feature) && params) {
-            unsigned int v = 0;
-            int flags = 0;
-            if (params->Get(NVSDK_NGX_Parameter_Width, &v) == NVSDK_NGX_Result_Success) g_render_w = v;
-            if (params->Get(NVSDK_NGX_Parameter_Height, &v) == NVSDK_NGX_Result_Success) g_render_h = v;
-            if (params->Get(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, &flags) == NVSDK_NGX_Result_Success)
-                g_info.dlss_depth_inverted = (flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) ? 1 : 0;
+            params->Get(NVSDK_NGX_Parameter_Width, &entry.w);
+            params->Get(NVSDK_NGX_Parameter_Height, &entry.h);
+            params->Get(NVSDK_NGX_Parameter_OutWidth, &entry.out_w);
+            params->Get(NVSDK_NGX_Parameter_OutHeight, &entry.out_h);
+            if (params->Get(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, &entry.flags) != NVSDK_NGX_Result_Success) entry.flags = -1;
         }
+        remember(entry);
     }
     return r;
+}
+
+// The FG host can pass HUD-less colour and UI to NGX without calling either
+// Streamline tagging entry point we see. Only accept a full-frame pair.
+ID3D12Resource* fg_texture(const NVSDK_NGX_Parameter* params, const char* name) {
+    ID3D12Resource* res = nullptr;
+    if (params->Get(name, &res) != NVSDK_NGX_Result_Success || !res) return nullptr;
+    const auto d = res->GetDesc();
+    if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 ||
+        d.SampleDesc.Count != 1 || (d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) return nullptr;
+    const auto field = [&](const char* suffix) {
+        char key[64];
+        std::snprintf(key, sizeof(key), "%sSubrect%s", name, suffix);
+        unsigned value = 0;
+        return params->Get(key, &value) == NVSDK_NGX_Result_Success ? value : 0u;
+    };
+    const auto w = field("Width"), h = field("Height");
+    return field("BaseX") || field("BaseY") || (w && w != d.Width) || (h && h != d.Height) ? nullptr : res;
 }
 
 NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params,
@@ -544,7 +560,8 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
         std::lock_guard<std::recursive_mutex> lock(g_ngx_mutex);
         return g_evaluate_orig(list, handle, params, callback);
     }
-    int feature = feature_of(handle);
+    const HandleSlot entry = feature_of(handle);
+    int feature = entry.feature;
     ID3D12Resource* depth = nullptr;
     if (params->Get(NVSDK_NGX_Parameter_Depth, &depth) != NVSDK_NGX_Result_Success) depth = nullptr;
     // DLSS Ray Reconstruction (and some super resolution paths) pass the camera matrices as void pointers.
@@ -565,7 +582,7 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
         if (params->Get(NVSDK_NGX_Parameter_MotionVectors, &motion) != NVSDK_NGX_Result_Success) motion = nullptr;
         if (depth && motion) {
             feature = NVSDK_NGX_Feature_SuperSampling;
-            remember(handle, feature);
+            remember({handle, feature});
         }
     }
     // Optional inputs observed by MFG Unlock 1.13.0. Copy them before the
@@ -573,6 +590,8 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
     unsigned int picture = 0, generated = 0;
     float clip_to_prev[16];
     bool batch = false;
+    ID3D12Resource *scene = nullptr, *ui = nullptr, *finished = nullptr;
+    bool alpha_only = false;
     if (feature == NVSDK_NGX_Feature_FrameGeneration && g_settings.fg_support && g_info.sl_frame_tokens.load()) {
         void* matrix = nullptr;
         batch = params->Get("DLSSG.MultiFrameIndex", &picture) == NVSDK_NGX_Result_Success && picture &&
@@ -580,25 +599,52 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
                 picture <= generated && generated <= 7 &&
                 params->Get("DLSSG.ClipToPrevClip", &matrix) == NVSDK_NGX_Result_Success && matrix &&
                 safe_read(matrix, clip_to_prev, sizeof(clip_to_prev));
+        if (picture == 1 && generated && generated <= 7 && list && g_settings.enabled && g_settings.hud_enable &&
+            g_settings.hud_streamline && ms_since(g_info.sl_hudless_qpc.load()) > 500.0) {
+            unsigned idle = 0;
+            if (params->Get("DLSSG.NotRenderingGameFrames", &idle) != NVSDK_NGX_Result_Success || !idle) {
+                scene = fg_texture(params, "DLSSG.HUDLess");
+                ui = fg_texture(params, "DLSSG.UIAlpha");
+                alpha_only = ui != nullptr;
+                if (!ui) ui = fg_texture(params, "DLSSG.UI");
+                ++g_info.fg_hud_checks;
+                if (scene && ui) {
+                    ++g_info.fg_hud_pairs;
+                    // Use the input paired with HUDLess, never an interpolated
+                    // output or a swap-chain buffer from a later Present.
+                    finished = fg_texture(params, "DLSSG.Backbuffer");
+                }
+            }
+        }
     }
     NVSDK_NGX_Result r;
     {
         std::lock_guard<std::recursive_mutex> lock(g_ngx_mutex);
         r = g_evaluate_orig(list, handle, params, callback);
     }
-    if (!NVSDK_NGX_SUCCEED(r)) return r;
-    const int64_t camera_qpc = ngx_camera ? on_ngx_camera(ngx_w2v, ngx_v2c) : 0;
+    if (!NVSDK_NGX_SUCCEED(r)) {
+        if (is_dlss(feature)) ue4::suspend();
+        return r;
+    }
+    int inverted = entry.flags >= 0 ? int((entry.flags & NVSDK_NGX_DLSS_Feature_Flags_DepthInverted) != 0) : g_info.sl_depth_inverted.load();
+    if (inverted < 0) inverted = 1;  // most engines that ship DLSS use reversed Z
+    int64_t camera_qpc = ngx_camera ? on_ngx_camera(ngx_w2v, ngx_v2c, inverted) : 0;
     if (feature == NVSDK_NGX_Feature_FrameGeneration) {
         unsigned int enable = 1;
         if (params->Get("DLSSG.EnableInterp", &enable) != NVSDK_NGX_Result_Success) enable = 1;
         ++g_info.fg_calls;
         if (enable) {
             const int64_t now = qpc_now();
+            uint32_t index = 0;
+            bool matched = false;
             if (batch) {
                 ++g_info.fg_reports;
-                if (camera::note_batch(clip_to_prev, picture, generated, now)) ++g_info.fg_matches;
+                matched = camera::note_batch(clip_to_prev, picture, generated, now, &index);
+                if (matched) ++g_info.fg_matches;
             }
             g_info.fg_qpc = now;
+            if (scene && ui && (matched || present_frame(index, true)))
+                g_warp.on_fg_hud(list, scene, ui, alpha_only, index, matched, finished);
         }
     } else if (is_dlss(feature) && depth && list) {
         ++g_info.dlss_calls;
@@ -609,15 +655,60 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
         params->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, &w);
         params->Get(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, &h);
         if (!w || !h) {
-            w = g_render_w;
-            h = g_render_h;
+            w = entry.w;
+            h = entry.h;
         }
-        int inverted = g_info.dlss_depth_inverted;
-        if (inverted < 0) inverted = g_info.sl_depth_inverted;
-        if (inverted < 0) inverted = 1;  // most engines that ship DLSS use reversed Z
+        // A view belongs to one SR evaluation. Retire the batch also when
+        // Streamline or a native DLSS camera takes over.
+        if (ue4::available() && !camera_qpc && inverted && g_settings.enabled && g_settings.ue4_camera &&
+            ms_since(g_info.constants_qpc.load()) > 500.0) {
+            ue4::Frame frame{w, h};
+            if (!w && !h && !bx && !by) {
+                const auto desc = depth->GetDesc();
+                frame.width = uint32_t(desc.Width);
+                frame.height = desc.Height;
+            }
+            frame.jitter_known = params->Get(NVSDK_NGX_Parameter_Jitter_Offset_X, &frame.jitter_x) == NVSDK_NGX_Result_Success &&
+                                 params->Get(NVSDK_NGX_Parameter_Jitter_Offset_Y, &frame.jitter_y) == NVSDK_NGX_Result_Success;
+            camera::FrameCam view;
+            if (ue4::evaluate(frame, g_warp.present_count(), view)) {
+                int reset = 0;
+                view.reset = params->Get(NVSDK_NGX_Parameter_Reset, &reset) == NVSDK_NGX_Result_Success && reset;
+                camera_qpc = view.qpc;
+                camera::on_constants(view);
+            }
+        } else ue4::suspend();
         // Recorded after DLSS on the same command list: NGX has already replaced the list's descriptor
         // heaps and pipeline state, which the game restores after every evaluation.
-        g_warp.on_dlss_depth(list, depth, bx, by, w, h, inverted != 0, camera_qpc);
+        DlssMotion mv;
+        if (!camera_qpc && g_settings.use_depth) {
+            int reset = 0;
+            mv.reset = params->Get(NVSDK_NGX_Parameter_Reset, &reset) == NVSDK_NGX_Result_Success && reset;
+        }
+        if (!camera_qpc && g_settings.use_depth && ms_since(g_info.constants_qpc.load()) > 500.0 &&
+            ms_since(g_info.fg_qpc.load()) > 1000.0) {
+            const int flags = entry.flags;
+            // Camera motion is already present in DLSS SR's input. Do not interpret
+            // a changing temporal jitter as a turn, or a reset as a continuous pan.
+            if (g_settings.present_mode && g_settings.follow_game_camera && !mv.reset &&
+                (flags < 0 || !(flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered)) &&
+                params->Get(NVSDK_NGX_Parameter_MotionVectors, &mv.texture) == NVSDK_NGX_Result_Success && mv.texture) {
+                params->Get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, &mv.x);
+                params->Get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, &mv.y);
+                if (params->Get(NVSDK_NGX_Parameter_MV_Scale_X, &mv.scale_x) != NVSDK_NGX_Result_Success) mv.scale_x = 1;
+                if (params->Get(NVSDK_NGX_Parameter_MV_Scale_Y, &mv.scale_y) != NVSDK_NGX_Result_Success) mv.scale_y = 1;
+                if (flags >= 0 && !(flags & NVSDK_NGX_DLSS_Feature_Flags_MVLowRes)) {
+                    mv.width = entry.out_w;
+                    mv.height = entry.out_h;
+                } else if (flags >= 0) {
+                    mv.width = w;
+                    mv.height = h;
+                }
+            } else mv.texture = nullptr;
+        }
+        g_warp.on_dlss_depth(list, depth, bx, by, w, h, inverted != 0, camera_qpc, mv);
+    } else if (is_dlss(feature)) {
+        ue4::suspend();
     }
     return r;
 }
@@ -691,8 +782,13 @@ void install_ngx() {
     // A far hook's relay may go into _nvngx.dll's unused code bytes (the detours are within 2 GB of it).
     const bool c = install(create_target, reinterpret_cast<void*>(&hk_create), g_create_orig, "NVSDK_NGX_D3D12_CreateFeature", m);
     const bool e = install(evaluate_target, reinterpret_cast<void*>(&hk_evaluate), g_evaluate_orig, "NVSDK_NGX_D3D12_EvaluateFeature", m);
-    g_api.create_feature = reinterpret_cast<decltype(g_api.create_feature)>(c ? reinterpret_cast<void*>(g_create_orig) : create);
-    g_api.evaluate_feature = reinterpret_cast<decltype(g_api.evaluate_feature)>(e ? reinterpret_cast<void*>(g_evaluate_orig) : evaluate);
+    // An add-on can serialize calls at both the core export and the feature DLL.
+    // Calling the trampoline directly with our mutex held would invert that order
+    // against a game thread already inside the other add-on's core callback.
+    g_api.create_feature = reinterpret_cast<decltype(g_api.create_feature)>(create);
+    g_api.evaluate_feature = reinterpret_cast<decltype(g_api.evaluate_feature)>(evaluate);
+    g_api.create_hooked = c;
+    g_api.evaluate_hooked = e;
     g_api.allocate_parameters = reinterpret_cast<decltype(g_api.allocate_parameters)>(allocate);
     g_api.destroy_parameters = reinterpret_cast<decltype(g_api.destroy_parameters)>(destroy);
     g_api.release_feature = reinterpret_cast<decltype(g_api.release_feature)>(release);
@@ -1023,11 +1119,10 @@ bool decode_camera(const float in_w[16], const float in_p[16], int inverted, cam
 
 namespace {
 
-int64_t on_ngx_camera(const float in_w[16], const float in_p[16]) {
+int64_t on_ngx_camera(const float in_w[16], const float in_p[16], int inverted) {
     if (ms_since(g_info.constants_qpc.load()) < 500.0) return 0;
     camera::FrameCam c;
-    const int inverted = g_info.dlss_depth_inverted.load();
-    if (!decode_camera(in_w, in_p, inverted >= 0 ? inverted : 1, c)) return 0;
+    if (!decode_camera(in_w, in_p, inverted, c)) return 0;
     c.qpc = qpc_now();
     c.present = g_warp.present_count();
     ++g_info.ngx_camera_calls;
@@ -1081,7 +1176,9 @@ void handle_constants(const void* values, const void* frame, const void* viewpor
     // Only use 2D, current-to-previous vectors with camera motion, outside a history reset.
     uint8_t flags[3]{};  // cameraMotionIncluded, motionVectors3D, reset
     const bool motion = character_protection(g_settings) && c.inverted >= 0;
-    if ((motion || g_settings.fg_support) && c.has_index && safe_read(b + 445, flags, sizeof(flags)) && flags[2] == 0 &&
+    const bool have_flags = (motion || g_settings.fg_support) && c.has_index && safe_read(b + 445, flags, sizeof(flags));
+    c.reset = have_flags && flags[2] == 1;
+    if (have_flags && flags[2] == 0 &&
         safe_read(b + 224, c.clip_to_prev, sizeof(c.clip_to_prev))) {
         c.clip_ok = true;
         for (float v : c.clip_to_prev) c.clip_ok &= ok(v);
@@ -1307,6 +1404,18 @@ void poll() {
 const NgxApi* ngx() { return g_api_ready ? &g_api : nullptr; }
 
 std::recursive_mutex& ngx_mutex() { return g_ngx_mutex; }
+
+int NgxApi::create(ID3D12GraphicsCommandList* list, int feature, NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** out) const {
+    std::unique_lock<std::recursive_mutex> guard(g_ngx_mutex, std::defer_lock);
+    if (!create_hooked) guard.lock();
+    return create_feature(list, feature, params, out);
+}
+
+int NgxApi::evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params) const {
+    std::unique_lock<std::recursive_mutex> guard(g_ngx_mutex, std::defer_lock);
+    if (!evaluate_hooked) guard.lock();
+    return evaluate_feature(list, handle, params, nullptr);
+}
 
 void set_own_handle(const NVSDK_NGX_Handle* handle) { g_own_handle = handle; }
 

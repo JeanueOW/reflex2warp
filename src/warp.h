@@ -6,8 +6,8 @@
 //
 // Two ways to show the result:
 //  * own presentation (default): every game frame is captured at present time (finished picture, HUD-less
-//    picture, HUD layer) and handed to a presenter thread, which warps the newest one again for every
-//    display refresh and shows it in a click-through overlay over the game's window. Camera turns then
+//    picture, HUD layer) and handed to a presenter thread, which warps the newest one again at display
+//    refresh or a manual rate and submits it to a click-through overlay over the game. Camera turns then
 //    move at the display's refresh rate, not at the game's frame rate.
 //  * in the game's frames: each game frame is warped once, in place, before the game presents it.
 //
@@ -31,11 +31,20 @@ struct effect_runtime;
 namespace r2w {
 
 // Where this frame's HUD-less picture came from; higher values win when several are seen in a frame.
-enum class HudSource : int { none = 0, pattern_backbuffer = 1, pattern_final = 2, streamline = 3 };
+enum class HudSource : int { none = 0, pattern_backbuffer = 1, pattern_final = 2, streamline = 3, dlssg = 4 };
 const char* hud_source_name(HudSource s);
 
 // Where the warp's depth came from.
 enum class DepthSource : int { none = 0, streamline = 1, dlss = 2 };
+
+// Optional inputs of one DLSS evaluation. The resource is borrowed only while
+// recording the existing depth-copy dispatch on the game's command list.
+struct DlssMotion {
+    ID3D12Resource* texture = nullptr;
+    uint32_t x = 0, y = 0, width = 0, height = 0;
+    float scale_x = 1.0f, scale_y = 1.0f; // raw vectors to pixels
+    bool reset = false;
+};
 
 // A resource the game tagged for Streamline (slSetTag / slSetTagForFrame).
 struct SlTag {
@@ -89,7 +98,14 @@ constexpr int kRoutes = int(WarpRoute::count);
 
 struct TurnStats {
     int count = 0, extra = 0, changed = 0, active = 0, missing = 0;
+    int moved = 0;
+    float peak_move = 0.0f;  // independent travel as a fraction of the orbit radius
+    int relative_pictures = 0, sampled_pictures = 0, estimated_pictures = 0;
     float peak = 0, peak_px = 0;
+};
+
+struct FgStats {
+    uint32_t pictures = 0, corrected = 0, hud = 0, bridged = 0, groups = 0, matched = 0;
 };
 
 struct WarpStatus {
@@ -116,30 +132,36 @@ struct WarpStatus {
     bool depth_pivot = false;
     int hud_match = 0, depth_match = 0, camera_match = 0;  // 2: the presented frame's own, 1: the newest, 0: none
     bool direct_camera = false, direct_matched = false;  // a direct DLSS evaluation, paired by local present or FG group
+    bool ue4_camera = false;
+    bool relative_depth = false, background_motion = false; // no camera matrices, last active picture
     bool hud_stale = false;         // the Streamline HUD-less tag used was not tagged for this frame
     float pivot = 0.0f;             // the camera turns around a point this far in front of it (0: around itself)
     float sens_yaw = 0.0f, sens_pitch = 0.0f;  // degrees per count the warp used (signed, see camera.h)
     char sens_source[96] = "";
     // Own presentation.
     bool overlay_mode = false;
+    bool rtss_fallback = false;  // using game frames without changing the saved presentation setting
     bool overlay_shown = false;
     char overlay[256] = "";         // the presenter's state
     char queue[256] = "";           // the presenter's GPU queue (priority, NVIDIA hints)
     float game_fps = 0.0f, picture_fps = 0.0f, presented_fps = 0.0f;
+    float refresh_hz = 0.0f;        // estimated compositor clock, independent of the manual submission rate
+    float composed_fps = -1.0f, skipped_fps = 0.0f;
     float shown_fps = 0.0f;         // distinct pictures the presenter moved on to per second
-    TurnStats turns;  // last active second, direct DLSS
-    int turn_source = 0;            // last warp: 1 mouse, 2 game camera, 3 both
+    TurnStats turns;  // last active second of measured turns
+    int turn_source = 0;            // last warp: 1 mouse, 2 game camera, 3 both, 4 DLSS background motion
     bool movement_warped = false;   // ...and moves it with the camera's position (else it turns around the pivot)
     float route_share[kRoutes] = {-1.0f};  // last active second by WarpRoute, -1 until measured
-    float late_share = 0.0f;        // share of the presenter's frames that came later than one refresh (last second)
+    float late_share = 0.0f;        // share of gaps exceeding 1.5 target intervals (last second)
     float show_delay_ms = 0.0f;     // input of a game frame to the presenter showing it (smoothed)
     float aim_delay_ms = 0.0f;      // how far back the presenter aims (the rest of the delay is taken back)
-    uint64_t presented = 0;         // frames the presenter showed
+    uint64_t presented = 0;         // successful submissions, including ones superseded before scanout
     // The presenter's GPU work over the last second: from submission until the GPU starts it (median, 90th
     // percentile) and how long it runs (median), in ms; frames queued ahead of the display.
     float gpu_wait_ms = 0.0f, gpu_wait_hi_ms = 0.0f, gpu_work_ms = 0.0f;
     int queued_frames = 1;
-    bool fg_on = false, fg_steady = false, fg_native_ui = false, fg_reported = false;
+    bool fg_on = false, fg_steady = false, fg_native_ui = false, fg_active = false;
+    FgStats fg_stats;  // last completed active interval, excluding pauses
     bool fg_paired_ui = false, fg_reused_ui = false, hud_guarded = false;
     uint32_t fg_size = 1;
 };
@@ -157,7 +179,11 @@ public:
 
     // From the NGX hook, right after a successful DLSS evaluation on a game render thread.
     void on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t bx, uint32_t by, uint32_t w, uint32_t h,
-                       bool inverted, int64_t camera_qpc = 0);
+                       bool inverted, int64_t camera_qpc = 0, const DlssMotion& motion = {});
+    // Borrowed inputs, valid only on the evaluating list. The index is the
+    // matched camera token or, for ambiguous views, the last present marker.
+    void on_fg_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* scene, ID3D12Resource* ui, bool alpha_only,
+                   uint32_t index, bool matched, ID3D12Resource* finished);
     // From the Streamline hook: the game's depth and HUD-less colour.
     void on_sl_tag(const SlTag& tag);
 

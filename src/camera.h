@@ -13,7 +13,9 @@ namespace r2w::camera {
 struct FrameCam {
     bool valid = false;
     bool has_index = false;
-    bool ngx = false;      // direct DLSS matrices, timed at evaluation rather than input
+    bool ngx = false;      // timed at a DLSS evaluation rather than a Streamline input
+    bool ue4 = false;      // UE4 view uniforms paired to this evaluation
+    bool reset = false;    // the game invalidated temporal history
     uint32_t index = 0;    // Streamline frame index (frame token)
     uint64_t present = 0;  // the add-on's present count when the constants arrived
     int64_t qpc = 0;
@@ -38,10 +40,13 @@ struct FrameCam {
 
 // Hook side (a game thread).
 void on_constants(const FrameCam& c);
+// Discard a retired view source without disturbing a native camera that
+// has taken over since the last UE4 evaluation.
+void release_ue4();
 
 // Use a frame-generation evaluation only when its transform identifies one
 // recent Streamline camera. The present marker must still name that camera.
-bool note_batch(const float clip_to_prev[16], uint32_t picture, uint32_t generated, int64_t now);
+bool note_batch(const float clip_to_prev[16], uint32_t picture, uint32_t generated, int64_t now, uint32_t* index = nullptr);
 uint32_t batch_size(uint32_t index, int64_t now);
 void clear_batches();
 
@@ -108,9 +113,11 @@ struct Motion {
     float local_orbit = 0;           // radius fitted to this interval while the median warms up
     float move[3] = {};              // how far the eye moved: along the frame camera's right, the world's up, its forward
     int64_t known = 0;               // up to this moment it comes from the game's cameras (after it: continued)
-    float phase = 1.0f;              // fraction of the source interval, frozen at the prediction limit
+    float phase = 1.0f;              // fraction of the source interval, frozen at the prediction limit (before the
+                                     // frame's camera: the fraction of the interval back to the previous camera)
     bool sampled = false;            // exact sample or interpolation within one continuous shot
     bool steady = false;             // two consecutive angular velocities agree
+    float travel_phase = 0.0f;       // independent, verified part of this interval's translation
 };
 
 // The game's camera at time `qpc` (on the frames' input-time scale) relative to `base`: interpolated between the
@@ -123,6 +130,10 @@ struct MotionOptions {
     bool fit_local = false;
     bool depth_pivot = false;
     bool smooth_picture = false;
+    bool smooth_travel = false;      // paired UE4 depth and protected subject, own presentation only
+    // A target on one continuous timeline (UE4 own presentation) can come before a direct frame's camera:
+    // between the previous camera of the same shot and this one, never further back.
+    bool before_picture = false;
 };
 bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, MotionOptions options = {});
 

@@ -26,6 +26,7 @@ void each(Settings& s, F&& f) {
     f("PresentLowLatencyQueue", s.present_low_latency_queue);
     f("PresentQueuedFrames", s.present_queued_frames);
     f("FollowGameCamera", s.follow_game_camera);
+    f("UE4Camera", s.ue4_camera);
     f("WarpMovement", s.warp_movement);
     f("WarpMovementThirdPerson", s.warp_movement_third_person);
     f("ProtectCharacter", s.protect_character);

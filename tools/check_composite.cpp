@@ -2,8 +2,10 @@
 // No game, ReShade runtime, hooks or NGX feature are started.
 #include "../src/warp.cpp"
 #include "../src/camera_input.h"
+#include "../src/ue4_view.h"
 #include <DirectXPackedVector.h>
 #include <d3d12sdklayers.h>
+#include <thread>
 
 namespace r2w {
 HMODULE self_module() { return GetModuleHandleW(nullptr); }
@@ -17,6 +19,209 @@ void logf(Log, const char* fmt, ...) {
 }  // namespace r2w
 
 #define REQUIRE(x) do { if (!(x)) { std::fprintf(stderr, "Composite test failed at line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+// A game supplying DLSS SR inputs but no Streamline tags, view matrices or
+// camera positions. Verify the real grid copy and character pixels on the GPU.
+static int check_relative_depth(ID3D12CommandQueue* queue) {
+    using namespace r2w;
+    using namespace DirectX;
+    constexpr UINT w = 256, h = 160, row = 4 * w, stride = h * row;
+    constexpr auto dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    REQUIRE(ensure_frame(w, h, format) && ensure_sets() && ensure_inband_textures());
+    auto back = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, dest, L"Picture");
+    auto depth = make_texture(w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, dest, L"Depth");
+    auto mv = make_texture(2 * w, 2 * h, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_NONE, dest, L"Motion");
+    auto upload = make_buffer(6 * stride, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                              D3D12_RESOURCE_STATE_GENERIC_READ, L"Relative depth input");
+    auto mask = make_buffer(w * h, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, dest, L"Mask");
+    REQUIRE(back && depth && mv && upload && mask);
+    g_settings = Settings{};
+    g_settings.hud_enable = false;
+    g_game_fps = 60;
+    g_overlay_mode = true;
+    g_fg = {};
+    constexpr float pivot = 3.5f;
+    float peak = 0;
+    int repeats = 0;
+    const auto yaw = [](int i) { return i == 4 ? -0.014f : i == 5 ? 0.0f : 0.014f; };
+    const auto pitch = [](int i) { return i == 5 ? 0.0f : -0.003f; };
+    for (int i = 0; i <= 12; ++i) {
+        g_overlay_mode = i != 6;
+        g_settings.present_mode = int(g_overlay_mode);
+        g_presents = i;
+        Prep p{};
+        p.w = w;
+        p.h = h;
+        p.frame = i;
+        p.bb = back.Get();
+        WarpStatus st{};
+        REQUIRE(begin_frame(p, st));
+        auto* list = p.L;
+        // Upload the next evaluation. Reverse direction, stop, try in-game
+        // rendering, reset history, then use non-inverted depth.
+        const int next = i + 1;
+        const UINT scale = next >= 8 ? 2 : 1;
+        const UINT mw = scale * w, mh = scale * h;
+        void* ptr = nullptr;
+        REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &ptr)));
+        auto* data = static_cast<float*>(ptr);
+        auto* vectors = reinterpret_cast<PackedVector::XMHALF2*>(data + 2 * w * h);
+        for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+            const UINT k = y * w + x;
+            const bool body = y >= 61 && y < 140 && (scale == 1 ? (x >= 107 && x < 148) : (x >= 91 && x < 104));
+            const float z = body ? pivot : 25.0f;
+            data[k] = 0;
+            data[w * h + k] = next < 8 ? 0.1f / z : 1 - 0.1f / z;
+        }
+        for (UINT y = 0; y < mh; ++y) for (UINT x = 0; x < mw; ++x) {
+            const UINT k = y * mw + x;
+            const float z = data[w * h + (y / scale) * w + x / scale];
+            const bool body = (next < 8 ? z : 1 - z) > 0.02f;
+            const float a = (2.0f * x - mw) / mw, b = (mh - 2.0f * y) / mw, r = 1 - pivot / 25.0f;
+            const float dx = (r + a * a) * yaw(next) + a * b * pitch(next);
+            const float dy = a * b * yaw(next) + (r + b * b) * pitch(next);
+            // Unrelated foreground motion and a moving object on the left.
+            vectors[k] = body || x < 30 * scale ? PackedVector::XMHALF2(9.0f, 9.0f)
+                                                 : PackedVector::XMHALF2(-0.25f * mw * dx, 0.25f * mw * dy);
+        }
+        upload->Unmap(0, nullptr);
+        const auto fill = [&](ID3D12Resource* r, UINT offset, D3D12_RESOURCE_STATES state) {
+            D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+            from.pResource = upload.Get();
+            from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            from.PlacedFootprint.Offset = offset;
+            if (r == mv.Get()) from.PlacedFootprint.Footprint = {r->GetDesc().Format, mw, mh, 1, 4 * mw};
+            else from.PlacedFootprint.Footprint = {r->GetDesc().Format, w, h, 1, row};
+            to.pResource = r;
+            list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            barrier(list, r, dest, state);
+        };
+        fill(back.Get(), 0, D3D12_RESOURCE_STATE_PRESENT);
+        Set& out = g_frame.sets[0];
+        auto* subject = g_overlay_mode ? out.mask.Get() : g_frame.mask.Get();
+        if (g_overlay_mode) record_common(p, out.ui.Get(), subject, out.depth.Get(), dest);
+        else record_common(p, g_frame.ui.Get(), subject, g_frame.depth.Get(), dest);
+        record_motion_samples(p, out);
+        auto c = make_cam(p, st);
+        REQUIRE(!c.direct && !c.base.ok && !st.camera_match);
+        REQUIRE(c.relative_depth == (i > 0 && i != 11) && st.relative_depth == c.relative_depth);
+        const bool locked = (i >= 3 && i <= 6) || i == 10 || i == 12;
+        REQUIRE(p.character_mask == locked && c.depth_pivot == locked);
+        if (locked) {
+            REQUIRE(std::fabs(c.orbit - pivot) < 0.001f);
+            barrier(list, subject, kAllSrv, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+            from.pResource = subject;
+            to.pResource = mask.Get();
+            to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            to.PlacedFootprint.Footprint = {kMaskFormat, w, h, 1, w};
+            list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            barrier(list, subject, D3D12_RESOURCE_STATE_COPY_SOURCE, kAllSrv);
+        }
+        fill(depth.Get(), stride, kAllSrv);
+        fill(mv.Get(), 2 * stride, kAllSrv);
+        g_presents = next;
+        DlssMotion input{mv.Get(), 0, 0, mw, mh, -2.0f, -2.0f, next == 7};
+        if (next == 11) {
+            // Do not guess the size of a partial or cropped input.
+            g_warp.on_dlss_depth(list, depth.Get(), 1, 0, 0, 0, next < 8, 0, input);
+            g_warp.on_dlss_depth(list, depth.Get(), 0, 0, w, 0, next < 8, 0, input);
+        } else {
+            const bool full_texture = next == 4;
+            g_warp.on_dlss_depth(list, depth.Get(), 0, 0, full_texture ? 0 : w, full_texture ? 0 : h, next < 8, 0, input);
+        }
+        barrier(list, depth.Get(), kAllSrv, dest);
+        barrier(list, mv.Get(), kAllSrv, dest);
+        REQUIRE(SUCCEEDED(list->Close()));
+        ID3D12CommandList* lists[] = {p.slot->exec};
+        queue->ExecuteCommandLists(1, lists);
+        p.slot->fence_value = ++g_dev.fence_next;
+        REQUIRE(SUCCEEDED(queue->Signal(g_dev.fence.Get(), p.slot->fence_value)));
+        wait_idle();
+        REQUIRE(g_dev.fence->GetCompletedValue() == p.slot->fence_value);
+        if (i == 0) continue;
+        c.first_shown = qpc_now();
+        REQUIRE(c.hold_picture == (i == 1 || i == 7 || i == 8 || i == 11));
+        REQUIRE(out.has_flow == (g_overlay_mode && !c.hold_picture));
+        if (c.hold_picture) {
+            REQUIRE(!presenter_view(c.first_shown + c.picture_period, c).yaw);
+            REQUIRE(!game_view(c.first_shown, c, {}, 1000, 0).yaw);
+        }
+        if (!locked) continue;
+        REQUIRE(SUCCEEDED(mask->Map(0, nullptr, &ptr)));
+        const auto* pixels = static_cast<const uint8_t*>(ptr);
+        REQUIRE(pixels[92 * w + (i >= 8 ? 97 : 123)] && !pixels[92 * w + 87] && !pixels[20 * w + 128]);
+        mask->Unmap(0, nullptr);
+        if (!g_overlay_mode) {
+            c.yaw_per_count = 0.001f;
+            const auto v = game_view(c.first_shown, c, {}, c.ref_x + 8, c.ref_y);
+            REQUIRE(v.valid && v.yaw > 0 && v.eye[0] < 0);
+            continue;
+        }
+        GroupRefresh repeat{};
+        repeat.end = read_background(out.flow_readback.Get(), c);
+        REQUIRE(repeat.end.valid && std::fabs(repeat.end.yaw - yaw(i)) < 0.0001f);
+        REQUIRE(std::fabs(repeat.end.pitch - pitch(i)) < 0.0001f);
+        for (const int n : {4, 6, 8}) for (int j = 0; j <= n + 1; ++j) {
+            const auto v = presenter_view(c.first_shown + c.picture_period * j / n, c, &repeat);
+            const float fraction = std::min(1.0f, float(j) / n);
+            REQUIRE(v.valid && std::fabs(v.yaw - fraction * yaw(i)) < 0.0001f);
+            REQUIRE(std::fabs(v.pitch - fraction * pitch(i)) < 0.0001f);
+            const auto pair = view_cameras(c, v);
+            const auto point = XMVectorScale(view_forward(c, 0, 0), pivot);
+            const auto pos = XMVector3TransformCoord(point, pair.target * pair.proj);
+            const float error = std::hypot(1280 * XMVectorGetX(pos), 800 * XMVectorGetY(pos));
+            REQUIRE(std::isfinite(error) && error < 0.01f);
+            peak = std::max(peak, error);
+            ++repeats;
+        }
+    }
+    CamParams fallback{};
+    fallback.relative_depth = true;
+    FlowSample grid[kFlowRows * kFlowCols]{};
+    REQUIRE(!background_turn(fallback, grid, true).valid);
+    for (UINT j = 0; j < kFlowRows; ++j) for (UINT i = 0; i < kFlowCols; ++i)
+        grid[j * kFlowCols + i] = {0, i < kFlowCols / 2 ? 0.f : NAN, 0.01f};
+    REQUIRE(!background_turn(fallback, grid, true).valid);
+    for (UINT i = 0; i < kFlowRows * kFlowCols; ++i) grid[i] = {i % 2 ? 0.02f : -0.02f, 0, 0.01f};
+    REQUIRE(!background_turn(fallback, grid, true).valid);
+    Prep check{};
+    check.frame = g_presents.load();
+    check.w = w;
+    check.h = h;
+    REQUIRE(depth_copy_for(check) == g_depth_latest);
+    auto& e = g_depth[g_depth_latest];
+    const int64_t stamp = e.eval_qpc;
+    e.eval_qpc = qpc_now() + qpc_freq();
+    REQUIRE(depth_copy_for(check) < 0);
+    e.eval_qpc = qpc_now() - qpc_freq();
+    REQUIRE(depth_copy_for(check) < 0);
+    e.eval_qpc = stamp;
+    check.depth_tex = e.tex;
+    check.cam_match = 2;
+    prepare_relative_depth(check, g_frame, e);
+    REQUIRE(!check.relative_depth);
+    check.cam_match = 0;
+    g_fg.on = true;
+    prepare_relative_depth(check, g_frame, e);
+    REQUIRE(!check.relative_depth);
+    g_fg = {};
+    ++check.frame;
+    REQUIRE(depth_copy_for(check) < 0);
+    prepare_relative_depth(check, g_frame, e);
+    REQUIRE(!check.relative_depth);
+    g_settings = Settings{};
+    g_overlay_mode = false;
+    g_game_fps = 0;
+    g_presents = 0;
+    g_turn_source = 0;
+    for (auto& slot : g_dev.slots) slot.probe_qpc = 0;
+    for (auto& entry : g_depth) entry = {};
+    g_depth_latest = -1;
+    std::printf("Relative DLSS OK: %d views at 240/360/480, peak pivot error %.5f px, GPU mask, shoulder, low/high-res motion, reversal, stop, gap, reset, both depth directions and modes\n", repeats, peak);
+    return 0;
+}
 
 // Sideways camera motion, an off-centre foreground, a floor crossing the pivot distance, and a static post.
 // A second piece moves with the camera against a wall at the same depth: only its vectors distinguish it.
@@ -740,7 +945,8 @@ static int check_dynamic_groups() {
         const uint32_t size = 2 + frame % 5;
         float matrix[16]{};
         for (int k = 0; k < 16; ++k) matrix[k] = f.clip_to_prev[frame % 2 ? (k % 4) * 4 + k / 4 : k];
-        REQUIRE(note_batch(matrix, 1, size - 1, now));
+        uint32_t matched_index = 0;
+        REQUIRE(note_batch(matrix, 1, size - 1, now, &matched_index) && matched_index == f.index);
         REQUIRE(batch_size(f.index, now) == size && batch_size(f.index + 1, now) == 0);
         if (frame > 1) {
             g_fg.prev_ok = g_fg.current_ok;
@@ -804,6 +1010,321 @@ static int check_dynamic_groups() {
     REQUIRE(!batch_size(f.index, now));
     g_fg = {};
     std::printf("Dynamic MFG OK: %d pictures in both modes, matrix layouts, lookahead, ambiguity, expiry, reset and conflicts\n", pictures);
+    return 0;
+}
+
+// A separate game queue records a depth copy but does not submit it until the
+// first attempt to read it. Then the game laps the ring during a 6x group.
+static int check_fg_depth_queues(ID3D12CommandQueue* present) {
+    using namespace r2w;
+    constexpr UINT w = 256, h = 128, stride = w * h * 4, token = 60123;
+    constexpr auto dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    constexpr auto format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    REQUIRE(ensure_frame(w, h, format) && ensure_inband_textures() && ensure_sets());
+    ComPtr<ID3D12CommandQueue> game;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    D3D12_COMMAND_QUEUE_DESC q{};
+    auto* dev = g_dev.native;
+    REQUIRE(SUCCEEDED(dev->CreateCommandQueue(&q, IID_PPV_ARGS(&game))));
+    REQUIRE(SUCCEEDED(dev->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&allocator))));
+    REQUIRE(SUCCEEDED(dev->CreateCommandList(0, q.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))));
+    REQUIRE(SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+    // A signalled event alone cannot release a slot. A new present queue
+    // cannot signal a higher value until the old queue has retired.
+    SetEvent(g_dev.fence_event);
+    REQUIRE(!wait_fence(fence.Get(), g_dev.fence_event, 1, 0));
+    REQUIRE(SUCCEEDED(fence->Signal(1)));
+    WarpStatus st{};
+    REQUIRE(wait_idle());
+    g_dev.fence_queue = game.Get();
+    ++g_dev.fence_next;
+    REQUIRE(!present_queue_ready(present, st) && present_queue_ready(game.Get(), st));
+    REQUIRE(SUCCEEDED(game->Signal(g_dev.fence.Get(), g_dev.fence_next)));
+    REQUIRE(wait_idle() && present_queue_ready(present, st));
+    g_dev.fence_queue = nullptr;
+    // Exercise the stop path without removing the test device.
+    g_dev.removed = true;
+    REQUIRE(!present_queue_ready(present, st));
+    g_dev.removed = false;
+    REQUIRE(present_queue_ready(present, st));
+    if (!(g_dev.depth_marker_support & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT)) {
+        REQUIRE(SUCCEEDED(list->Close()));
+        std::puts("GPU depth marker unavailable, skipping two-queue test");
+        return 0;
+    }
+    auto back = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PRESENT, L"FG picture");
+    auto depth = make_texture(w, h, DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, dest, L"FG depth");
+    auto upload = make_buffer(2 * stride, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                              D3D12_RESOURCE_STATE_GENERIC_READ, L"FG depth data");
+    auto read = make_buffer(stride + w * h, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, dest, L"FG result");
+    REQUIRE(back && depth && upload && read);
+    auto desc = depth->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+    dev->GetCopyableFootprints(&desc, 0, 1, 0, &layout, nullptr, nullptr, nullptr);
+    REQUIRE(layout.Footprint.RowPitch == w * 4);
+    void* ptr = nullptr;
+    REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &ptr)));
+    auto* data = static_cast<float*>(ptr);
+    for (UINT i = 0; i < w * h; ++i) {
+        const UINT x = i % w, y = i / w;
+        data[i] = 0.1f / (x >= 96 && x < 160 && y >= 40 && y < 100 ? 3.5f : 14.f);
+        data[i + w * h] = 0.1f / 28.f;
+    }
+    upload->Unmap(0, nullptr);
+    g_settings = Settings{};
+    g_settings.hud_enable = false;
+    g_settings.pivot_mode = 2;
+    g_settings.pivot_distance = 3.5f;
+    g_fg = {};
+    g_fg.on = g_fg.by_index = true;
+    g_fg.index = token;
+    g_fg.cadence.size = 6;
+    g_sl_depth_qpc = g_snapshot_depth_qpc = 0;
+    camera::FrameCam cam{};
+    cam.has_index = cam.valid = cam.depth_ok = cam.orientation_ok = cam.position_ok = true;
+    cam.index = token;
+    cam.qpc = qpc_now();
+    cam.vfov = 0.81f;
+    cam.aspect = float(w) / h;
+    cam.near_dist = cam.lin_b = 0.1f;
+    cam.fwd[2] = cam.right[0] = cam.up[1] = 1.f;
+    camera::on_constants(cam);
+    auto produce = [&](UINT i) -> int {
+        if (i) {
+            REQUIRE(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)));
+            barrier(list.Get(), depth.Get(), kNpsr, dest);
+        }
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.pResource = upload.Get();
+        from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        from.PlacedFootprint = layout;
+        from.PlacedFootprint.Offset = i ? stride : 0;
+        to.pResource = depth.Get();
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        barrier(list.Get(), depth.Get(), dest, kNpsr);
+        g_warp.on_dlss_depth(list.Get(), depth.Get(), 0, 0, w, h, true, 0);
+        REQUIRE(g_depth_latest >= 0);
+        auto& e = g_depth[g_depth_latest];
+        e.has_after = true;
+        e.after_present = token - 1 + i;
+        REQUIRE(e.ticket && !depth_written(g_depth_latest));
+        REQUIRE(SUCCEEDED(list->Close()));
+        return 0;
+    };
+    auto submit = [&](UINT i) -> int {
+        ID3D12CommandList* lists[] = {list.Get()};
+        game->ExecuteCommandLists(1, lists);
+        REQUIRE(SUCCEEDED(game->Signal(fence.Get(), 2 + i)));
+        REQUIRE(wait_fence(fence.Get(), g_dev.fence_event, 2 + i, 2000));
+        REQUIRE(depth_written(g_depth_latest));
+        return 0;
+    };
+    REQUIRE(produce(0) == 0);
+    const int original = g_depth_latest;
+    Prep pending{};
+    pending.bb = back.Get();
+    pending.w = w;
+    pending.h = h;
+    REQUIRE(begin_frame(pending, st));
+    REQUIRE(!pending.depth_tex && !pending.depth_match && !pending.fg_depth_cached && g_fg.depth.pending == 1);
+    REQUIRE(SUCCEEDED(pending.L->Close()));
+    REQUIRE(submit(0) == 0);
+    auto& f = g_frame;
+    for (UINT i = 0; i < 12; ++i) {
+        if (i && i < 6) REQUIRE(produce(i) == 0 && submit(i) == 0);
+        if (i == 6) {
+            REQUIRE(g_fg.depth.cached == 5 && g_fg.depth.frames == 1 && g_depth[original].after_present >= token);
+            // The new group's depth (entirely background) is on a different
+            // queue. Three generated pictures arrive before it is submitted.
+            for (auto& e : g_depth) e.has_after = false;
+            REQUIRE(produce(6) == 0);
+            g_depth[g_depth_latest].after_present = token;
+            g_fg.index = ++cam.index;
+            cam.qpc = qpc_now();
+            f.depth_camera.input_qpc = cam.qpc - qpc_freq() / 32;
+            camera::on_constants(cam);
+        }
+        if (i == 9) REQUIRE(submit(6) == 0);
+        g_fg.cadence.place = i % 6;
+        // This test serializes two queues and reads back pixels after every
+        // picture. Model a 240 Hz group independently of debug-layer latency.
+        const auto eval = qpc_now() - (i % 6 + 1) * qpc_freq() / 240;
+        if (!i) g_depth[original].eval_qpc = eval;
+        else f.depth_eval = eval;
+        if (i >= 6) g_depth[g_depth_latest].eval_qpc = eval;
+        Prep p{};
+        p.frame = 600 + i;
+        p.bb = back.Get();
+        p.w = w;
+        p.h = h;
+        REQUIRE(begin_frame(p, st));
+        const bool bridge = i >= 6 && i < 9;
+        if (p.cam_match != 2 || p.depth_match != (bridge ? 1 : 2))
+            std::fprintf(stderr, "FG picture %u: camera %d, depth %d, cached %d, age %.2f ms\n",
+                         i, p.cam_match, p.depth_match, int(f.depth_ok), ms_since(f.depth_eval));
+        REQUIRE(p.cam_match == 2 && p.depth_match == (bridge ? 1 : 2) && p.fg_depth_bridge == bridge);
+        REQUIRE(p.fg_depth_cached == (i != 0 && i != 9) && bool(p.depth_tex) == !p.fg_depth_cached);
+        if (i == 6) {
+            auto probe = p;
+            probe.depth_match = 0;
+            auto& e = g_depth[g_depth_latest];
+            REQUIRE(bridge_depth(f, probe, e));
+            probe.generated = false;
+            REQUIRE(!bridge_depth(f, probe, e));
+            probe.generated = true;
+            probe.cam.reset = true;
+            REQUIRE(!bridge_depth(f, probe, e));
+            probe.cam.reset = false;
+            probe.cam.fwd[2] = -1;
+            REQUIRE(!bridge_depth(f, probe, e));
+            probe.cam = p.cam;
+            probe.cam.vfov += 0.2f;
+            REQUIRE(!bridge_depth(f, probe, e));
+            probe.cam = p.cam;
+            ++probe.present_index;
+            ++probe.cam.index;
+            REQUIRE(!bridge_depth(f, probe, e));
+        }
+        if (!i) {
+            REQUIRE(g_depth[original].read_until == g_dev.fence_next + 1);
+            g_depth_next = original;
+            REQUIRE(free_depth_slot(g_dev.fence_next) != original);
+        }
+        auto* z = i % 2 ? f.sets[0].depth.Get() : f.depth.Get();
+        auto* mask = i % 2 ? f.sets[0].mask.Get() : f.mask.Get();
+        record_common(p, f.ui.Get(), mask, z, D3D12_RESOURCE_STATE_PRESENT);
+        REQUIRE(p.depth_source == DepthSource::dlss && p.character_mask && f.depth_ok && f.character_ok);
+        if (bridge) {
+            REQUIRE(f.depth_index == token && f.depth_eval == eval && !make_cam(p, st).missing_subject_depth);
+        } else REQUIRE(f.depth_index == g_fg.index);
+        auto copy = [&](ID3D12Resource* src, D3D12_RESOURCE_STATES state, UINT offset, UINT pitch) {
+            D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+            from.pResource = src;
+            to.pResource = read.Get();
+            to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            to.PlacedFootprint.Offset = offset;
+            to.PlacedFootprint.Footprint = {src->GetDesc().Format, w, h, 1, pitch};
+            barrier(p.L, src, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            p.L->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            barrier(p.L, src, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+        };
+        copy(z, kNpsr, 0, w * 4);
+        copy(mask, kAllSrv, stride, w);
+        REQUIRE(SUCCEEDED(p.L->Close()));
+        ID3D12CommandList* lists[] = {p.slot->exec};
+        present->ExecuteCommandLists(1, lists);
+        REQUIRE(signal_present(present, st));
+        p.slot->fence_value = g_dev.fence_next;
+        REQUIRE(wait_idle() && SUCCEEDED(read->Map(0, nullptr, &ptr)));
+        const auto* values = static_cast<const float*>(ptr);
+        const auto* pixels = static_cast<const uint8_t*>(ptr) + stride;
+        for (UINT j : {64 * w + 128, 64 * w + 32}) {
+            const bool body = i < 9 && j % w == 128;
+            REQUIRE((pixels[j] != 0) == body);
+            const float expected = (1.f - p.near_o / (body ? 3.5f : i < 9 ? 14.f : 28.f)) * p.far_o / (p.far_o - p.near_o);
+            REQUIRE(std::fabs(values[j] - expected) < 1e-5f);
+        }
+        read->Unmap(0, nullptr);
+    }
+    REQUIRE(g_fg.depth.bridged == 3 && g_fg.depth.frames == 2 && g_fg.depth.cached == 7);
+    f.depth_eval = qpc_now() - qpc_freq() / 5;
+    g_depth[g_depth_latest].eval_qpc = f.depth_eval;
+    Prep expired{};
+    expired.w = w;
+    expired.h = h;
+    expired.bb = back.Get();
+    REQUIRE(begin_frame(expired, st) && !expired.depth_tex && !expired.fg_depth_cached && !f.character_ok);
+    REQUIRE(SUCCEEDED(expired.L->Close()));
+    for (auto& e : g_depth) e.read_until = g_dev.fence_next + 1;
+    REQUIRE(free_depth_slot(g_dev.fence_next) == -1 && free_depth_slot(UINT64_MAX) == -1);
+    for (auto& e : g_depth) e = {};
+    g_depth_latest = -1;
+    g_depth_next = 0;
+    g_fg = {};
+    g_settings = Settings{};
+    f.depth_ok = f.character_ok = false;
+    std::puts("FG depth queues OK: 12/12 depth and mask samples, 3 pending bridged, exact recovery, cut/reset/gap, busy ring and device loss");
+    return 0;
+}
+
+// 6x frame generation with a Streamline camera and DLSS depth (no depth tag): every picture of group N keeps the
+// depth evaluated between the PRESENT_START markers of N-1 and N, also after frame N+1's evaluation arrives halfway
+// through the group. Without that pairing a picture had depth only within two presents of the newest evaluation.
+static int check_fg_depth_pairing() {
+    using namespace r2w;
+    const int64_t ms = qpc_freq() / 1000;
+    const int64_t base = qpc_now() - 60 * ms;
+    constexpr uint32_t N = 5000;
+    g_fg = {};
+    g_fg.on = true;
+    for (auto& e : g_depth) e = {};
+    const auto evaluation = [&](int k, uint64_t frame, uint32_t after, int64_t at, uint32_t w = 1280) {
+        auto& e = g_depth[k];
+        e.frame = frame;
+        e.after_present = after;
+        e.has_after = true;
+        e.eval_qpc = base + at * ms;
+        e.w = w;
+        e.h = w * 5 / 8;
+        g_depth_latest = k;
+    };
+    evaluation(0, 688, N - 2, 0);   // frame N-1
+    evaluation(1, 694, N - 1, 26);  // frame N, during group N-1's pictures
+    const auto picture = [&](uint64_t frame) {
+        Prep p{};
+        p.frame = frame;
+        p.by_index = true;
+        p.present_index = N;
+        p.cam_match = 2;
+        return p;
+    };
+    int kept = 0, before = 0;
+    for (int i = 0; i < 6; ++i) {
+        if (i == 3) evaluation(2, 703, N, 40);  // frame N+1, while group N is still on screen
+        const Prep p = picture(700 + i);
+        bool paired = false;
+        REQUIRE(depth_copy_for(p, &paired) == 1 && paired && depth_current(p, g_depth[1], paired));
+        // What the two-present rule allowed: never this group's own depth, and the next frame's for 3 pictures.
+        if (depth_current(p, g_depth[g_depth_latest], false)) {
+            REQUIRE(g_depth_latest == 2);
+            ++before;
+        }
+        REQUIRE(!depth_current(p, g_depth[1], false));
+        ++kept;
+    }
+    REQUIRE(before == 3);
+    // A game recording ahead: the next frame evaluated before this one is presented. The first after the present.
+    evaluation(2, 699, N - 1, 45);
+    bool paired = false;
+    REQUIRE(depth_copy_for(picture(703), &paired) == 1 && paired);
+    // A second, smaller view after the same present: the main view.
+    evaluation(2, 695, N - 1, 20, 640);
+    REQUIRE(depth_copy_for(picture(703), &paired) == 1 && paired);
+    // With a group ID, never fall back to a different game frame.
+    evaluation(2, 703, N, 40);
+    g_depth[1].eval_qpc = qpc_now() - 101 * ms;
+    REQUIRE(depth_copy_for(picture(705), &paired) < 0 && !paired);
+    REQUIRE(!depth_current(picture(706), g_depth[2], paired));
+    g_depth[1].eval_qpc = base + 26 * ms;
+    g_depth[1].has_after = false;
+    REQUIRE(depth_copy_for(picture(700), &paired) < 0 && !paired);
+    g_depth[1].has_after = true;
+    Prep other = picture(700);
+    other.present_index = N + 2;
+    REQUIRE(depth_copy_for(other, &paired) < 0 && !paired);
+    // No frame generation, or no present marker: the newest evaluation.
+    other = picture(700);
+    other.by_index = false;
+    REQUIRE(depth_copy_for(other, &paired) == 2 && !paired);
+    g_fg.on = false;
+    REQUIRE(depth_copy_for(picture(700), &paired) == 2 && !paired);
+    g_fg = {};
+    for (auto& e : g_depth) e = {};
+    g_depth_latest = -1;
+    std::printf("FG depth pairing OK: %d/6 pictures of a 6x group keep their frame's depth (the two-present rule gave %d the next frame's), lookahead, second view, expiry and fallbacks\n",
+                kept, before);
     return 0;
 }
 
@@ -1597,6 +2118,129 @@ static int check_edges(ID3D12CommandQueue* queue) {
     return 0;
 }
 
+// A one-pixel stroke, its AA edge, a dim translucent bar, a coloured icon
+// and empty pixels. Compare both zero warp and a changed background in 10-bit SDR.
+static int check_ue4_hud(ID3D12CommandQueue* queue) {
+    using namespace r2w;
+    constexpr UINT w = 128, h = 32, pixels = w * h, stride = 4 * pixels;
+    constexpr auto format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    constexpr auto dest = D3D12_RESOURCE_STATE_COPY_DEST, rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    constexpr auto srv = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    REQUIRE(ensure_frame(w, h, format) && ensure_inband_textures() && ensure_blit_pso(format));
+    auto back = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, dest, L"UI test picture");
+    auto warped = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, dest, L"UI test scene");
+    auto image = make_texture(w, h, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, rt, L"UI test result");
+    auto upload = make_buffer(3 * stride, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                              D3D12_RESOURCE_STATE_GENERIC_READ, L"UI test upload");
+    auto readback = make_buffer(stride, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, dest, L"UI test readback");
+    REQUIRE(back && warped && image && upload && readback);
+    const auto rtv = rtv_at(0);
+    g_dev.dev->CreateRenderTargetView(image.Get(), nullptr, rtv);
+    g_settings = Settings{};
+    g_fg = {};
+    g_capture.sdr = true;
+    g_settings.use_depth = false;
+    const auto pack = [](UINT r, UINT g, UINT b) { return r | (g << 10) | (b << 20) | 0xc0000000u; };
+    const auto draw = [&](UINT x, UINT y, UINT bg) {
+        if (y < 8 || y >= 24) return bg;
+        if (x == 72) return pack(1023, 1023, 1023);
+        if (x == 88) return pack(1023, 256, 0);
+        // The gradient and the glyph are separate to exercise both endpoints.
+        const float a = x == 73 ? 0.5f : x >= 8 && x < 64 ? float(x) / 80.0f : 0.0f;
+        const auto mix = [&](UINT v) { return UINT((v & 1023u) * (1 - a) + (x == 73 ? 1023 * a : 0) + 0.5f); };
+        return pack(mix(bg), mix(bg >> 10), mix(bg >> 20));
+    };
+    int worst = 0;
+    for (int radius : {0, 1, 4}) for (bool moving : {false, true}) {
+        g_settings.hud_dilate = radius;
+        void* mapped = nullptr;
+        REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &mapped)));
+        auto* data = static_cast<uint32_t*>(mapped);
+        uint32_t expected[pixels];
+        for (UINT i = 0; i < pixels; ++i) {
+            const UINT x = i % w, y = i / w;
+            const UINT bg = pack(100 + x, 622 + y, 420 + x);
+            const UINT next = moving ? pack(721 + y, 178 + x, 610 - y) : bg;
+            data[i] = draw(x, y, bg);
+            data[i + pixels] = bg;
+            data[i + 2 * pixels] = next;
+            expected[i] = draw(x, y, next);
+        }
+        upload->Unmap(0, nullptr);
+        Prep p;
+        p.bb = back.Get();
+        p.w = w;
+        p.h = h;
+        p.frame = 90000 + radius * 2 + int(moving);
+        WarpStatus st;
+        REQUIRE(begin_frame(p, st));
+        p.cam.ue4 = p.cam.ngx = true;
+        p.cam.qpc = qpc_now();
+        p.cam.present = p.frame;
+        p.hudless = g_frame.hud[0].Get();
+        p.hud_source = HudSource::pattern_final;
+        auto* list = p.L;
+        D3D12_TEXTURE_COPY_LOCATION tex{}, buf{};
+        buf.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        buf.PlacedFootprint.Footprint = {format, w, h, 1, w * 4};
+        buf.pResource = upload.Get();
+        const auto fill = [&](ID3D12Resource* r, UINT offset, D3D12_RESOURCE_STATES state) {
+            tex.pResource = r;
+            buf.PlacedFootprint.Offset = offset;
+            list->CopyTextureRegion(&tex, 0, 0, 0, &buf, nullptr);
+            barrier(list, r, dest, state);
+        };
+        fill(p.bb, 0, D3D12_RESOURCE_STATE_PRESENT);
+        barrier(list, p.hudless, kNpsr, dest);
+        fill(p.hudless, stride, kNpsr);
+        fill(warped.Get(), 2 * stride, srv);
+        record_common(p, g_frame.ui.Get(), g_frame.mask.Get(), g_frame.depth.Get(), dest);
+        const auto c = make_cam(p, st);
+        REQUIRE(c.blend_ui && p.hud_used && p.slot->stats_pending);
+        write_matrix_view(p.slot->matrix_ptr, c, View{});
+        const UINT table = p.base + kBlitSrv;
+        write_srv(table, warped.Get(), format);
+        write_srv(table + 1, g_frame.ui.Get(), kWarpFormat);
+        write_srv(table + 2, nullptr, kMaskFormat);
+        list->SetGraphicsRootSignature(g_dev.gfx_rs.Get());
+        list->SetPipelineState(g_dev.pso_blit.Get());
+        list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        const D3D12_VIEWPORT vp{0, 0, float(w), float(h), 0, 1};
+        const D3D12_RECT sc{0, 0, LONG(w), LONG(h)};
+        list->RSSetViewports(1, &vp);
+        list->RSSetScissorRects(1, &sc);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        set_blit_params(list, 0, 0, w, h, p.slot->matrix.Get(), gpu_at(table), true, 0, false, false, c.blend_ui);
+        list->DrawInstanced(3, 1, 0, 0);
+        barrier(list, warped.Get(), srv, dest);
+        barrier(list, image.Get(), rt, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        tex.pResource = image.Get();
+        buf.pResource = readback.Get();
+        buf.PlacedFootprint.Offset = 0;
+        list->CopyTextureRegion(&buf, 0, 0, 0, &tex, nullptr);
+        barrier(list, image.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, rt);
+        REQUIRE(SUCCEEDED(list->Close()));
+        ID3D12CommandList* work[] = {p.slot->exec};
+        queue->ExecuteCommandLists(1, work);
+        p.slot->fence_value = ++g_dev.fence_next;
+        REQUIRE(SUCCEEDED(queue->Signal(g_dev.fence.Get(), p.slot->fence_value)));
+        wait_idle();
+        REQUIRE(SUCCEEDED(readback->Map(0, nullptr, &mapped)));
+        const auto* got = static_cast<const uint32_t*>(mapped);
+        for (UINT i = 0; i < pixels; ++i) for (int shift : {0, 10, 20}) {
+            const int error = int((got[i] >> shift) & 1023) - int((expected[i] >> shift) & 1023);
+            worst = std::max(worst, std::abs(error));
+        }
+        readback->Unmap(0, nullptr);
+        p.slot->stats_pending = false;
+    }
+    g_capture.sdr = false;
+    g_settings = Settings{};
+    std::printf("UE4 HUD layer: stationary and moving scenes, shadow, text, icon, 0/1/4 px border, max error %d/1023\n", worst);
+    REQUIRE(worst <= 2);
+    return 0;
+}
+
 // Functions for the far hook check, in a code section of their own (the rest of its page stays unused).
 // push rbp; push rbx; push rsi; push rdi; lea rax, [rcx + rdx]; pop rdi; pop rsi; pop rbx; pop rbp; ret
 #pragma section(".r2wfar", read, execute)
@@ -1707,6 +2351,67 @@ static int check_far_hooks() {
     release(blocks);
     std::printf("Far hooks OK: MinHook nearby, relay in unused code bytes (+0x%llX), relay in memory %llu MB away, refused relative start\n",
                 static_cast<unsigned long long>(cave - reinterpret_cast<uintptr_t>(exe)), static_cast<unsigned long long>(distance >> 20));
+    return 0;
+}
+
+// An overlay's hook on kernel32's CreateProcessW, as the Steam overlay installs one to load itself into child processes.
+static void* g_create_next = nullptr;
+static int g_create_calls = 0;
+static BOOL WINAPI create_detour(LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta, BOOL inherit,
+                                 DWORD flags, LPVOID env, LPCWSTR dir, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
+    ++g_create_calls;
+    return reinterpret_cast<decltype(&CreateProcessW)>(g_create_next)(app, cmd, pa, ta, inherit, flags, env, dir, si, pi);
+}
+
+// Runs cmd.exe /c exit 7 and returns its exit code (-1: it did not start or finish).
+static int run_exit_7(bool through_launch_process) {
+    wchar_t system[MAX_PATH];
+    const UINT n = GetSystemDirectoryW(system, MAX_PATH);
+    if (!n || n >= MAX_PATH) return -1;
+    const std::wstring folder = std::wstring(system) + L"\\", exe = folder + L"cmd.exe";
+    std::wstring cmd = L"\"" + exe + L"\" /c exit 7";
+    PROCESS_INFORMATION pi{};
+    if (through_launch_process) {
+        if (r2w::launch_process(exe, cmd, folder, pi) != ERROR_SUCCESS) return -1;
+    } else {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        if (!CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, folder.c_str(), &si, &pi))
+            return -1;
+    }
+    DWORD code = DWORD(-1);
+    if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0 || !GetExitCodeProcess(pi.hProcess, &code)) code = DWORD(-1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return int(code);
+}
+
+// The mouse helper starts through KernelBase, past a hook on kernel32's CreateProcessW, and that hook is named.
+static int check_helper_launch() {
+    using namespace r2w;
+    auto* kernel32_create = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateProcessW"));
+    auto* kernelbase_create = reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "CreateProcessW"));
+    REQUIRE(kernel32_create && kernelbase_create);
+    const std::string before = hook_owner(kernel32_create);
+    REQUIRE(before.empty() || _stricmp(before.c_str(), "KernelBase.dll") == 0);  // an import thunk on some builds
+    REQUIRE(hook_owner(kernelbase_create).empty());
+    REQUIRE(run_exit_7(true) == 7);
+
+    REQUIRE(hooks::init());
+    REQUIRE(hooks::hook_function(kernel32_create, reinterpret_cast<void*>(&create_detour), &g_create_next, "kernel32 CreateProcessW"));
+    REQUIRE(run_exit_7(false) == 7 && g_create_calls == 1);  // the hook sees ordinary launches
+    wchar_t self[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH);
+    REQUIRE(n && n < MAX_PATH);
+    const std::wstring path(self, n);
+    const std::string owner = hook_owner(kernel32_create), name = utf8(path.substr(path_folder(path).size()));
+    REQUIRE(_stricmp(owner.c_str(), name.c_str()) == 0);  // through MinHook's relay to the detour in this program
+    REQUIRE(hook_owner(kernelbase_create).empty());
+    REQUIRE(run_exit_7(true) == 7 && g_create_calls == 1);  // but not the helper's
+    hooks::shutdown();
+    REQUIRE(hook_owner(kernel32_create) == before);
+    REQUIRE(run_exit_7(false) == 7 && g_create_calls == 1);
+    std::printf("Helper launch OK: past a hook on kernel32's CreateProcessW (named %s), exit codes, unhooked again\n", owner.c_str());
     return 0;
 }
 
@@ -2038,10 +2743,809 @@ static int check_transient_hud(ID3D12CommandQueue* queue, bool paired = false) {
     return 0;
 }
 
+// No Streamline tags. The NGX list owns 10-bit colour and a typeless BGRA
+// UI, recycles both immediately, and executes independently of Present.
+// Model the game holding an outer add-on's lock as the presenter arrives.
+// Try the inner lock on the game thread instead of actually deadlocking on
+// failure. With no installed callback the API wrapper must serialize itself.
+static int probe_ngx_order() {
+    std::recursive_mutex outer;
+    bool available = false;
+    std::thread game([&] {
+        std::lock_guard<std::recursive_mutex> other(outer);
+        std::unique_lock<std::recursive_mutex> core(r2w::hooks::ngx_mutex(), std::try_to_lock);
+        available = core.owns_lock();
+    });
+    game.join();
+    std::lock_guard<std::recursive_mutex> other(outer);
+    std::lock_guard<std::recursive_mutex> core(r2w::hooks::ngx_mutex());
+    return int(available);
+}
+
+static int check_ngx_order() {
+    r2w::hooks::NgxApi api{};
+    api.create_feature = [](ID3D12GraphicsCommandList*, int, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**) {
+        return probe_ngx_order();
+    };
+    api.evaluate_feature = [](ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*) {
+        return probe_ngx_order();
+    };
+    for (int flags = 0; flags < 4; ++flags) {
+        api.create_hooked = (flags & 1) != 0;
+        api.evaluate_hooked = (flags & 2) != 0;
+        REQUIRE(api.create(nullptr, r2w::kLatewarpFeature, nullptr, nullptr) == int(api.create_hooked));
+        REQUIRE(api.evaluate(nullptr, nullptr, nullptr) == int(api.evaluate_hooked));
+    }
+    std::puts("NGX order OK: game and presenter, create/evaluate, all four callback and fallback combinations");
+    return 0;
+}
+
+static int check_fg_inputs(ID3D12CommandQueue* present) {
+    using namespace r2w;
+    // Alternate verified and inferred six-picture groups, then reopen after a pause.
+    FgWindow window;
+    fg::Cadence cadence{};
+    cadence.have_index = true;
+    const int64_t start = qpc_now();
+    for (int i = 0; i < 192; ++i) {
+        cadence.place = i % 6;
+        cadence.reported = (i / 6) % 2 == 0;
+        window.record(start + int64_t(i) * qpc_freq() / 191, cadence, i % 6 != 5, true, i % 6 < 3);
+    }
+    REQUIRE(window.last.pictures == 192 && window.last.hud == 192 && window.last.corrected == 160);
+    REQUIRE(window.last.bridged == 96 && window.last.groups == 32 && window.last.matched == 16);
+    window.record(start + 2 * qpc_freq(), cadence, true, false, false);
+    REQUIRE(!window.last.pictures && window.current.pictures == 1);
+    std::puts("FG status OK: 32 alternating groups at 6x, 192 pictures, pause and restart");
+    constexpr UINT w = 32, h = 16, pitch = 256, stride = pitch * h, token = 72000;
+    constexpr auto format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    constexpr auto dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    if (!(g_dev.depth_marker_support & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT)) return 0;
+    REQUIRE(ensure_frame(w, h, format) && ensure_sets() && ensure_inband_textures() && ensure_blit_pso(format));
+    auto scene = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, dest, L"FG input test scene");
+    auto ui = make_texture(w, h, DXGI_FORMAT_B8G8R8A8_TYPELESS, D3D12_RESOURCE_FLAG_NONE, dest, L"FG input test UI");
+    auto alpha = make_texture(w, h, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, dest, L"FG input test alpha");
+    auto back = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, dest, L"FG input test picture");
+    auto upload = make_buffer(6 * stride, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                              D3D12_RESOURCE_STATE_GENERIC_READ, L"FG input pixels");
+    auto read = make_buffer(4 * stride, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, dest, L"FG output pixels");
+    constexpr auto rt = D3D12_RESOURCE_STATE_RENDER_TARGET, ps = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    auto image = make_texture(w, h, format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, rt, L"FG final picture");
+    REQUIRE(scene && ui && alpha && back && upload && read && image);
+    const auto rtv = rtv_at(0);
+    g_dev.dev->CreateRenderTargetView(image.Get(), nullptr, rtv);
+    ComPtr<ID3D12CommandQueue> producer;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    D3D12_COMMAND_QUEUE_DESC q{};
+    auto* dev = g_dev.native;
+    REQUIRE(SUCCEEDED(dev->CreateCommandQueue(&q, IID_PPV_ARGS(&producer))));
+    REQUIRE(SUCCEEDED(dev->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&allocator))));
+    REQUIRE(SUCCEEDED(dev->CreateCommandList(0, q.Type, allocator.Get(), nullptr, IID_PPV_ARGS(&list))));
+    REQUIRE(SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+    g_settings = Settings{};
+    g_settings.use_depth = false;
+    g_settings.hud_dilate = 4;  // even the maximum must not expand the native alpha
+    g_settings.edge_blur = 0;
+    g_capture.sdr = true;
+    g_fg = {};
+    g_fg.on = g_fg.by_index = true;
+    g_fg.cadence.size = 6;
+    g_fg.index = token;
+    auto& f = g_frame;
+    void* ptr = nullptr;
+    REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &ptr)));
+    auto* bytes = static_cast<uint8_t*>(ptr);
+    std::memset(bytes, 0, 4 * stride);
+    std::fill_n(reinterpret_cast<UINT*>(bytes + 4 * stride), stride / 4, 0xfff00000u);
+    const auto blend = [](int ink, int a, UINT bg) { return (ink * 1023 + (255 - a) * int(bg) + 127) / 255; };
+    for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+        auto* line = reinterpret_cast<uint32_t*>(bytes + y * pitch);
+        line[x] = 0xc00ffc00u;  // green background behind text
+        line[stride / 4 + x] = x < 5 ? 0xff000000u : x == 5 ? 0xfdffff00u : x == 8 ? 0x08000000u :
+                                x == 9 ? 0x60000000u : x == 10 ? 0x80400000u : 0x00ffffffu;
+        const int a = line[stride / 4 + x] >> 24;
+        line[5 * stride / 4 + x] = 0xc0000000u | (blend(0, a, 1023) << 10) | blend(x == 10 ? 64 : 0, a, 0);
+        bytes[2 * stride + y * pitch + x] = x >= 26 ? 255 : x == 9 ? 96 : 0;
+    }
+    upload->Unmap(0, nullptr);
+    auto fill = [&](ID3D12GraphicsCommandList* L, ID3D12Resource* tex, UINT offset) {
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.pResource = upload.Get();
+        from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        from.PlacedFootprint.Offset = offset;
+        from.PlacedFootprint.Footprint = {tex->GetDesc().Format, w, h, 1, pitch};
+        to.pResource = tex;
+        L->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+    };
+    WarpStatus st;
+    int worst = 0, stationary = 0, shifted = 0, identity = 0;
+    for (UINT group = 0; group < 6; ++group) {
+        const bool only_alpha = group >= 3;
+        g_capture.sdr = group != 2;  // same texture format, SDR -> HDR -> SDR
+        g_overlay_mode = group != 0 && group != 5;
+        if (group) {
+            REQUIRE(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)));
+            ++g_fg.index;
+        }
+        auto* layer = only_alpha ? alpha.Get() : ui.Get();
+        if (group == 1) {
+            // The supplied RGB looks premultiplied but does not reproduce the
+            // finished frame. A dark strip and a red icon would turn green.
+            REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &ptr)));
+            for (UINT y = 0; y < h; ++y) {
+                auto* row = reinterpret_cast<UINT*>(static_cast<uint8_t*>(ptr) + stride + y * pitch);
+                row[8] = 0x08000800u;
+                row[9] = 0x60485b00u;
+                row[10] = 0x80707e74u;
+            }
+            upload->Unmap(0, nullptr);
+        }
+        fill(list.Get(), scene.Get(), 0);
+        fill(list.Get(), layer, (1 + UINT(only_alpha)) * stride);
+        fill(list.Get(), back.Get(), 5 * stride);
+        barrier(list.Get(), scene.Get(), dest, kNpsr);
+        barrier(list.Get(), layer, dest, kNpsr);
+        barrier(list.Get(), back.Get(), dest, kNpsr);
+        const auto recorded = g_fg_hud_copies.load();
+        // Missing, aliased and incompatible colour references are all safe
+        // alpha-only fallbacks, even after the paired slot has been reused.
+        auto* reference = group == 3 ? nullptr : group == 4 ? scene.Get() : group == 5 ? ui.Get() : back.Get();
+        g_warp.on_fg_hud(list.Get(), scene.Get(), layer, only_alpha, g_fg.index - UINT(only_alpha), !only_alpha, reference);
+        REQUIRE(g_fg_hud_copies.load() == recorded + 1);
+        const UINT slot = group % kFgHudSlots;
+        auto& entry = g_fg_hud[slot];
+        REQUIRE(entry.ticket && !copy_written(kDepthEntries + slot, entry.ticket));
+        barrier(list.Get(), scene.Get(), kNpsr, dest);
+        barrier(list.Get(), layer, kNpsr, dest);
+        barrier(list.Get(), back.Get(), kNpsr, dest);
+        fill(list.Get(), back.Get(), 3 * stride);
+        fill(list.Get(), scene.Get(), 3 * stride);
+        fill(list.Get(), layer, 3 * stride);
+        REQUIRE(SUCCEEDED(list->Close()));
+        Prep probe{};
+        probe.by_index = true;
+        probe.present_index = g_fg.index;
+        pick_fg_input(probe);
+        REQUIRE(!probe.sl_res && !probe.sl_ui.res);  // no speculative reads
+        ID3D12CommandList* commands[] = {list.Get()};
+        producer->ExecuteCommandLists(1, commands);
+        REQUIRE(SUCCEEDED(producer->Signal(fence.Get(), group + 1)));
+        REQUIRE(wait_fence(fence.Get(), g_dev.fence_event, group + 1, 2000));
+        REQUIRE(copy_written(kDepthEntries + slot, entry.ticket));
+        REQUIRE(!recent_fg_input(probe, qpc_now(), g_fg.index + 1, true));
+        REQUIRE(!recent_fg_input(probe, qpc_now() - qpc_freq(), g_fg.index, true));
+        REQUIRE(!recent_fg_input(probe, qpc_now(), g_fg.index - 2, true));
+        probe.cam.reset = true;
+        REQUIRE(!recent_fg_input(probe, qpc_now(), g_fg.index - 1, false));
+        entry.time = qpc_now();
+        for (UINT i = 0; i < 6; ++i) {
+            g_fg.cadence.place = i;
+            Prep p{};
+            p.frame = 100 + group * 6 + i;
+            p.w = w;
+            p.h = h;
+            p.bb = back.Get();
+            REQUIRE(begin_frame(p, st) && p.hud_source == HudSource::dlssg && p.hudless);
+            REQUIRE(bool(p.sl_ui.res) == (i == 0) && p.hud_match == (only_alpha ? 1 : 2));
+            if (!i) REQUIRE(entry.read_until > g_dev.fence->GetCompletedValue());
+            const UINT red = 160 + 100 * i;
+            REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &ptr)));
+            const auto opacity = [&](UINT x) {
+                if (only_alpha) return x >= 26 ? 255 : x == 9 ? 96 : 0;
+                return x < 5 ? 255 : x == 5 ? 253 : x == 8 ? 8 : x == 9 ? 96 : x == 10 ? 128 : 0;
+            };
+            for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+                const int a = opacity(x);
+                // The cached scene is green. Translucent UI sees a moving red
+                // background instead, except the single-channel test over green.
+                const int r = a == 255 ? red : blend(x == 10 && !only_alpha ? 64 : 0, a, only_alpha && a ? 0 : red);
+                const int g = only_alpha && a == 96 ? blend(0, a, 1023) : 0;
+                reinterpret_cast<UINT*>(static_cast<uint8_t*>(ptr) + 3 * stride + y * pitch)[x] = 0xc0000000u | r | (g << 10);
+            }
+            upload->Unmap(0, nullptr);
+            fill(p.L, back.Get(), 3 * stride);
+            barrier(p.L, back.Get(), dest, D3D12_RESOURCE_STATE_PRESENT);
+            auto& set = f.sets[0];
+            auto* color = g_overlay_mode ? set.color.Get() : f.gen.Get();
+            auto* hud = g_overlay_mode ? set.ui.Get() : f.ui.Get();
+            record_common(p, hud, g_overlay_mode ? set.mask.Get() : f.mask.Get(), g_overlay_mode ? set.depth.Get() : f.depth.Get(), dest);
+            const auto camera = make_cam(p, st);
+            REQUIRE(p.hud_used && f.native_ui && camera.blend_ui == g_capture.sdr && f.layer_valid == g_capture.sdr);
+            REQUIRE(f.layer_paired == (g_capture.sdr && !only_alpha));
+            REQUIRE(f.mask_time == entry.time && f.color_time == entry.time);
+            REQUIRE(record_compose(p, color, hud, kNpsr));
+            auto sample = [&](ID3D12Resource* tex, D3D12_RESOURCE_STATES state, UINT offset) {
+                D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+                src.pResource = tex;
+                dst.pResource = read.Get();
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                dst.PlacedFootprint.Offset = offset;
+                dst.PlacedFootprint.Footprint = {tex->GetDesc().Format, w, h, 1, pitch};
+                barrier(p.L, tex, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                p.L->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                barrier(p.L, tex, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+            };
+            sample(color, kNpsr, 0);
+            sample(hud, kAllSrv, stride);
+            // Simulate a camera turn replacing the scene by blue. Run the
+            // actual final pass and check the colours behind the text.
+            fill(p.L, back.Get(), 4 * stride);
+            barrier(p.L, back.Get(), dest, ps);
+            const UINT table = p.base + kBlitSrv;
+            write_matrix_view(p.slot->matrix_ptr, camera, View{});
+            write_srv(table, back.Get(), format);
+            write_srv(table + 1, hud, kWarpFormat);
+            write_srv(table + 2, nullptr, kMaskFormat);
+            p.L->SetPipelineState(g_dev.pso_blit.Get());
+            p.L->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            set_blit_params(p.L, 0, 0, w, h, p.slot->matrix.Get(), gpu_at(table), true, 0, false, false, camera.blend_ui);
+            p.L->DrawInstanced(3, 1, 0, 0);
+            barrier(p.L, back.Get(), ps, dest);
+            sample(image.Get(), rt, 2 * stride);
+            // Round-trip the reconstructed background through the real blit.
+            // Use a separate descriptor table so the first draw still sees blue.
+            if (g_capture.sdr) {
+                const UINT current = kPresBase;
+                barrier(p.L, color, kNpsr, ps);
+                write_srv(current, color, format);
+                write_srv(current + 1, hud, kWarpFormat);
+                write_srv(current + 2, nullptr, kMaskFormat);
+                set_blit_params(p.L, 0, 0, w, h, p.slot->matrix.Get(), gpu_at(current), true, 0, false, false, true);
+                p.L->DrawInstanced(3, 1, 0, 0);
+                barrier(p.L, color, ps, kNpsr);
+                sample(image.Get(), rt, 3 * stride);
+            }
+            REQUIRE(SUCCEEDED(p.L->Close()));
+            ID3D12CommandList* lists[] = {p.slot->exec};
+            present->ExecuteCommandLists(1, lists);
+            REQUIRE(signal_present(present, st));
+            p.slot->fence_value = g_dev.fence_next;
+            REQUIRE(wait_idle() && SUCCEEDED(read->Map(0, nullptr, &ptr)));
+            for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+                const int a = opacity(x);
+                const auto* row = static_cast<const uint8_t*>(ptr) + y * pitch;
+                const auto* rgba = reinterpret_cast<const uint16_t*>(row + stride) + x * 4;
+                const UINT clean = reinterpret_cast<const UINT*>(row)[x] & 0x3fffffffu;
+                if (!g_capture.sdr) {
+                    // The conventional HDR mask expands the last sample at
+                    // x=10 by four pixels and sends it to Latewarp as opaque.
+                    REQUIRE(clean == (x <= 14 ? 1023u << 10 : red));
+                    REQUIRE(rgba[3] == (x <= 14 ? 0x3c00 : 0));
+                    continue;
+                }
+                const UINT unchanged = reinterpret_cast<const UINT*>(row + 3 * stride)[x];
+                const int orig_r = a == 255 ? red : blend(x == 10 && !only_alpha ? 64 : 0, a, only_alpha && a ? 0 : red);
+                const int orig_g = only_alpha && a == 96 ? blend(0, a, 1023) : 0;
+                identity = std::max({identity, std::abs(int(unchanged & 1023) - orig_r),
+                                     std::abs(int((unchanged >> 10) & 1023) - orig_g), int((unchanged >> 20) & 1023)});
+                if (a >= 253 || (only_alpha && a)) REQUIRE(clean == (1023u << 10));
+                else REQUIRE(std::abs(int(clean) - int(red)) <= 2);
+                if (a == 253) {
+                    // Almost opaque edge over a changed background. The old
+                    // green channel must not turn black text green on blue.
+                    const UINT edge = reinterpret_cast<const UINT*>(row + 2 * stride)[x];
+                    REQUIRE(rgba[3] == 0x3c00 && (edge & 0x3fffffffu) == UINT(orig_r));
+                    continue;
+                }
+                if (group == 1) {
+                    // Shift the actual recovered image both ways. Unlike a
+                    // solid replacement background this exposes any HUD left
+                    // in the input to Latewarp at its original position.
+                    for (int dx : {-4, 0, 4}) {
+                        const int from = int(x) + dx;
+                        if (from < 6 || from >= int(w)) continue;
+                        const UINT scene_pixel = reinterpret_cast<const UINT*>(row)[from];
+                        for (int ch = 0; ch < 3; ++ch) {
+                            const float fg = DirectX::PackedVector::XMConvertHalfToFloat(rgba[ch]);
+                            const float t = 1.f - DirectX::PackedVector::XMConvertHalfToFloat(rgba[3]);
+                            const int out = int(std::lround(1023 * fg + t * ((scene_pixel >> (10 * ch)) & 1023)));
+                            const int ref = ch ? 0 : a == 255 ? red : blend(x == 10 ? 64 : 0, a, red);
+                            int& error = dx ? shifted : stationary;
+                            error = std::max(error, std::abs(out - ref));
+                        }
+                    }
+                }
+                REQUIRE(std::fabs(DirectX::PackedVector::XMConvertHalfToFloat(rgba[3]) - a / 255.f) < .001f);
+                const UINT pixel = reinterpret_cast<const UINT*>(row + 2 * stride)[x];
+                const int ink = a == 255 ? red : x == 10 && !only_alpha ? blend(64, a, 0) : 0;
+                worst = std::max({worst, std::abs(int(pixel & 1023) - ink), int((pixel >> 10) & 1023),
+                                  std::abs(int((pixel >> 20) & 1023) - blend(0, a, 1023))});
+            }
+            read->Unmap(0, nullptr);
+        }
+    }
+    std::printf("FG UI final blend: moving background, 4 px border, translucent panels and glyphs, max error %d/1023\n", worst);
+    std::printf("FG UI inconsistent RGB: no shift %d/1023, left/right %d/1023\n", stationary, shifted);
+    REQUIRE(stationary <= 2 && shifted <= 2);
+    std::printf("FG UI identity: all SDR pictures, max error %d/1023, near-opaque and missing references OK\n", identity);
+    REQUIRE(identity <= 2 && worst <= 2 && g_fg.input_composed == 36 && g_fg.masks == 6 && !g_fg.differences);
+    REQUIRE(g_fg.layer_paired == 12 && g_fg.layer_alpha == 18);
+    for (auto& e : g_fg_hud) e.time = qpc_now() - qpc_freq();
+    f.fg_input_time = qpc_now() - qpc_freq();
+    Prep expired{};
+    expired.w = w;
+    expired.h = h;
+    expired.bb = back.Get();
+    REQUIRE(begin_frame(expired, st) && !expired.hudless && !f.last_ui_ok);
+    REQUIRE(SUCCEEDED(expired.L->Close()));
+    REQUIRE(!fg_hud_gap(expired));
+    f.fg_input_time = qpc_now() - qpc_freq() * 15 / 100;
+    REQUIRE(fg_hud_gap(expired));
+    expired.hud_used = true;
+    REQUIRE(!fg_hud_gap(expired));
+    expired.hud_used = false;
+    g_settings.hud_streamline = false;
+    REQUIRE(!fg_hud_gap(expired));
+    g_settings.hud_streamline = true;
+    f.fg_input_time = 0;
+    REQUIRE(!fg_hud_gap(expired));
+    g_overlay_mode = false;
+    g_fg = {};
+    g_settings = Settings{};
+    g_capture.sdr = false;
+    std::puts("FG inputs OK: 36/36 RGB10A2 pictures in both modes, BGRA8 and R8 alpha, SDR/HDR/SDR, independent queues, expiry");
+    return 0;
+}
+
+static int check_pacing() {
+    using namespace r2w;
+    for (const int hz : {60, 144, 240}) {
+        PresenterPacing p;
+        const int64_t display = qpc_freq() / hz;
+        int64_t t = qpc_freq();
+        REQUIRE(!p.configure(0, display) && p.interval == display);
+        REQUIRE(p.begin(t, 2) == t + display && !p.next);
+        for (const int rate : {1, 120, 240, 360, 480, 500}) {
+            const int64_t step = (qpc_freq() + rate / 2) / rate;
+            REQUIRE(p.configure(rate, display) && !p.next && p.interval == step);
+            if (rate > hz) REQUIRE(step < display);
+            REQUIRE(p.begin(t, 1) == t && p.next == t + step);
+            for (int i = 1; i <= 1000; ++i) {
+                const int64_t work = step / 10;
+                REQUIRE(!p.configure(rate, display) && p.next == t + step * i);
+                const int64_t start = p.next + work;
+                REQUIRE(p.begin(start, 3) == start + 2 * step);
+            }
+            t = p.next + 4 * step;
+            REQUIRE(p.begin(t, 2) == t + step && p.next == t + step);
+            t += step;
+        }
+        REQUIRE(p.configure(-1, display) && !p.cap && !p.next && p.interval == display);
+        REQUIRE(!p.configure(0, display * 2) && p.begin(t, 2) == t + 2 * display && !p.next);
+    }
+    std::puts("Presenter pacing OK: sync, 1-500 fps, 60/144/240 Hz, queue lead, no drift, stall and reset");
+    return 0;
+}
+
+// Exercise the real presenter on a hidden window. Never Present on the DXGI
+// chain here: in a process with RTSS that is exactly the conflict we avoid.
+static int check_presentation(ID3D12CommandQueue* queue) {
+    using namespace r2w;
+    REQUIRE(check_pacing() == 0);
+    REQUIRE(g_settings.present_mode == 1 && update_presentation_mode(true));
+    g_rtss_fallback = true;  // simulate an unavailable composition API on the presenter
+    for (int i = 0; i < 120; ++i)
+        REQUIRE(!update_presentation_mode(g_settings.present_mode != 0) && !g_overlay_mode && g_rtss_fallback.load());
+    REQUIRE(g_settings.present_mode == 1 && !update_presentation_mode(false) && !g_rtss_fallback.load());
+    REQUIRE(update_presentation_mode(true) && g_overlay_mode);
+    REQUIRE(!update_presentation_mode(false));
+    std::puts("RTSS fallback OK: 120 game frames, preference retained, manual retry");
+    struct Window {
+        HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"Reflex2Warp check", WS_POPUP,
+                                    0, 0, 64, 32, nullptr, nullptr, nullptr, nullptr);
+        ~Window() { if (hwnd) DestroyWindow(hwnd); }
+    } window;
+    REQUIRE(window.hwnd);
+    Overlay o;
+    Overlay::Config c;
+    c.game = window.hwnd;
+    c.queue = queue;
+    c.width = 64;
+    c.height = 32;
+    c.format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    char why[320]{};
+    if (!o.ensure(c, why, sizeof(why))) {
+        std::printf("Presentation skipped: %s\n", why);
+        return 0;
+    }
+    REQUIRE(o.matches(c) && o.swapchain() && !o.composed() && o.current_back_buffer());
+    const bool rtss = Overlay::rtss_loaded();
+    if (rtss) REQUIRE(o.present(0) == S_FALSE && o.present(0, false) == S_FALSE);
+    c.composition = true;
+    REQUIRE(!o.matches(c));
+    if (!o.ensure(c, why, sizeof(why))) {
+        std::printf("Windows composition unavailable: %s\n", why);
+        REQUIRE(!o.matches(c) && !o.swapchain() && !o.composed());
+        return 0;
+    }
+    Slot& slot = g_dev.slots[0];
+    for (int i = 0; i < 18; ++i) {
+        c.latency = 1 + i % 3;
+        REQUIRE(o.matches(c));  // target times can change without rebuilding
+        if (i == 6 || i == 12) {
+            c.width += 8;
+            c.format = i == 6 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+            if (i == 12) c.color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
+            REQUIRE(!o.matches(c) && o.ensure(c, why, sizeof(why)));
+        }
+        REQUIRE(o.matches(c) && !o.swapchain() && o.composed());
+        const bool sync = i % 6 < 2 || i % 6 == 5;
+        const HRESULT tick = o.wait_composition(sync);
+        if (tick == DXGI_STATUS_OCCLUDED) {
+            std::printf("Windows composition paused after %d frames (no display tick or free texture)\n", i);
+            return 0;
+        }
+        REQUIRE(tick == S_OK);
+        auto* back = o.current_back_buffer();
+        REQUIRE(back && back->GetDesc().Width == c.width && back->GetDesc().Height == c.height && back->GetDesc().Format == o.format());
+        REQUIRE(SUCCEEDED(slot.allocator->Reset()) && SUCCEEDED(slot.list->Reset(slot.allocator.Get(), nullptr)));
+        auto* list = slot.list.Get();
+        const auto rtv = rtv_at(0);
+        g_dev.dev->CreateRenderTargetView(back, nullptr, rtv);
+        const float color[] = {0.0f, i / 18.0f, 0.0f, 1.0f};
+        barrier(list, back, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        list->ClearRenderTargetView(rtv, color, 0, nullptr);
+        barrier(list, back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
+        REQUIRE(SUCCEEDED(list->Close()));
+        ID3D12CommandList* lists[] = {slot.exec};
+        queue->ExecuteCommandLists(1, lists);
+        REQUIRE(o.present(qpc_now() + (c.latency - 1) * qpc_freq() / (sync ? 240 : 480), sync) == S_OK);
+        slot.fence_value = ++g_dev.fence_next;
+        REQUIRE(SUCCEEDED(queue->Signal(g_dev.fence.Get(), slot.fence_value)));
+        wait_idle();
+        REQUIRE(g_dev.fence->GetCompletedValue() == slot.fence_value && g_dev.dev->GetDeviceRemovedReason() == S_OK);
+    }
+    o.destroy();
+    REQUIRE(!o.composed() && !o.swapchain() && !o.current_back_buffer());
+    std::printf("Presentation OK: DXGI to Windows composition, 10/8/16-bit, resize, latency 1-3, RTSS present guard %s\n",
+                rtss ? "tested" : "not loaded");
+    return 0;
+}
+
+// Synthetic UE4 view uniform, centimetres, +X forward, +Z up. The eye
+// orbits a fixed subject so that the expected translation is independent
+// of projection jitter, packing and the focal length.
+static void make_ue4_buffer(float* data, const r2w::ue4::Frame& frame, float yaw, float pitch,
+                            bool transpose = false, int extra = 0, bool origin = false) {
+    using namespace DirectX;
+    std::memset(data, 0, r2w::ue4::kPrefix);
+    const XMVECTOR fwd = XMVectorSet(std::cos(yaw)*std::cos(pitch), std::sin(yaw)*std::cos(pitch), std::sin(pitch), 0);
+    const XMVECTOR eye = origin ? XMVectorZero() : XMVectorSet(12500, -3500, 325, 1) - fwd * 350;
+    const XMVECTOR up = XMVectorSet(0, 0, 1, 0);
+    const auto view = XMMatrixLookToLH(XMVectorZero(), fwd, up);
+    const auto abs_view = XMMatrixLookToLH(eye, fwd, up);
+    const float y = 1.0f / std::tan(0.5f);
+    const XMMATRIX noaa(y * frame.height / frame.width, 0, 0, 0,  0, y, 0, 0,
+                         0, 0, 0, 1,  0, 0, 10, 0);
+    auto proj = noaa;
+    proj.r[2] = XMVectorSet(2 * frame.jitter_x / frame.width, -2 * frame.jitter_y / frame.height, 0, 1);
+    const auto store = [&](int i, const XMMATRIX& m) {
+        XMFLOAT4X4 a;
+        XMStoreFloat4x4(&a, transpose ? XMMatrixTranspose(m) : m);
+        std::memcpy(data + i * 16, &a, sizeof(a));
+    };
+    store(0, view * proj);
+    // Some UE4 versions insert ClipToWorld immediately after WorldToClip.
+    store(extra == 1 ? 1 : 1 + extra, abs_view * proj);
+    if (extra == 1) store(2, XMMatrixInverse(nullptr, abs_view * proj));
+    store(2 + extra, view);
+    store(3 + extra, XMMatrixInverse(nullptr, view));
+    store(4 + extra, view);
+    store(5 + extra, XMMatrixInverse(nullptr, view));
+    store(6 + extra, proj);
+    store(7 + extra, noaa);
+    store(8 + extra, XMMatrixInverse(nullptr, proj));
+    store(9 + extra, XMMatrixInverse(nullptr, view * proj));
+    const int axes = (13 + extra) * 16;
+    for (int i = 0; i < 3; ++i) {
+        data[axes+i] = XMVectorGetZ(view.r[i]);
+        data[axes+4+i] = XMVectorGetY(view.r[i]);
+        data[axes+8+i] = XMVectorGetX(view.r[i]);
+        data[axes+28+i] = XMVectorGetByIndex(eye, i);
+    }
+    float* size = data + 122 * 4 + extra * 16;
+    size[0] = float(frame.width); size[1] = float(frame.height);
+    size[2] = 1 / size[0]; size[3] = 1 / size[1];
+    size[4] = 2560; size[5] = 1600; size[6] = 1.0f / 2560; size[7] = 1.0f / 1600;
+}
+
+static int check_ue4_views() {
+    using namespace r2w;
+    using namespace r2w::ue4;
+    alignas(16) float data[kPrefix / sizeof(float)];
+    const ue4::Frame input{1280, 800, 0.25f, -0.375f, true};
+    ue4::View decoded{};
+    for (bool transposed : {false, true}) for (bool origin : {false, true}) for (int extra : {0, 1, 2}) {
+        make_ue4_buffer(data, input, 0.8f, -0.12f, transposed, extra, origin);
+        REQUIRE(decode(data, sizeof(data), decoded));
+        const auto& c = decoded.cam;
+        REQUIRE(c.ue4 && c.ngx && c.up_axis == 2 && c.position_ok && c.orientation_ok && c.depth_ok);
+        REQUIRE(decoded.width == 1280 && decoded.height == 800 && c.inverted == 1);
+        REQUIRE(std::fabs(c.vfov - 1) < 1e-5f && std::fabs(c.pitch + 0.12f) < 1e-5f && std::fabs(c.aspect - 1.6f) < 1e-5f);
+        REQUIRE(std::fabs(c.near_dist - 0.1f) < 1e-6f && std::fabs(c.lin_b / (0.02f - c.lin_a) - 5.0f) < 1e-5f);
+        REQUIRE(std::fabs(c.pos[0] - (origin ? 0 : 125 - 3.5f * c.fwd[0])) < 2e-5f);
+        REQUIRE(std::fabs(c.pos[2] - (origin ? 0 : 3.25f - 3.5f * c.fwd[2])) < 2e-5f);
+        Candidates batch{};
+        Rejection reason{};
+        REQUIRE(!batch.select(input, &reason) && reason == Rejection::no_view);
+        batch.add(decoded);
+        batch.add(decoded);
+        REQUIRE(batch.count == 1 && batch.select(input));
+        REQUIRE(!batch.select({2560, 1600}, &reason) && reason == Rejection::size);
+        REQUIRE(!batch.select({1280, 800, 0.25f, 0.1f, true}, &reason) && reason == Rejection::jitter);
+        REQUIRE(!batch.select({1280, 800, 0, 0, true}));
+        REQUIRE(batch.select({1280, 800, -input.jitter_x, -input.jitter_y, true}));
+        auto other = decoded;
+        other.width = 640;
+        other.height = 400;
+        batch.add(other);
+        REQUIRE(batch.select(input));
+        other = decoded;
+        other.cam.pos[0] += 1;
+        batch.add(other);
+        REQUIRE(!batch.select(input, &reason) && reason == Rejection::ambiguous);
+        REQUIRE(!decode(data, 8 * 64, decoded));
+        data[16 * (8 + extra)] = NAN;
+        REQUIRE(!decode(data, sizeof(data), decoded));
+    }
+    make_ue4_buffer(data, input, 0.2f, -0.5f);
+    data[16 + 13] = NAN;
+    REQUIRE(!decode(data, sizeof(data), decoded));
+    make_ue4_buffer(data, input, 0.2f, -0.5f);
+    data[3 * 16] += 0.5f;
+    REQUIRE(!decode(data, sizeof(data), decoded));
+    make_ue4_buffer(data, input, 0.8f, -0.12f, true, 1);
+    REQUIRE(decode(data, 10 * 64, decoded) && !decoded.width);
+    Candidates partial{};
+    partial.add(decoded);
+    REQUIRE(partial.select(input) && !partial.select({1280, 800}));
+    for (int j = 0; j < 12; ++j) {
+        decoded.cam.pos[0] += 0.1f;
+        partial.add(decoded);
+    }
+    REQUIRE(partial.overflow && !partial.select(input));
+    const int64_t step = qpc_freq() / 60, start = qpc_now() - step * 91;
+    camera::note_input_activity();
+    ue4::View old{};
+    for (int i = 0; i <= 90; ++i) {
+        auto f = input;
+        f.jitter_x = float(i % 7 - 3) / 7;
+        f.jitter_y = float(i % 11 - 5) / 11;
+        make_ue4_buffer(data, f, i * 0.012f, -0.1f, i % 2 != 0);
+        REQUIRE(decode(data, sizeof(data), decoded));
+        Candidates batch{};
+        if (i) batch.add(old); // last picture bound again during post processing
+        batch.add(decoded);
+        const auto* chosen = batch.select(f);
+        REQUIRE(chosen && chosen->cam.fwd[1] == decoded.cam.fwd[1]);
+        old = decoded;
+        auto c = decoded.cam;
+        c.qpc = start + i * step;
+        c.present = 50000 + i;
+        c.reset = i == 0;
+        camera::on_constants(c);
+    }
+    camera::FrameCam recent;
+    REQUIRE(camera::find(false, 0, recent, 50090) && recent.ue4 && recent.shot == start);
+    REQUIRE(std::fabs(camera::pivot_estimate() - 3.5f) < 0.005f);
+    camera::Motion m;
+    camera::FrameCam prior;
+    REQUIRE(camera::find(false, 0, prior, 50089) && prior.present == 50089);
+    REQUIRE(camera::motion_at(prior.qpc + step / 2, camera::pose_of(prior), true, m, {false, 3.5f}));
+    REQUIRE(std::fabs(m.yaw - 0.006f) < 0.0001f && std::fabs(m.pitch) < 1e-5f);
+    recent.reset = true;
+    recent.qpc += step;
+    ++recent.present;
+    camera::on_constants(recent);
+    REQUIRE(camera::find(false, 0, recent, 50091) && recent.shot == recent.qpc && camera::pivot_estimate() == 0);
+    camera::release_ue4();
+    REQUIRE(!camera::find(false, 0, prior, 50091) && camera::follows_mouse() == -1);
+    camera::on_constants(recent);
+    recent.ue4 = recent.reset = false;
+    recent.qpc += step;
+    ++recent.present;
+    camera::on_constants(recent);
+    camera::release_ue4();
+    REQUIRE(camera::find(false, 0, recent, 50092) && !recent.ue4 && recent.shot == recent.qpc);
+    REQUIRE(!camera::find(false, 0, prior, 50091)); // a native camera superseded the UE4 shot
+    std::puts("UE4 view OK: 91-frame orbit, units, interpolation, jitter, layout, secondary views, invalid data and cut");
+    return 0;
+}
+
+static int check_ue4_motion() {
+    using namespace r2w;
+    g_settings = Settings{};
+    g_settings.warp_movement_third_person = true;
+    g_steady_delay = 0;  // each picture from its own delay (check_ue4_timeline: the presenter's smoothed one)
+    const int64_t step = qpc_freq() / 30, start = qpc_now() - 10 * step;
+    const ue4::Frame input{1280, 800, 0.25f, -0.375f, true};
+    const auto send = [&](int n, float angle, float forward, float side, bool reset = false) {
+        float data[ue4::kPrefix / sizeof(float)];
+        make_ue4_buffer(data, input, angle, -0.10f, (n & 1) != 0);
+        ue4::View capture{};
+        REQUIRE(ue4::decode(data, sizeof(data), capture));
+        auto& cam = capture.cam;
+        cam.pos[0] += forward;
+        cam.pos[1] += side;
+        cam.qpc = start + n * step;
+        cam.present = 71000 + n;
+        cam.reset = reset;
+        camera::on_constants(cam);
+        return 0;
+    };
+    const auto picture = [&](int n) {
+        camera::FrameCam f{};
+        camera::find(false, 0, f, 71000 + n);
+        CamParams c;
+        c.base = camera::pose_of(f);
+        c.first_shown = c.base.t + step;
+        c.vfov = 46.7f * 0.01745329252f;
+        c.aspect = 1.6f;
+        c.orbit = 3.5f;
+        c.pitch0 = f.pitch;
+        c.depth = c.character_mask = true;
+        c.direct = f.ngx;
+        c.ue4 = f.ue4;
+        return c;
+    };
+    int advanced = 0;
+    for (int frames : {4, 8, 12}) for (bool sampled : {false, true}) for (int path = 0; path < 4; ++path) {
+        const float yaw = path >= 2 ? 0.090f : 0, dz = path == 2 ? 0 : 0.175f, dx = path & 1 ? 0.093f : 0;
+        for (int i = -3; i <= int(sampled); ++i) REQUIRE(!send(i, i * yaw, i * dz, i * dx, i == -3));
+        auto c = picture(0);
+        REQUIRE(c.base.ok && c.ue4 && c.direct);
+        DirectTurns turns;
+        for (int j = 0; j <= frames; ++j) {
+            const auto t = c.first_shown + j * step / frames;
+            View v = presenter_view(t, c);
+            REQUIRE(v.valid);
+            turns.record(v, j == 0, focal_pixels(c, 1600), &c);
+            const float u = float(j) / frames;
+            REQUIRE(std::fabs(v.yaw - yaw * u) < 0.0001f);
+            add_orbit(c, v.yaw, v.pitch, 0, 0, v.eye);
+            REQUIRE(std::fabs(v.eye[0] - dx * u) < 0.0001f && std::fabs(v.eye[2] - dz * u) < 0.0001f);
+            if (j) ++advanced;
+        }
+        REQUIRE(turns.moved == (dz ? frames : 0) && turns.changed == (yaw ? frames : 0));
+        g_settings.warp_movement_third_person = false;
+        View turn = presenter_view(c.first_shown + step * 7 / 8, c);
+        add_orbit(c, turn.yaw, turn.pitch, 0, 0, turn.eye);
+        REQUIRE(std::fabs(turn.eye[0]) + std::fabs(turn.eye[2]) < 0.0001f);
+        g_settings.warp_movement_third_person = true;
+        c.ue4 = false;
+        View limited = presenter_view(c.first_shown + step * 7 / 8, c);
+        add_orbit(c, limited.yaw, limited.pitch, 0, 0, limited.eye);
+        REQUIRE(limited.travel_phase == 0 && std::fabs(limited.eye[2]) < 0.025f && limited.yaw < 0.060f);
+    }
+    REQUIRE(!send(0, 0, 0, 0, true) && !send(1, 0, 0.2f, 0) && !send(2, 0, 0.4f, 0));
+    auto c = picture(2);
+    const auto at = c.first_shown + step * 7 / 8;
+    REQUIRE(presenter_view(at, c).eye[2] > 0.17f);
+    c.character_mask = false;
+    REQUIRE(presenter_view(at, c).eye[2] < 0.025f);
+    c.character_mask = true;
+    c.depth = false;
+    REQUIRE(presenter_view(at, c).eye[2] == 0);
+    c.depth = true;
+    g_settings.latency_reduction = 0.25f;
+    REQUIRE(presenter_view(at, c).travel_phase == 0);
+    g_settings.latency_reduction = 0;
+    REQUIRE(!send(3, 0, 0.4f, 0));
+    REQUIRE(std::fabs(presenter_view(at, c).eye[2]) < 0.0001f);
+    c = picture(3);
+    REQUIRE(presenter_view(c.first_shown + step, c).eye[2] == 0);
+    REQUIRE(!send(4, 0, 0.2f, 0));
+    c = picture(4);
+    const View reversal = presenter_view(c.first_shown + step, c);
+    REQUIRE(reversal.travel_phase == 0 && reversal.eye[2] > -0.025f && reversal.eye[2] < 0);
+    REQUIRE(!send(5, 0, 20, 0));
+    REQUIRE(!presenter_view(c.first_shown + step / 2, c).valid);
+    camera::release_ue4();
+    std::printf("UE4 travel OK: %d steps at 30 to 120/240/360, pan, run, orbit, reversal, stop, gap and guards\n", advanced);
+    return 0;
+}
+
+// The presenter's refreshes of UE4 pictures on one timeline. DLSS timestamps 30 fps pictures with up to 2 ms of
+// jitter; at 240 Hz a picture then stays 7, 8 or 9 refreshes. Aimed each from its own camera, the refresh where
+// the next picture appears repeated the view or stepped up to 2.4 times as far as the others. Each refresh must
+// now advance the turn, and separately the run, by a similar step, including the first one of a picture.
+static int check_ue4_timeline() {
+    using namespace r2w;
+    const int64_t freq = qpc_freq(), step = freq / 30, refresh = freq / 240, ms = freq / 1000;
+    const int64_t start = qpc_now() - 400 * step, gpu = 3 * ms, queue = 2 * refresh;
+    const ue4::Frame input{1280, 800, 0.25f, -0.375f, true};
+    const int jitter[] = {0, 2, -1, 1, -2, 0, 1, -1};
+    const auto time_of = [&](int n) { return start + n * step + jitter[n % 8] * ms; };
+    const float turn_step = 0.09f, run_step = 0.175f;
+    float low[2] = {9, 9}, high[2] = {0, 0};
+    int checked = 0, repeats[10] = {};
+    for (int moving = 0; moving < 2; ++moving) {
+        const float turn = moving ? 0 : turn_step, run = moving ? run_step : 0;
+        const int64_t origin = start + moving * 200 * step;
+        const auto camera_time = [&](int n) { return time_of(n) + moving * 200 * step; };
+        g_settings = Settings{};
+        g_settings.warp_movement_third_person = true;
+        g_steady_delay = 0;
+        camera::release_ue4();
+        int sent = -1, shown = -1, stay = 0;
+        static camera::FrameCam cams[160];  // (camera::find only returns cameras of the last 500 ms)
+        CamParams c;
+        double last = 0;
+        bool have_last = false;
+        const double nominal = double(moving ? run : turn) * double(refresh) / double(step);
+        for (int64_t due = origin + 2 * step; due < origin + 150 * step; due += refresh) {
+            const int64_t now = due - queue;  // the presenter works ahead of the refresh it aims at
+            while (camera_time(sent + 1) <= now) {
+                ++sent;
+                float data[ue4::kPrefix / sizeof(float)];
+                make_ue4_buffer(data, input, sent * turn, -0.10f, (sent & 1) != 0);
+                ue4::View capture{};
+                REQUIRE(ue4::decode(data, sizeof(data), capture));
+                capture.cam.pos[0] += sent * run;
+                capture.cam.qpc = camera_time(sent);
+                capture.cam.present = 81000 + sent;
+                capture.cam.reset = sent == 0;
+                camera::on_constants(capture.cam);
+                REQUIRE(sent < 160);
+                cams[sent] = capture.cam;
+                cams[sent].input_qpc = capture.cam.qpc;
+                cams[sent].valid = true;
+            }
+            int ready = shown;
+            while (ready < sent && camera_time(ready + 1) + gpu <= now) ++ready;
+            if (ready < 0) continue;
+            if (ready != shown) {
+                if (shown >= 0) ++repeats[std::min(stay, 9)];
+                shown = ready;
+                stay = 0;
+                const camera::FrameCam& f = cams[shown];
+                REQUIRE(f.ue4 && f.ngx);
+                c = CamParams{};
+                c.base = camera::pose_of(f);
+                c.vfov = 46.7f * 0.01745329252f;
+                c.aspect = 1.6f;
+                c.orbit = 3.5f;
+                c.pitch0 = f.pitch;
+                c.depth = c.character_mask = true;
+                c.direct = c.ue4 = true;
+                c.first_shown = due;
+                note_shown(c, due);
+            }
+            ++stay;
+            View v = presenter_view(due, c);
+            if (!v.valid)
+                std::fprintf(stderr, "UE4 timeline: case %d, picture %d (camera %d), %.2f ms after its camera, delay %.2f ms\n", moving, shown,
+                             sent, qpc_ms(due - c.base.t), qpc_ms(g_steady_delay.load()));
+            REQUIRE(v.valid);
+            add_orbit(c, v.yaw, v.pitch, 0, 0, v.eye);
+            const double at = moving ? shown * run + v.eye[2] : shown * turn + v.yaw;
+            if (have_last && due >= origin + 20 * step) {
+                const double ratio = (at - last) / nominal;
+                low[moving] = std::min(low[moving], float(ratio));
+                high[moving] = std::max(high[moving], float(ratio));
+                ++checked;
+            }
+            last = at;
+            have_last = true;
+        }
+        REQUIRE(low[moving] > 0.7f && high[moving] < 1.3f);
+    }
+    REQUIRE(repeats[7] && repeats[8] && repeats[9] && !repeats[6]);  // the uneven case
+    g_steady_delay = 0;
+    camera::release_ue4();
+    std::printf("UE4 timeline OK: %d refreshes at 30 fps +-2 ms, 240 Hz, 7/8/9 per picture, turn %.2f-%.2f, run %.2f-%.2f of a refresh's step\n",
+                checked, low[0], high[0], low[1], high[1]);
+    return 0;
+}
+
 int main() {
     using namespace r2w;
+    REQUIRE(check_ngx_order() == 0);
     REQUIRE(check_module_folders() == 0);
     REQUIRE(check_far_hooks() == 0);
+    REQUIRE(check_helper_launch() == 0);
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<ID3D12Device> device;
@@ -2055,7 +3559,12 @@ int main() {
     char why[256]{};
     REQUIRE(init_device(device.Get(), why, sizeof(why)));
     stop_latch();
+    REQUIRE(check_presentation(queue.Get()) == 0);
     REQUIRE(check_edges(queue.Get()) == 0);
+    REQUIRE(check_ue4_hud(queue.Get()) == 0);
+    REQUIRE(check_relative_depth(queue.Get()) == 0);
+    REQUIRE(check_fg_depth_queues(queue.Get()) == 0);
+    REQUIRE(check_fg_inputs(queue.Get()) == 0);
     REQUIRE(check_character(queue.Get()) == 0);
     REQUIRE(check_transient_hud(queue.Get()) == 0);
     REQUIRE(check_transient_hud(queue.Get(), true) == 0);
@@ -2236,6 +3745,10 @@ int main() {
     REQUIRE(check_clean_route() == 0);
     REQUIRE(check_direct_views() == 0);
     REQUIRE(check_dynamic_groups() == 0);
+    REQUIRE(check_fg_depth_pairing() == 0);
+    REQUIRE(check_ue4_views() == 0);
+    REQUIRE(check_ue4_motion() == 0);
+    REQUIRE(check_ue4_timeline() == 0);
     if (messages) {
         bool ok = true;
         for (UINT64 i = 0; i < messages->GetNumStoredMessages(); ++i) {

@@ -16,12 +16,13 @@
 namespace {
 
 r2w::InputShared* g_shared = nullptr;
-HWND g_hwnd = nullptr;
+HANDLE g_parent = nullptr;
 
 void on_input(HRAWINPUT handle) {
     alignas(8) BYTE buffer[sizeof(RAWINPUT) + 64];
     UINT size = sizeof(buffer);
-    if (GetRawInputData(handle, RID_INPUT, buffer, &size, sizeof(RAWINPUTHEADER)) == UINT(-1)) return;
+    const UINT bytes = GetRawInputData(handle, RID_INPUT, buffer, &size, sizeof(RAWINPUTHEADER));
+    if (bytes == UINT(-1) || bytes < sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE)) return;
     const RAWINPUT* ri = reinterpret_cast<const RAWINPUT*>(buffer);
     if (ri->header.dwType != RIM_TYPEMOUSE) return;
     const RAWMOUSE& m = ri->data.mouse;
@@ -42,7 +43,7 @@ LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         break;  // DefWindowProc still has to run for WM_INPUT
     case WM_TIMER:
         InterlockedIncrement64(&g_shared->heartbeat);
-        if (g_shared->quit) DestroyWindow(hwnd);
+        if (g_shared->quit || WaitForSingleObject(g_parent, 0) != WAIT_TIMEOUT) DestroyWindow(hwnd);
         return 0;
     case WM_CLOSE:
         DestroyWindow(hwnd);
@@ -54,19 +55,16 @@ LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-DWORD WINAPI watch_parent(void* process) {
-    WaitForSingleObject(static_cast<HANDLE>(process), INFINITE);
-    PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
-    return 0;
-}
-
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmdline, int) {
+    // This standalone reader has no private DLL dependencies. Limit subsequent
+    // DLL searches to Windows without changing anything in the parent process.
+    if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) return 8;
     const DWORD parent = static_cast<DWORD>(wcstoul(cmdline, nullptr, 10));
     if (!parent) return 1;
-    HANDLE parent_process = OpenProcess(SYNCHRONIZE, FALSE, parent);
-    if (!parent_process) return 2;
+    g_parent = OpenProcess(SYNCHRONIZE, FALSE, parent);
+    if (!g_parent) return 2;
 
     wchar_t name[64];
     swprintf(name, 64, r2w::kInputMappingFormat, static_cast<unsigned long>(parent));
@@ -85,19 +83,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmdline, int) {
     wc.lpszClassName = L"Reflex2WarpInput";
     if (!RegisterClassW(&wc)) return 5;
     // A hidden top-level window that is never shown: RIDEV_INPUTSINK needs a target window.
-    g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"Reflex2Warp input", WS_POPUP, 0, 0, 0, 0,
-                             nullptr, nullptr, instance, nullptr);
-    if (!g_hwnd) return 6;
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"Reflex2Warp input", WS_POPUP, 0, 0, 0, 0,
+                                nullptr, nullptr, instance, nullptr);
+    if (!hwnd) return 6;
     RAWINPUTDEVICE device{};
     device.usUsagePage = 0x01;  // generic desktop
     device.usUsage = 0x02;      // mouse
     device.dwFlags = RIDEV_INPUTSINK;
-    device.hwndTarget = g_hwnd;
+    device.hwndTarget = hwnd;
     if (!RegisterRawInputDevices(&device, 1, sizeof(device))) return 7;
 
+    // The heartbeat timer also watches the parent. No additional thread can
+    // still be waiting on the process handle when this window shuts down.
+    if (!SetTimer(hwnd, 1, 100, nullptr)) return 9;
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_shared->helper_pid), static_cast<LONG>(GetCurrentProcessId()));
-    SetTimer(g_hwnd, 1, 100, nullptr);
-    if (HANDLE t = CreateThread(nullptr, 0, watch_parent, parent_process, 0, nullptr)) CloseHandle(t);
+    InterlockedIncrement64(&g_shared->heartbeat);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
@@ -105,6 +105,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR cmdline, int) {
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_shared->helper_pid), 0);
     UnmapViewOfFile(g_shared);
     CloseHandle(mapping);
-    CloseHandle(parent_process);
+    CloseHandle(g_parent);
     return 0;
 }

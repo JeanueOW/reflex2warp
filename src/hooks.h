@@ -36,7 +36,8 @@ bool decode_camera(const float world_to_view[16], const float view_to_clip[16], 
 // no free memory within 1 GB of it (see hooks.cpp). For the developer checks; shutdown() removes it.
 bool hook_function(void* target, void* detour, void** original, const char* what);
 
-// NGX entry points, the originals (callable whether or not they are hooked). nullptr until _nvngx.dll is loaded.
+// Enter NGX through the same exports as the game. When a callback is installed
+// it takes the NGX lock inside the chain. Only a missing callback needs a guard here.
 struct NgxApi {
     int (*allocate_parameters)(NVSDK_NGX_Parameter** out) = nullptr;
     int (*destroy_parameters)(NVSDK_NGX_Parameter* params) = nullptr;
@@ -44,6 +45,9 @@ struct NgxApi {
     int (*evaluate_feature)(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params,
                             void* progress_callback) = nullptr;
     int (*release_feature)(NVSDK_NGX_Handle* handle) = nullptr;
+    bool create_hooked = false, evaluate_hooked = false;
+    int create(ID3D12GraphicsCommandList* list, int feature, NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** out) const;
+    int evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params) const;
 };
 const NgxApi* ngx();
 // Held around every NGX create / evaluate call, the game's and the add-on's, so that the add-on's
@@ -63,7 +67,7 @@ struct Info {
     std::atomic<int64_t> sl_hudless_qpc{0};  // last Streamline HUD-less tag
     std::atomic<uint64_t> dlss_calls{0}, fg_calls{0}, marker_calls{0}, sl_tag_calls{0}, sl_constants_calls{0};
     std::atomic<uint64_t> fg_reports{0}, fg_matches{0};  // optional indexed evaluations and unique camera matches
-    std::atomic<int> dlss_depth_inverted{-1};  // from the DLSS create flags (-1 unknown)
+    std::atomic<uint64_t> fg_hud_checks{0}, fg_hud_pairs{0};
     // From the game's Streamline constants.
     std::atomic<float> sl_vfov{0.0f};     // vertical field of view, radians
     std::atomic<float> sl_aspect{0.0f};

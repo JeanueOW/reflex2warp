@@ -247,7 +247,22 @@ void step(const FrameCam& a, const FrameCam& b, int64_t dx, int64_t dy, bool ali
     g_pivot_samples = g_pivot_count;
 }
 
+void reset_shot() {
+    std::fill_n(g_frames, kFrames, FrameCam{});
+    g_response = {};
+    g_prev = {};
+    g_stretch = {};
+    g_follow = -1;
+    g_last_qpc = 0;
+    reset_pivot();
+}
+
 }  // namespace
+
+void release_ue4() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (g_prev.ue4) reset_shot();
+}
 
 void on_constants(const FrameCam& c) {
     // The mouse position this frame was rendered with: read at its Reflex simulation-start (or input-sample)
@@ -262,13 +277,9 @@ void on_constants(const FrameCam& c) {
         (c.up_axis != g_prev.up_axis || c.up[c.up_axis] * g_prev.up[g_prev.up_axis] < 0 ||
          (g_prev.vfov > 0 && c.vfov > 0 && std::fabs(c.vfov - g_prev.vfov) > 0.2f) ||
          c.fwd[0] * g_prev.fwd[0] + c.fwd[1] * g_prev.fwd[1] + c.fwd[2] * g_prev.fwd[2] < std::cos(kCut));
-    if (g_prev.valid && (direct_cut || c.ngx != g_prev.ngx || c.qpc - g_prev.qpc > qpc_freq() / 2)) {
-        std::fill_n(g_frames, kFrames, FrameCam{});
-        g_response = {};
-        g_prev = {};
-        g_stretch = {};
-        g_follow = -1;
-        reset_pivot();
+    if (g_prev.valid && (direct_cut || c.reset || c.ngx != g_prev.ngx || c.ue4 != g_prev.ue4 ||
+                        c.qpc - g_prev.qpc > qpc_freq() / 2)) {
+        reset_shot();
     }
     g_last_qpc = c.qpc;
     // A repeated call for the same frame replaces its entry.
@@ -299,7 +310,7 @@ void on_constants(const FrameCam& c) {
 
 // The optional NGX parameters are a hint, not a new source of frame IDs.
 // Repeated matrices (especially a still camera) cannot identify a game frame.
-bool note_batch(const float clip_to_prev[16], uint32_t picture, uint32_t generated, int64_t now) {
+bool note_batch(const float clip_to_prev[16], uint32_t picture, uint32_t generated, int64_t now, uint32_t* index) {
     if (!clip_to_prev || !generated || generated > 7 || !picture || picture > generated) return false;
     bool nonzero = false;
     for (int j = 0; j < 16; ++j) {
@@ -325,6 +336,7 @@ bool note_batch(const float clip_to_prev[16], uint32_t picture, uint32_t generat
     if (picture == 1 && !match->batch_size) match->batch_size = generated + 1;
     // Ignore a partial sequence. Conflicting reports invalidate the whole hint.
     if (match->batch_size && match->batch_size != generated + 1) match->batch_size = ~0u;
+    if (index && match->batch_size == generated + 1) *index = match->index;
     return match->batch_size == generated + 1;
 }
 
@@ -460,6 +472,45 @@ Rel relative(const Pose& base, const Sample& s, float flip, bool moves, float or
     return r;
 }
 
+// UE4 views are timed when DLSS runs. That varies by a few milliseconds with the render thread's and the GPU's
+// load, while each turn is what the game read at its own, steadier pace (with a frame cap, to well under a
+// millisecond). The presenter extrapolates most of a picture's refreshes from the previous interval: 2 ms of
+// jitter at 30 fps made the refresh where the next picture appears step 0.4 to 2 times as far as the others.
+// The newest frames of one shot (up to 12) are placed on their least-squares line instead, unless one of them
+// is more than 4 ms or a quarter of a frame off it: a hitch or a change of pace keeps the measured times.
+void regular_times(Sample* s, int n, const Pose& base, int64_t& bt) {
+    const int64_t freq = qpc_freq();
+    int first = n - 1;
+    while (first > 0 && n - first < 12 && s[first].present == s[first - 1].present + base.present_step &&
+           s[first].t - s[first - 1].t <= freq / 10)
+        --first;
+    const int m = n - first;
+    int ib = -1;
+    for (int i = first; i < n; ++i)
+        if (s[i].t == base.t) ib = i;
+    if (m < 4 || ib < 0) return;
+    double sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (int i = first; i < n; ++i) {
+        const double x = double(i - first), y = double(s[i].t - s[first].t);
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+    }
+    const double slope = (m * sxy - sx * sy) / (m * sxx - sx * sx), offset = (sy - slope * sx) / m;
+    if (!(slope > 0)) return;
+    const double tolerance = std::min(0.004 * double(freq), 0.25 * slope);
+    int64_t t[kFrames];
+    for (int i = first; i < n; ++i) {
+        const double y = offset + slope * double(i - first);
+        if (std::fabs(double(s[i].t - s[first].t) - y) > tolerance) return;
+        t[i] = s[first].t + int64_t(std::llround(y));
+    }
+    if (first > 0 && t[first] <= s[first - 1].t) return;
+    for (int i = first; i < n; ++i) s[i].t = t[i];
+    bt = s[ib].t;
+}
+
 }  // namespace
 
 Pose pose_of(const FrameCam& c) {
@@ -525,7 +576,8 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
     if (!base.ok) return false;
     const bool in_game = options.in_game;
     float orbit = options.orbit;
-    if (base.ngx && (qpc < base.t || qpc - base.t > qpc_freq() / 10)) return false;
+    const int64_t earliest = options.before_picture ? base.t - qpc_freq() / 10 : base.t;
+    if (base.ngx && (qpc < earliest || qpc - base.t > qpc_freq() / 10)) return false;
     Sample s[kFrames];
     int n = 0;
     {
@@ -543,10 +595,13 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
     }
     if (!n) return false;
     std::sort(s, s + n, [](const Sample& a, const Sample& b) { return a.t < b.t; });
+    // The picture's camera time: on the regular line of its shot for a continuous target.
+    int64_t bt = base.t;
+    if (options.before_picture && base.ngx) regular_times(s, n, base, bt);
     // Do not overshoot the upcoming picture while its capture is still queued.
     if (base.ngx && (in_game || options.smooth_picture)) {
         for (int i = 0; i < n; ++i)
-            if (s[i].t > base.t) {
+            if (s[i].t > bt) {
                 qpc = std::min(qpc, s[i].t);
                 break;
             }
@@ -559,10 +614,10 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
         // Fit before interpolation: interpolating the eye on a chord makes the
         // subject slide. Never borrow a pair that doesn't include the picture.
         int i = 1;
-        while (i + 1 < n && s[i].t <= base.t) ++i;
+        while (i + 1 < n && s[i].t <= bt) ++i;
         const Sample& a = s[i - 1];
         const Sample& b = s[i];
-        if (a.pos_ok && b.pos_ok && (a.t == base.t || b.t == base.t) &&
+        if (a.pos_ok && b.pos_ok && (a.t == bt || b.t == bt) &&
             (!base.ngx || b.present == a.present + base.present_step) &&
             b.t > a.t && b.t - a.t <= qpc_freq() / 10) {
             double df[3], n2 = 0;
@@ -600,15 +655,35 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
         out.pitch = v.pitch;
         std::memcpy(out.move, v.move, sizeof(out.move));
     };
+    // Before a direct frame's camera (MotionOptions::before_picture): back towards the previous
+    // camera, only within the same shot and never past it. Without one, the frame's own camera.
+    if (base.ngx && qpc < bt) {
+        int i = 0;
+        while (i < n && s[i].t < bt) ++i;
+        const bool back = i > 0 && i < n && s[i].t == bt && bt - s[i - 1].t <= qpc_freq() / 10 && !cut(i);
+        qpc = back ? std::max(qpc, s[i - 1].t) : bt;
+    }
+    // The pivot's motion is independent of angular velocity. A UE4 camera can
+    // cover a full running stride between frames without rotating at all.
+    const bool travel = options.smooth_travel && options.smooth_picture && !in_game && base.ngx && moves && orbit > 0;
     int b = 0;
     while (b < n && s[b].t <= qpc) ++b;
     if (in_game || base.ngx) {
         // Even a later camera received while a list is queued must belong to this shot.
-        if (qpc < base.t || qpc - base.t > qpc_freq() / 4 || s[0].t > base.t) return false;
+        if ((qpc < bt && !(base.ngx && options.before_picture)) || qpc - bt > qpc_freq() / 4 || s[0].t > bt) return false;
         for (int i = 1; i < n && s[i - 1].t < qpc; ++i) {
-            if (s[i].t <= base.t) continue;
+            if (s[i].t <= bt) continue;
             if (s[i].t - s[i - 1].t > qpc_freq() / 10 || cut(i)) return false;
         }
+    }
+    // An exact endpoint can land in either branch below. Accept only the
+    // adjacent pair with valid positions, in the same shot as the picture.
+    if (travel && qpc > bt) {
+        const int next = b && s[b - 1].t == qpc ? b - 1 : b;
+        if (next > 0 && next < n && s[next - 1].t == bt && s[next - 1].pos_ok && s[next].pos_ok)
+            out.travel_phase = float(qpc - bt) / float(s[next].t - bt);
+    } else if (travel && qpc < bt && b > 0 && b < n && s[b].t == bt && s[b - 1].pos_ok && s[b].pos_ok) {
+        out.travel_phase = float(bt - qpc) / float(bt - s[b - 1].t);
     }
     if (b == 0) {  // before every frame kept: the oldest
         set(r[0]);
@@ -621,7 +696,8 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
         const double span = double(s[b].t - s[b - 1].t);
         const float u = span > 0.0 ? float(double(qpc - s[b - 1].t) / span) : 1.0f;
         const bool discontinuous = cut(b);
-        if (s[b - 1].t <= base.t && s[b].t > base.t) out.phase = float(qpc - base.t) / float(s[b].t - base.t);
+        if (s[b - 1].t <= bt && s[b].t > bt) out.phase = float(qpc - bt) / float(s[b].t - bt);
+        else if (qpc < bt && s[b].t == bt) out.phase = float(bt - qpc) / float(bt - s[b - 1].t);
         out.sampled = qpc == s[b - 1].t || (!discontinuous && s[b].t - s[b - 1].t <= qpc_freq() / 10);
         if (discontinuous) {  // not through a cut: the nearer camera
             set(u < 0.5f ? a : c);
@@ -643,7 +719,7 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
         const int64_t span = s[n - 1].t - s[n - 2].t;
         const int64_t freq = qpc_freq();
         int64_t budget = base.ngx ? freq * 16 / 1000 : freq / 20;
-        if (base.ngx && !in_game && continue_turn && s[n - 1].t == base.t && span > 0 && span <= freq / 10) {
+        if (base.ngx && !in_game && continue_turn && s[n - 1].t == bt && span > 0 && span <= freq / 10) {
             // At low frame rates 16 ms leaves most of a held pan motionless.
             // Continue only a consistent angular velocity, never across a cut.
             if (n >= 3 && !cut(n - 2)) {
@@ -657,11 +733,22 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
                         budget = freq * 42 / 1000;
                         out.steady = true;
                     }
+                    if (travel && s[n - 3].pos_ok && s[n - 2].pos_ok && s[n - 1].pos_ok) {
+                        float change2 = 0, distance2 = 0;
+                        for (int j = 0; j < 3; ++j) {
+                            const float before = (prev.move[j] - r[n - 3].move[j]) * k;
+                            const float now = last.move[j] - prev.move[j];
+                            change2 += (before - now) * (before - now);
+                            distance2 += now * now;
+                        }
+                        if (change2 < 0.25f * distance2)
+                            out.travel_phase = float(std::min({qpc - bt, span, freq * 42 / 1000})) / float(span);
+                    }
                 }
             }
         }
         const int64_t ahead = std::min({qpc - s[n - 1].t, span, budget});
-        if (s[n - 1].t == base.t && span > 0) out.phase = float(ahead) / float(span);
+        if (s[n - 1].t == bt && span > 0) out.phase = float(ahead) / float(span);
         if (span > 0 && ahead > 0 && (!(in_game || base.ngx) || span <= qpc_freq() / 10)) {
             const float k = float(double(ahead) / double(span));
             // Raw mouse continuation adds its own orbit. Extrapolating the preceding turn's eye
@@ -669,7 +756,8 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
             if (continue_turn || !base.ngx) {
                 // An established orbit is added by the caller. A steady turn alone
                 // is no evidence that the subject will also keep translating.
-                const float move_k = base.ngx && orbit > 0 ? float(std::min(ahead, freq * 16 / 1000)) / float(span) : k;
+                const float move_k = out.travel_phase > 0 ? out.travel_phase :
+                    base.ngx && orbit > 0 ? float(std::min(ahead, freq * 16 / 1000)) / float(span) : k;
                 for (int i = 0; i < 3; ++i) out.move[i] += (last.move[i] - prev.move[i]) * move_k;
             }
             if (continue_turn) {
