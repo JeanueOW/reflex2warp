@@ -987,25 +987,50 @@ int hk_set_tag_for_frame(const void* frame, const void* viewport, const void* ta
     return g_set_tag_frame_orig(frame, viewport, tags, count, cmd);
 }
 
+// A perspective projection in either storage order, read as row vectors (clip = v * P; column vectors store the
+// transpose). Exactly one view axis feeds clip w. Direct3D looks along z with y up; some engines (Stingray, as in
+// Darktide) look along y with z up, which keeps the same entries in other rows.
+struct Perspective {
+    int fwd = -1;                // the view axis that becomes clip w (0: x, 1: y, 2: z)
+    float w = 0.0f;              // its factor (+1; -1 for a right-handed projection)
+    float sx = 0.0f, sy = 0.0f;  // clip x and y per unit of the other two axes: 1 / tan(half the field of view)
+    float zf = 0.0f, z0 = 0.0f;  // clip z = zf * forward + z0
+};
+bool perspective(const float* m, Perspective& out) {
+    const auto one = [](float v) { return std::fabs(std::fabs(v) - 1.0f) < 1e-3f; };
+    const auto zero = [](float v) { return std::fabs(v) < 1e-5f; };
+    if (!zero(m[15])) return false;
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto P = [&](int r, int c) { return pass == 0 ? m[r * 4 + c] : m[c * 4 + r]; };
+        int fwd = -1, others = 0;
+        for (int r = 0; r < 3; ++r) {
+            if (one(P(r, 3)) && fwd < 0) fwd = r;
+            else if (!zero(P(r, 3))) ++others;
+        }
+        if (fwd < 0 || others) continue;
+        // The other two axes feed clip x and clip y, one each.
+        const int a = fwd == 0 ? 1 : 0, b = fwd == 2 ? 1 : 2;
+        const int ax = std::fabs(P(a, 0)) >= std::fabs(P(b, 0)) ? a : b, ay = ax == a ? b : a;
+        out.fwd = fwd;
+        out.w = P(fwd, 3);
+        out.sx = P(ax, 0);
+        out.sy = P(ay, 1);
+        out.zf = P(fwd, 2);
+        out.z0 = P(3, 2);
+        return true;
+    }
+    return false;
+}
+
 // View distance w of a depth value d: w = |b / (d - a)|. From the projection matrix when it is a
 // perspective one, otherwise from the near and far planes.
 bool linearization(const float* m, float near_plane, float far_plane, int inverted, float& a, float& b) {
-    const auto one = [](float v) { return std::fabs(std::fabs(v) - 1.0f) < 1e-3f; };
-    const auto zero = [](float v) { return std::fabs(v) < 1e-5f; };
-    // Row vectors (clip = v * P): clip.w = z * P[2][3], clip.z = z * P[2][2] + P[3][2].
-    // Column vectors (clip = P * v): clip.w = P[3][2] * z, clip.z = P[2][2] * z + P[2][3].
-    // Either way d = (P22 z + B) / (C z) with C = +-1, so w = C z = B / (d - P22 / C).
-    float c = 0.0f, bb = 0.0f;
-    if (one(m[11]) && zero(m[15]) && zero(m[3]) && zero(m[7])) {
-        c = m[11];
-        bb = m[14];
-    } else if (one(m[14]) && zero(m[15]) && zero(m[12]) && zero(m[13])) {
-        c = m[14];
-        bb = m[11];
-    }
-    if (c != 0.0f && std::isfinite(m[10]) && std::isfinite(bb) && std::fabs(bb) > 1e-12f) {
-        a = m[10] / c;
-        b = bb;
+    // clip.w = C * forward with C = +-1 and clip.z = zf * forward + z0 (Direct3D's row vectors: C = P[2][3],
+    // zf = P[2][2], z0 = P[3][2]). So d = zf / C + z0 / (C * forward), and w = C * forward = z0 / (d - zf / C).
+    Perspective p;
+    if (perspective(m, p) && std::isfinite(p.zf) && std::isfinite(p.z0) && std::fabs(p.z0) > 1e-12f) {
+        a = p.zf / p.w;
+        b = p.z0;
         return true;
     }
     if (!(near_plane > 0.0f) || near_plane > 1e30f || inverted < 0) return false;
@@ -1034,6 +1059,8 @@ bool unit(float* v) {
 }
 
 std::atomic<uint32_t> g_main_viewport{~0u};
+std::atomic<int64_t> g_main_viewport_qpc{0};  // its last constants
+constexpr double kViewportSilenceMs = 500.0;   // then another viewport takes over
 
 }  // namespace
 
@@ -1142,11 +1169,33 @@ int64_t on_ngx_camera(const float in_w[16], const float in_p[16], int inverted) 
 void handle_constants(const void* values, const void* frame, const void* viewport) {
     const auto* b = static_cast<const uint8_t*>(values);
     if (!b || !guid_is(b, 0xdcd35ad7, 0x4e4a, 0x4bad, kConstantsD4)) return;
-    // The first viewport with constants is the game's main view.
+    // The first viewport with constants is the game's main view. Another level or menu can bring another viewport
+    // (Darktide's character selection and its hub), so one that has sent nothing for a while hands over.
     const uint32_t vp = viewport_id(viewport);
-    uint32_t none = ~0u;
-    g_main_viewport.compare_exchange_strong(none, vp);
-    if (g_main_viewport.load() != vp) return;
+    const int64_t now = qpc_now();
+    bool switched = false;
+    uint32_t main = g_main_viewport.load();
+    if (main != vp) {
+        const double silent = qpc_ms(now - g_main_viewport_qpc.load());
+        if (main != ~0u && silent < kViewportSilenceMs) {
+            ++g_info.sl_other_viewport_constants;
+            return;
+        }
+        const uint32_t old = main;
+        if (!g_main_viewport.compare_exchange_strong(main, vp)) {
+            if (main != vp) {  // another thread handed over to a third viewport first
+                ++g_info.sl_other_viewport_constants;
+                return;
+            }
+        } else if (old != ~0u) {
+            switched = true;
+            static std::atomic<int> logs{0};
+            if (logs.fetch_add(1) < 20)
+                logf(Log::info, "Streamline camera: the game's main view is now viewport %u (viewport %u sent no constants for %.0f ms)", vp, old,
+                     silent);
+        }
+    }
+    g_main_viewport_qpc = now;
     float proj[16], pos[3], up[3], right[3], fwd[3], planes[2];
     char inverted = 2;
     if (!safe_read(b + 32, proj, sizeof(proj)) || !safe_read(b + 376, pos, sizeof(pos)) || !safe_read(b + 388, up, sizeof(up)) ||
@@ -1157,13 +1206,18 @@ void handle_constants(const void* values, const void* frame, const void* viewpor
     const auto ok = [](float v) { return std::isfinite(v) && std::fabs(v) < 1e20f; };
 
     camera::FrameCam c;
-    c.qpc = qpc_now();
+    c.qpc = now;
     c.present = g_warp.present_count();
     c.has_index = token_index(frame, c.index);
     if (c.has_index) g_info.sl_frame_tokens = true;
-    if (ok(proj[0]) && ok(proj[5]) && std::fabs(proj[0]) > 0.05f && std::fabs(proj[5]) > 0.05f) {
-        c.vfov = 2.0f * std::atan(1.0f / std::fabs(proj[5]));
-        c.aspect = std::fabs(proj[5] / proj[0]);
+    // Direct3D's layout keeps the screen scales on the diagonal (P[0][0], P[1][1]); a camera looking along y has
+    // the vertical one in another row.
+    Perspective persp;
+    const bool perspective_ok = perspective(proj, persp);
+    const float sx = perspective_ok ? persp.sx : proj[0], sy = perspective_ok ? persp.sy : proj[5];
+    if (ok(sx) && ok(sy) && std::fabs(sx) > 0.05f && std::fabs(sy) > 0.05f) {
+        c.vfov = 2.0f * std::atan(1.0f / std::fabs(sy));
+        c.aspect = std::fabs(sy / sx);
         g_info.sl_vfov = c.vfov;
         g_info.sl_aspect = c.aspect;
         g_info.constants_qpc = c.qpc;
@@ -1177,7 +1231,7 @@ void handle_constants(const void* values, const void* frame, const void* viewpor
     uint8_t flags[3]{};  // cameraMotionIncluded, motionVectors3D, reset
     const bool motion = character_protection(g_settings) && c.inverted >= 0;
     const bool have_flags = (motion || g_settings.fg_support) && c.has_index && safe_read(b + 445, flags, sizeof(flags));
-    c.reset = have_flags && flags[2] == 1;
+    c.reset = switched || (have_flags && flags[2] == 1);  // another viewport's camera continues no motion
     if (have_flags && flags[2] == 0 &&
         safe_read(b + 224, c.clip_to_prev, sizeof(c.clip_to_prev))) {
         c.clip_ok = true;
@@ -1223,9 +1277,11 @@ void handle_constants(const void* values, const void* frame, const void* viewpor
              c.has_index ? "with frame tokens" : "no frame tokens", c.vfov * 57.2958f, c.aspect, c.inverted, c.depth_ok ? "known" : "unknown",
              c.lin_b, c.lin_a, c.near_dist, c.position_ok ? "valid" : "invalid", pos[0], pos[1], pos[2], c.orientation_ok ? "valid" : "invalid",
              fwd[0], fwd[1], fwd[2], vp);
-        logf(Log::info, "Streamline camera: projection rows [%g %g %g %g] [%g %g %g %g] [%g %g %g %g] [%g %g %g %g], near %g, far %g", proj[0],
+        logf(Log::info,
+             "Streamline camera: projection rows [%g %g %g %g] [%g %g %g %g] [%g %g %g %g] [%g %g %g %g], near %g, far %g, %s %c%c", proj[0],
              proj[1], proj[2], proj[3], proj[4], proj[5], proj[6], proj[7], proj[8], proj[9], proj[10], proj[11], proj[12], proj[13], proj[14],
-             proj[15], planes[0], planes[1]);
+             proj[15], planes[0], planes[1], perspective_ok ? "looking along" : "not a perspective projection",
+             perspective_ok ? (persp.w < 0.0f ? '-' : '+') : ' ', perspective_ok ? "xyz"[persp.fwd] : ' ');
     }
 }
 
@@ -1439,6 +1495,17 @@ bool present_frame(uint32_t& index, bool frame_generation) {
     const uint64_t f = presented_frame(frame_generation);
     if (!f) return false;
     index = uint32_t(f);
+    return true;
+}
+
+void on_sl_constants(const void* values, const void* frame, const void* viewport) { handle_constants(values, frame, viewport); }
+
+bool projection_scales(const float view_to_clip[16], float& sx, float& sy, int* forward_axis) {
+    Perspective p;
+    if (!perspective(view_to_clip, p)) return false;
+    sx = p.sx;
+    sy = p.sy;
+    if (forward_axis) *forward_axis = p.fwd;
     return true;
 }
 

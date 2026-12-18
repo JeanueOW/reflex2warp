@@ -2699,6 +2699,42 @@ void pick_camera(Prep& p) {
     }
 }
 
+// ReShade.log, every 10 s while presented frames miss their own Streamline camera (and once at the start): a game
+// whose frame tokens and present markers disagree, or whose constants stop arriving, leaves its camera unused
+// between frames (gamepad turns are then not followed). Without Frame Generation, which shares cameras by design.
+void note_camera_pairing(const Prep& p) {
+    if (g_fg.on || !p.by_index || !hooks::g_info.sl_frame_tokens.load() || p.cam.ngx) return;
+    static uint32_t frames = 0, own = 0, older = 0, newer = 0, untokened = 0, none = 0;
+    static int32_t gap = 0;  // presented minus camera frame index, last seen
+    static int64_t since = 0;
+    static bool reported = false;
+    if (!since) since = qpc_now();
+    ++frames;
+    if (p.cam_match == 2) {
+        ++own;
+    } else if (!p.cam_match) {
+        ++none;
+    } else if (!p.cam.has_index) {
+        ++untokened;
+    } else {
+        gap = int32_t(p.present_index - p.cam.index);
+        ++(gap > 0 ? older : newer);
+    }
+    const double ms = ms_since(since);
+    if (ms < 10000.0) return;
+    if (!reported || own < frames)
+        logf(Log::info,
+             "camera pairing (%.0f s): %u of %u presented frames had their own Streamline camera; the newest camera instead: %u older, "
+             "%u newer (last gap %+d: the presented frame's index minus the camera's), %u without a frame token; no camera: %u; constants of other "
+             "viewports ignored so far: %llu",
+             ms / 1000.0, own, frames, older, newer, gap, untokened, none,
+             static_cast<unsigned long long>(hooks::g_info.sl_other_viewport_constants.load()));
+    reported = true;
+    frames = own = older = newer = untokened = none = 0;
+    gap = 0;
+    since = qpc_now();
+}
+
 bool matches_relative_depth(const Prep& p, const DepthEntry& e) {
     if (!e.tex || !e.eval_qpc || e.camera_qpc || e.frame != p.frame || !e.w || !e.h || !p.w || !p.h) return false;
     const int64_t age = qpc_now() - e.eval_qpc;
@@ -3189,6 +3225,7 @@ bool begin_frame(Prep& p, WarpStatus& st) {
     p.by_index = g_fg.by_index;
     p.present_index = g_fg.index;
     pick_camera(p);
+    note_camera_pairing(p);
 
     // This frame's HUD-less picture: the Streamline tag (valid until present: copied now), else a copy the
     // game's own command lists made before the HUD. A tag of this very frame wins; a copy made in this frame wins

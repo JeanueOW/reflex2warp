@@ -32,6 +32,16 @@ void poll();      // installs hooks for libraries loaded since the last call (pr
 // Decode one direct DLSS evaluation without publishing its pose or changing input history.
 bool decode_camera(const float world_to_view[16], const float view_to_clip[16], int inverted, camera::FrameCam& out);
 
+// The game's slSetConstants (the hook passes it on; the developer checks call it directly): its camera for camera.h.
+// The first viewport with constants is the main view until it sends none for half a second; then the next one
+// that does takes over (another level or menu can bring another viewport).
+void on_sl_constants(const void* values, const void* frame, const void* viewport);
+
+// The screen scales of a perspective projection (1 / tan of half the field of view across and up) in either storage
+// order, whichever view axis it looks along (Direct3D: z with y up; Stingray: y with z up).
+// forward_axis: 0 x, 1 y, 2 z. False when it is not a perspective projection.
+bool projection_scales(const float view_to_clip[16], float& sx, float& sy, int* forward_axis = nullptr);
+
 // Hooks a function the way the hooks above are installed: with MinHook, or with a far hook when MinHook finds
 // no free memory within 1 GB of it (see hooks.cpp). For the developer checks; shutdown() removes it.
 bool hook_function(void* target, void* detour, void** original, const char* what);
@@ -66,6 +76,7 @@ struct Info {
     std::atomic<uint64_t> ngx_camera_calls{0};  // camera matrices received from DLSS Ray Reconstruction
     std::atomic<int64_t> sl_hudless_qpc{0};  // last Streamline HUD-less tag
     std::atomic<uint64_t> dlss_calls{0}, fg_calls{0}, marker_calls{0}, sl_tag_calls{0}, sl_constants_calls{0};
+    std::atomic<uint64_t> sl_other_viewport_constants{0};  // constants of other viewports than the main view (ignored)
     std::atomic<uint64_t> fg_reports{0}, fg_matches{0};  // optional indexed evaluations and unique camera matches
     std::atomic<uint64_t> fg_hud_checks{0}, fg_hud_pairs{0};
     // From the game's Streamline constants.

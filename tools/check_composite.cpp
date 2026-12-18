@@ -1328,6 +1328,106 @@ static int check_fg_depth_pairing() {
     return 0;
 }
 
+// Streamline constants. A camera that looks along y with z up (Stingray, as in Darktide) stores its projection with
+// permuted rows: its field of view and depth must come out as with Direct3D's layout. A game that moves to another
+// viewport (another level) hands its camera over once the first viewport falls silent.
+static int check_sl_constants() {
+    using namespace r2w;
+    using namespace DirectX;
+    for (bool rh : {false, true})
+        for (bool transpose : {false, true}) {
+            const XMMATRIX m = rh ? XMMatrixPerspectiveFovRH(0.9f, 1.6f, 0.1f, 1000.0f) : XMMatrixPerspectiveFovLH(0.9f, 1.6f, 0.1f, 1000.0f);
+            XMFLOAT4X4 p;
+            XMStoreFloat4x4(&p, transpose ? XMMatrixTranspose(m) : m);
+            float sx = 0, sy = 0;
+            int axis = -1;
+            REQUIRE(hooks::projection_scales(&p._11, sx, sy, &axis));
+            REQUIRE(axis == 2 && sx == p._11 && sy == p._22);
+        }
+    // Darktide's camera as ReShade.log printed it: rows [2.89381 0 0 0] [0 0 1.0001 1] [0 5.14455 0 0] [0 0 -0.10001 0].
+    const float darktide[16] = {2.89381f, 0, 0, 0, 0, 0, 1.0001f, 1, 0, 5.14455f, 0, 0, 0, 0, -0.10001f, 0};
+    float transposed[16];
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) transposed[c * 4 + r] = darktide[r * 4 + c];
+    for (const float* m : {darktide, static_cast<const float*>(transposed)}) {
+        float sx = 0, sy = 0;
+        int axis = -1;
+        REQUIRE(hooks::projection_scales(m, sx, sy, &axis) && axis == 1 && sx == 2.89381f && sy == 5.14455f);
+    }
+    const float ortho[16] = {0.01f, 0, 0, 0, 0, 0.02f, 0, 0, 0, 0, 0.001f, 0, 0, 0, 0, 1};
+    float unused_x, unused_y;
+    REQUIRE(!hooks::projection_scales(ortho, unused_x, unused_y));
+
+    // sl::Constants and sl::ViewportHandle the way the game passes them (BaseStructure: next, GUID, version).
+    struct Buffer {
+        alignas(8) uint8_t b[512];
+    };
+    const auto guid = [](uint8_t* s, uint32_t d1, uint16_t d2, uint16_t d3, const uint8_t (&d4)[8]) {
+        std::memcpy(s + 8, &d1, 4);
+        std::memcpy(s + 12, &d2, 2);
+        std::memcpy(s + 14, &d3, 2);
+        std::memcpy(s + 16, d4, 8);
+    };
+    static const uint8_t kViewport[8] = {0x99, 0x94, 0xfb, 0xe5, 0x25, 0x69, 0xaa, 0xa4};
+    static const uint8_t kConstants[8] = {0xa9, 0x0c, 0xe0, 0xc4, 0x9e, 0xb2, 0x3a, 0xfe};
+    Buffer views[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        guid(views[i].b, 0x171b6435, 0x9b3c, 0x4fc8, kViewport);
+        const uint32_t id = i ? 77u : 2904288396u;  // character selection, then the hub
+        std::memcpy(views[i].b + 32, &id, 4);
+    }
+    const auto constants = [&](float near_plane, float far_plane, XMFLOAT3 look) {
+        Buffer v{};
+        guid(v.b, 0xdcd35ad7, 0x4e4a, 0x4bad, kConstants);
+        std::memcpy(v.b + 32, darktide, sizeof(darktide));
+        const XMVECTOR f = XMVector3Normalize(XMLoadFloat3(&look));
+        const XMVECTOR right = XMVector3Normalize(XMVector3Cross(f, XMVectorSet(0, 0, 1, 0)));  // looking along +y: +x
+        XMFLOAT3 up, r, fwd;
+        XMStoreFloat3(&up, XMVector3Cross(right, f));
+        XMStoreFloat3(&r, right);
+        XMStoreFloat3(&fwd, f);
+        const float pos[3] = {-0.251419f, 1.81456f, 1.00783f}, planes[2] = {near_plane, far_plane};
+        std::memcpy(v.b + 376, pos, 12);
+        std::memcpy(v.b + 388, &up, 12);
+        std::memcpy(v.b + 400, &r, 12);
+        std::memcpy(v.b + 412, &fwd, 12);
+        std::memcpy(v.b + 424, planes, 8);
+        v.b[444] = 0;  // depth not inverted
+        return v;
+    };
+    const float vfov = 2.0f * std::atan(1.0f / 5.14455f), aspect = 5.14455f / 2.89381f;
+    camera::FrameCam cam;
+    // Field of view and depth from the permuted matrix, also without near and far planes.
+    for (float far_plane : {1000.0f, 0.0f}) {
+        const Buffer v = constants(far_plane ? 0.1f : 0.0f, far_plane, {-0.009f, 0.999f, 0.054f});
+        hooks::on_sl_constants(v.b, nullptr, views[0].b);
+        REQUIRE(camera::find(false, 0, cam) == 1);
+        REQUIRE(std::fabs(cam.vfov - vfov) < 1e-5f && std::fabs(cam.aspect - aspect) < 1e-4f);
+        REQUIRE(std::fabs(hooks::g_info.sl_vfov.load() - vfov) < 1e-5f && ms_since(hooks::g_info.constants_qpc.load()) < 100.0);
+        REQUIRE(cam.depth_ok && std::fabs(cam.lin_a - 1.0001f) < 1e-5f && std::fabs(cam.lin_b + 0.10001f) < 1e-5f);
+        REQUIRE(std::fabs(cam.near_dist - 0.1f) < 1e-4f && cam.orientation_ok && cam.position_ok && cam.up_axis == 2);
+    }
+    // The hub's viewport: ignored while character selection still sends constants, then the camera from it.
+    const uint64_t ignored = hooks::g_info.sl_other_viewport_constants.load();
+    const Buffer hub = constants(0.1f, 1000.0f, {0.6f, 0.8f, 0.0f});
+    hooks::on_sl_constants(hub.b, nullptr, views[1].b);
+    REQUIRE(hooks::g_info.sl_other_viewport_constants.load() == ignored + 1);
+    REQUIRE(camera::find(false, 0, cam) == 1 && cam.fwd[1] > 0.99f && !cam.reset);
+    Sleep(550);
+    hooks::on_sl_constants(hub.b, nullptr, views[1].b);
+    REQUIRE(camera::find(false, 0, cam) == 1 && std::fabs(cam.fwd[0] - 0.6f) < 1e-5f && cam.reset);
+    REQUIRE(std::fabs(cam.vfov - vfov) < 1e-5f);
+    const Buffer back = constants(0.1f, 1000.0f, {-0.009f, 0.999f, 0.054f});
+    hooks::on_sl_constants(back.b, nullptr, views[0].b);
+    REQUIRE(hooks::g_info.sl_other_viewport_constants.load() == ignored + 2);
+    hooks::on_sl_constants(hub.b, nullptr, views[1].b);
+    REQUIRE(camera::find(false, 0, cam) == 1 && std::fabs(cam.fwd[0] - 0.6f) < 1e-5f && !cam.reset);
+    std::printf("Streamline constants OK: Direct3D layouts, Darktide's y-forward projection (vertical FOV %.1f deg, aspect %.3f, depth "
+                "from the matrix), orthographic rejected, viewport handover after %.0f ms of silence\n",
+                vfov * 57.29578f, aspect, 500.0);
+    return 0;
+}
+
 // Direct DLSS supplies a pose when RR runs, not a Streamline token or an input timestamp.
 // Exercise a fixed subject through left/right reversals, including a 93 ms frame.
 static int check_direct_views() {
@@ -3749,6 +3849,7 @@ int main() {
     REQUIRE(check_ue4_views() == 0);
     REQUIRE(check_ue4_motion() == 0);
     REQUIRE(check_ue4_timeline() == 0);
+    REQUIRE(check_sl_constants() == 0);
     if (messages) {
         bool ok = true;
         for (UINT64 i = 0; i < messages->GetNumStoredMessages(); ++i) {
