@@ -308,7 +308,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
             ImGui::Text("Game camera:");
             ImGui::SameLine();
             if (st.ue4_camera && st.direct_matched)
-                ImGui::TextColored(kGood, "UE4 view matrices%s", follow == 0 && s.skip_when_camera_still ? " (Frame Warp paused)" : "");
+                ImGui::TextColored(kGood, "UE4 view matrices");
             else if (st.relative_depth)
                 ImGui::TextDisabled("DLSS relative depth (no camera matrices)");
             else if (follow < 0 && (st.direct_camera || st.camera_match))
@@ -316,8 +316,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
             else if (follow < 0)
                 ImGui::TextDisabled("no game camera data (sensitivity and field of view come from the Advanced settings)");
             else
-                ImGui::TextColored(follow ? kGood : kWarn, "%s%s", camera::follow_reason(),
-                                   !follow && s.skip_when_camera_still ? " (Frame Warp paused)" : "");
+                ImGui::TextColored(follow ? kGood : kWarn, "%s", camera::follow_reason());
             if (st.relative_depth) {
                 const auto& t = st.turns;
                 if (st.overlay_mode && s.follow_game_camera && s.latency_reduction < 1 && t.relative_pictures) {
@@ -414,28 +413,8 @@ void draw_overlay(reshade::api::effect_runtime*) {
             else
                 ImGui::TextColored(kWarn, "DLSS Frame Generation: waiting for stable frame markers");
         }
-    }
 
-    if (!ImGui::CollapsingHeader("Advanced", 0)) {
-        if (g_settings_dirty && ms_since(g_settings_changed_qpc) > 500.0) {
-            save_settings();
-            g_settings_dirty = false;
-        }
-        return;
-    }
-    ImGui::Indent();
-
-    if (ImGui::CollapsingHeader("Frame generation and artefacts", 0)) {
-        changed(ImGui::Checkbox("Warp with DLSS Frame Generation on", &s.fg_support));
-        ImGui::TextDisabled("Off: Frame Warp pauses while frame generation runs.");
-        draw_clean_warp(s);
-        changed(ImGui::SliderFloat("Edge blur", &s.edge_blur, 0.0f, 2.0f, s.edge_blur < 0.05f ? "off" : "%.1f", 0));
-        ImGui::TextDisabled("Mirrors and softens the scenery at uncovered edges. Set to zero to disable.");
-        changed(ImGui::SliderFloat("First-person near exclusion", &s.near_exclude, 0.0f, 2.0f, s.near_exclude < 0.01f ? "off" : "%.2f units", 0));
-        ImGui::TextDisabled("First-person cameras only: what is nearer (hands, weapon) is not warped. Game units, usually metres.");
-    }
-
-    if (ImGui::CollapsingHeader("Details", 0)) {
+        ImGui::SeparatorText("Details");
         ImGui::Text("Frame Warp feature: %s", st.latewarp);
         yes_no("nvngx_latewarp.dll loaded by the game:", st.latewarp_dll_loaded);
         const wchar_t* folder = hooks::dlss_folder();
@@ -474,8 +453,8 @@ void draw_overlay(reshade::api::effect_runtime*) {
         else ImGui::Text("Frame %ux%u, camera pitch %.1f deg, camera data: %s", st.width, st.height, st.pitch_deg,
                          st.direct_matched ? (st.ue4_camera ? "UE4 view" : "direct DLSS") :
                          st.camera_match == 2 ? "this frame's" : st.camera_match == 1 ? "newest" : "none");
-        ImGui::Text("Depth: %s", st.depth_source == DepthSource::dlss ? "DLSS depth copy" : st.depth_match == 2 ? "this frame's Streamline tag"
-                               : st.depth_match == 1 ? "newest Streamline tag" : "no Streamline tag");
+        ImGui::Text("Depth tag: %s", st.depth_source == DepthSource::dlss ? "DLSS depth copy" : st.depth_match == 2 ? "this frame's Streamline tag"
+                                   : st.depth_match == 1 ? "newest Streamline tag" : "no Streamline tag");
         {
             int samples = 0;
             const float estimate = camera::pivot_estimate(&samples);
@@ -501,6 +480,25 @@ void draw_overlay(reshade::api::effect_runtime*) {
                     static_cast<unsigned long long>(info.sl_tag_calls.load()));
         ImGui::Text("Frames warped: %llu, recording %.2f ms, %s device", static_cast<unsigned long long>(st.frames_warped), st.record_ms,
                     st.proxy_device ? "ReShade proxy" : "native");
+    }
+
+    if (!ImGui::CollapsingHeader("Advanced", 0)) {
+        if (g_settings_dirty && ms_since(g_settings_changed_qpc) > 500.0) {
+            save_settings();
+            g_settings_dirty = false;
+        }
+        return;
+    }
+    ImGui::Indent();
+
+    if (ImGui::CollapsingHeader("Frame generation and artefacts", 0)) {
+        changed(ImGui::Checkbox("Warp with DLSS Frame Generation on", &s.fg_support));
+        ImGui::TextDisabled("Off: Frame Warp pauses while frame generation runs.");
+        draw_clean_warp(s);
+        changed(ImGui::SliderFloat("Edge blur", &s.edge_blur, 0.0f, 2.0f, s.edge_blur < 0.05f ? "off" : "%.1f", 0));
+        ImGui::TextDisabled("Mirrors and softens the scenery at uncovered edges. Set to zero to disable.");
+        changed(ImGui::SliderFloat("First-person near exclusion", &s.near_exclude, 0.0f, 2.0f, s.near_exclude < 0.01f ? "off" : "%.2f units", 0));
+        ImGui::TextDisabled("First-person cameras only: what is nearer (hands, weapon) is not warped. Game units, usually metres.");
     }
 
     if (ImGui::CollapsingHeader("Presentation", 0)) {
@@ -596,8 +594,6 @@ void draw_overlay(reshade::api::effect_runtime*) {
         changed(ImGui::SliderFloat("Weapon depth", &s.weapon_depth, 0.001f, 1.0f, "%.3f", 0));
         ImGui::EndDisabled();
         changed(ImGui::Checkbox("Pause while a mouse cursor is visible", &s.skip_when_cursor));
-        changed(ImGui::Checkbox("Pause while the game's camera does not turn with the mouse (menus, cutscenes)",
-                                &s.skip_when_camera_still));
         changed(ImGui::Checkbox("Pause in frames without DLSS", &s.skip_when_no_dlss));
     }
 

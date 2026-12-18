@@ -45,8 +45,8 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
   - **独立呈现、开启帧生成时**，0%（默认）首次显示每张画面时保留原视角，只有重复提交才补间。调高滑块会提前补偿，100% 最多提前一个输出画面间隔，上限 16.7 毫秒。如果每次提交都有新画面，0% 下几乎看不到额外的 Warp。
   - **独立呈现、关闭帧生成时**，0% 在相邻游戏帧之间补间。调高滑块会让视角更贴近最新输入，低帧率下可能加重边缘和 HUD 附近的拉伸。手柄和走动跟随游戏相机。
   - **游戏帧内、关闭帧生成时**，0% 让每帧最多追一个游戏帧的新输入（上限 16.7 毫秒），边缘补图宽度限制在屏宽的约 7% 以内。延迟有好几帧的游戏如果一直追到最新输入，快速甩镜头时每帧会转好几度，屏幕边缘出现大片镜像补图，近处物体也会出现双影。调高滑块会继续追向最新输入，100% 一直追到最新输入，只受 *Largest correction* 限制。开启帧生成时，每张画面最多前推一个画面间隔，不显示此滑块。
-- 游戏里打开菜单（游戏自己画的光标、镜头不跟鼠标转）时，插件会发现"鼠标在动、镜头不动"，自动暂停并隐藏覆盖层。
-  用手柄打开菜单时，插件还会检查 *Largest HUD share of the screen*（默认 40%）。关闭帧生成时，之前成功分离过 HUD 的来源超过上限就会触发暂停。开启帧生成时，游戏提供的 UI 透明度遮罩连续三个游戏帧超限才会触发菜单暂停。
+- 游戏里打开菜单时，如果出现鼠标光标，插件会自动暂停并隐藏覆盖层。
+  没有鼠标光标的菜单，插件会检查 *Largest HUD share of the screen*（默认 40%）。关闭帧生成时，之前成功分离过 HUD 的来源超过上限就会触发暂停。开启帧生成时，游戏提供的 UI 透明度遮罩连续三个游戏帧超限才会触发菜单暂停。
   小一些的菜单当作 HUD 保持不动。能否转动半透明面板后的场景取决于游戏提供的 HUD 数据。
 - 开启 **DLSS 帧生成**时，面板 **Status** 会显示游戏帧率、含帧生成的帧率和当前倍数。独立呈现还会显示每秒提交的 Warp 次数。倍数来自与游戏相机匹配的 DLSS-G 数据，或根据实际呈现次数估算。
   想让动画最流畅，把游戏锁在"游戏帧率 × 倍数 = 刷新率"，比如 240Hz 时 6x 配 40 帧（见"限制"）。
@@ -92,7 +92,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 
 **Warp** 表示每秒成功提交的次数。打开 ReShade 后如果覆盖层暂停，**Last active Warp** 保留最近一次读数。**Distinct pictures used** 统计每秒用到的新源画面，**Refresh** 显示屏幕刷新率。实际提交频率受 GPU 和 Windows 合成器影响，部分更新可能在屏幕刷新前被跳过。240 Hz 屏幕每秒提交 480 次，物理刷新率仍是 240 Hz，人物动画也不会因此多出新帧。
 
-看到 **UE4 view matrices**，说明插件从 D3D12 视图常量中匹配到了游戏相机。两种呈现模式都会核对投影、可用的渲染尺寸和采样偏移，再与本次 DLSS 深度配对。此时 Streamline 仍可能显示 *no current camera constants*。在 **Advanced → Details → UE4 view** 可以查看匹配帧数和漏帧原因。当前支持使用反向深度的 UE4 透视相机。游戏自定义了矩阵布局、常量只能由 GPU 读取或有多个视图同时符合条件时，可能无法匹配。
+看到 **UE4 view matrices**，说明插件从 D3D12 视图常量中匹配到了游戏相机。两种呈现模式都会核对投影、可用的渲染尺寸和采样偏移，再与本次 DLSS 深度配对。此时 Streamline 仍可能显示 *no current camera constants*。在 **Status** 的 **UE4 view** 一行可以查看匹配帧数和漏帧原因。当前支持使用反向深度的 UE4 透视相机。游戏自定义了矩阵布局、常量只能由 GPU 读取或有多个视图同时符合条件时，可能无法匹配。
 
 在 **Own presentation** 中把 **Latency reduction** 设为 0% 时，UE4 画面的每次刷新都沿同一条时间线推进。DLSS 时间戳可能有几毫秒的偏差，30 帧画面在 240 Hz 屏幕上会交替停留 7、8 或 9 次刷新。因此新画面的第一次刷新可能略早于它自己的相机，这样换帧时不会原地停一下或跳两步。偏离稳定节奏超过 4 ms（或四分之一帧）的时间戳按实测值处理。
 
@@ -135,7 +135,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
      面板里的 **Distinct pictures used** 是每秒用到的新画面数，正常应接近源画面率（含帧生成）和实际提交率中较低的一个。
      目标视角默认是"一个帧延迟之前"游戏相机的朝向和位置（见下面"两帧之间跟着游戏的相机走"）：插件测出游戏一帧从读输入到被显示的平均时间（面板里的 frame delay），
      新帧出现时正好不需要 warp，两帧之间 warp 只补这段时间里的转动和移动；Latency reduction 把这段延迟按比例拿回来。
-     游戏不在前台、出现鼠标光标、游戏镜头不跟鼠标转（菜单）、1 秒没有新帧时，覆盖层自动隐藏，看到的就是游戏原本的画面。
+     游戏不在前台、出现鼠标光标、1 秒没有新帧时，覆盖层自动隐藏，看到的就是游戏原本的画面。
   4. 呈现队列先尝试"全局实时"GPU 优先级（Windows 只允许以管理员身份运行的进程用），不行就用"高"；建队列前调用 NVIDIA 的低延迟队列提示，
      建好后通过 NvAPI 告诉驱动它是带外队列；呈现线程用 MMCSS（Games）调度。
      呈现线程默认提前 2 帧把画面交给 GPU（Frames queued ahead），每一帧的视角按它"预计显示的时刻"算，
@@ -217,9 +217,9 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | `waiting for the game's first DLSS frame` | 还没看到 DLSS 运行：确认 DLSS 已开；NGX hooked 应为 yes |
 | `DLSS Frame Generation is on: Frame Warp pauses` | Advanced → Frame generation and artefacts 里的 Warp with DLSS Frame Generation on 关着：打开它，或者关掉帧生成 |
 | `DLSS Frame Generation: waiting for stable frame markers` | 帧生成开着，但还没法按游戏的 Reflex 标记把它的 Present 分组；一般几秒内就会稳定。一直这样的话请提 issue，附上 `ReShade.log` 里 `frame generation:` 开头的行 |
-| `Last second` 和 `Last active second` | 游戏帧内模式按秒显示 Warp 和 HUD 分离比例。**Advanced → Details** 显示与相机匹配的帧组数。可在 `ReShade.log` 搜索 `FG timing:` 和 `FG UI inputs:` 查看跳过补偿的原因和 UI 采集情况。 |
+| `Last second` 和 `Last active second` | 游戏帧内模式按秒显示 Warp 和 HUD 分离比例。**Status** 显示与相机匹配的帧组数。可在 `ReShade.log` 搜索 `FG timing:` 和 `FG UI inputs:` 查看跳过补偿的原因和 UI 采集情况。 |
 | `HUD: waiting for a mask` | **独立呈现**正在等待 HUD 数据，重复刷新时会保持当前画面不动。如果持续出现，请检查 **Advanced → HUD and weapon** 中的两个 HUD 来源是否都已开启，并在 `ReShade.log` 中搜索 `FG HUD:`。 |
-| `mouse helper ... is not running` | 在 **Advanced → Details → Mouse helper** 查看启动错误或退出码，在 `ReShade.log` 搜索 `mouse helper` 可以看到找过哪些目录。`reflex2warp_input.exe` 要放在插件旁边，也要确认没有被安全软件拦截。装了 REFramework 的游戏（RE 引擎）里，Windows 会把游戏的 DLL 记成 `_storage_` 里的副本，插件会到自己真正所在的目录去找，所以两个文件都放在游戏目录就行。显示 `running (Raw Input)` 后，移动鼠标时 *Motion events* 应持续增加。如果显示 `exited (code 0x…)`，请提 issue，附上 `ReShade.log` 里含 `mouse helper` 的行 |
+| `mouse helper ... is not running` | 在 **Status** 的 **Mouse helper** 一行查看启动错误或退出码，在 `ReShade.log` 搜索 `mouse helper` 可以看到找过哪些目录。`reflex2warp_input.exe` 要放在插件旁边，也要确认没有被安全软件拦截。装了 REFramework 的游戏（RE 引擎）里，Windows 会把游戏的 DLL 记成 `_storage_` 里的副本，插件会到自己真正所在的目录去找，所以两个文件都放在游戏目录就行。显示 `running (Raw Input)` 后，移动鼠标时 *Motion events* 应持续增加。如果显示 `exited (code 0x…)`，请提 issue，附上 `ReShade.log` 里含 `mouse helper` 的行 |
 | `finding the native command list behind ReShade's proxy failed` | ReShade 版本不对，换最新的完整插件版 |
 | `RTSS: Windows composition` | **Own presentation** 检测到 RivaTuner Statistics Server（RTSS），改由 Windows 11 合成画面，避免两条呈现队列冲突。独立画面可能盖住 RTSS 的屏显数据，需要查看时可选 **In the game's frames**。 |
 | `RTSS detected. Windows composition is unavailable.` | 当前系统或驱动无法用这种方式呈现。插件会临时使用 **In the game's frames**，保留已保存的偏好。先选 **In the game's frames**，再选回 **Own presentation** 即可重试。在 `ReShade.log` 里搜索 `RTSS compatibility` 可以查看原因。 |

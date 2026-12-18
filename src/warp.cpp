@@ -2562,16 +2562,12 @@ void handle_keys() {
     if (key_pressed(g_settings.calibrate_key, calibrate_down)) g_warp.toggle_calibration();
 }
 
-// The mouse moves but the game's camera does not turn with it (a menu that draws the game's own cursor).
-bool camera_ignores_mouse() { return g_settings.skip_when_camera_still && camera::follows_mouse() == 0; }
-
 const char* skip_reason(bool foreground) {
     const bool testing = g_settings.test_yaw != 0.0f;
     if (!g_settings.enabled) return "off (press the toggle key, F8 by default)";
     if (g_calibrating) return "paused while calibrating";
     if (!testing && !foreground) return "paused: the game is not the foreground window";
     if (!testing && g_settings.skip_when_cursor && cursor_visible()) return "paused: mouse cursor visible (menu or ReShade overlay)";
-    if (!testing && camera_ignores_mouse()) return camera::follow_reason();
     if (g_fg.on && !g_settings.fg_support) return "paused: DLSS Frame Generation is on (warping with it is off under Advanced)";
     if (g_settings.skip_when_no_dlss && ms_since(hooks::g_info.dlss_qpc.load()) > 250.0) return "paused: no DLSS in this frame";
     if (!testing && !g_input.alive()) return "paused: mouse helper (reflex2warp_input.exe) is not running";
@@ -4962,9 +4958,6 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         } else if (wanted && !testing && g_settings.skip_when_cursor && cursor_visible()) {
             wanted = false;
             std::snprintf(hide, sizeof(hide), "mouse cursor visible");
-        } else if (wanted && !testing && camera_ignores_mouse()) {
-            wanted = false;
-            std::snprintf(hide, sizeof(hide), "%s", camera::follow_reason());
         }
         if (g_dev.removed.load()) break;
         if (!wanted || !have_set || !g_dev.ready.load()) {
@@ -5424,8 +5417,7 @@ void log_camera_changes() {
     const int follow = camera::follows_mouse();
     if (follow != last_follow) {
         if (last_follow != -2 && ms_since(last_follow_log) > 2000.0) {
-            logf(Log::info, "game camera: %s%s", follow < 0 ? "waiting for camera data or input" : camera::follow_reason(),
-                 !follow && g_settings.skip_when_camera_still ? ", Frame Warp pauses" : "");
+            logf(Log::info, "game camera: %s", follow < 0 ? "waiting for camera data or input" : camera::follow_reason());
             last_follow_log = qpc_now();
         }
         last_follow = follow;

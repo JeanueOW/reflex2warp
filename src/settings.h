@@ -58,7 +58,6 @@ struct Settings {
 
     // When not to warp.
     bool skip_when_cursor = true;   // a visible mouse cursor means a menu: the mouse does not turn the camera
-    bool skip_when_camera_still = true;  // the mouse moves but the game's camera does not turn (menus with the game's own cursor)
     bool skip_when_no_dlss = false; // only warp frames in which DLSS ran
 
     // HUD handling.

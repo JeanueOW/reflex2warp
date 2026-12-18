@@ -44,7 +44,6 @@ void each(Settings& s, F&& f) {
     f("UseReflexMarkers", s.use_markers);
     f("PresentsAgo", s.presents_ago);
     f("SkipWhenCursorVisible", s.skip_when_cursor);
-    f("SkipWhenCameraIgnoresMouse", s.skip_when_camera_still);
     f("SkipWhenNoDlss", s.skip_when_no_dlss);
     f("HudEnable", s.hud_enable);
     f("HudStreamline", s.hud_streamline);

@@ -1587,7 +1587,7 @@ static int check_direct_views() {
     REQUIRE(!chosen_pivot());
     const auto before_switch = picture(16);
     send(17, 704, 0);
-    REQUIRE(!camera_ignores_mouse() && !presenter_view(before_switch.first_shown + 10 * ms, before_switch).valid);
+    REQUIRE(camera::follows_mouse() != 0 && !presenter_view(before_switch.first_shown + 10 * ms, before_switch).valid);
     for (int i = 1; i <= 4; ++i) send(17 + i, 704 + 27 * i, i * 0.04f);
     REQUIRE(std::fabs(chosen_pivot() - pivot) < 0.003f);
     const auto sweep = [&](int id, bool sampled) {
