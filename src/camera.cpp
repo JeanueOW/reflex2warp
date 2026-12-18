@@ -287,11 +287,17 @@ void on_constants(const FrameCam& c) {
     if (c.has_index)
         for (int i = 0; i < kFrames && slot < 0; ++i)
             if (g_frames[i].valid && g_frames[i].has_index && g_frames[i].index == c.index) slot = i;
+    // A second constants call for the same frame may not repeat the preceding
+    // legacy tags. Keep the association, but never renew the resource's lifetime.
+    const uint64_t prior_batch = slot >= 0 && !c.ngx && !c.reset && c.orientation_ok &&
+        g_frames[slot].orientation_ok && c.qpc >= g_frames[slot].qpc && c.qpc - g_frames[slot].qpc <= qpc_freq() / 250
+        ? g_frames[slot].tag_batch : 0;
     if (slot < 0) {
         slot = g_next;
         g_next = (g_next + 1) % kFrames;
     }
     g_frames[slot] = c;
+    if (!c.tag_batch) g_frames[slot].tag_batch = prior_batch;
     if (c.ngx)
         g_frames[slot].shot = g_prev.valid && c.qpc - g_prev.qpc <= qpc_freq() / 10 ? g_prev.shot : c.qpc;
     g_frames[slot].valid = true;
@@ -428,6 +434,8 @@ float dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + 
 struct Sample {
     int64_t t;
     uint64_t present;
+    uint32_t index;
+    bool has_index;
     float fwd[3];
     float pitch;
     bool pos_ok;
@@ -518,6 +526,8 @@ Pose pose_of(const FrameCam& c) {
     if (!c.valid || !c.orientation_ok || !c.input_qpc) return o;
     o.ok = true;
     o.ngx = c.ngx;
+    o.has_index = c.has_index;
+    o.index = c.index;
     o.axis = c.up_axis;
     o.up_side = c.up[c.up_axis] < 0.0f ? -1.0f : 1.0f;
     std::memcpy(o.fwd, c.fwd, sizeof(o.fwd));
@@ -587,6 +597,8 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
             Sample& e = s[n++];
             e.t = f.input_qpc;
             e.present = f.present;
+            e.has_index = f.has_index;
+            e.index = f.index;
             std::memcpy(e.fwd, f.fwd, sizeof(e.fwd));
             e.pitch = f.pitch;
             e.pos_ok = f.position_ok;
@@ -633,6 +645,11 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
     const float jump = std::max(50.0f * base.scale, base.ngx ? 0.25f * orbit : 0.0f);
     Rel r[kFrames];
     for (int i = 0; i < n; ++i) r[i] = relative(base, s[i], flip, moves, orbit);
+    const auto within_gap = [&](int i) {
+        const bool adjacent = options.grouped && !base.ngx && base.has_index && s[i].has_index &&
+                              s[i - 1].has_index && s[i].index == s[i - 1].index + 1;
+        return s[i].t - s[i - 1].t <= sample_gap_limit(adjacent);
+    };
     const auto cut = [&](int i) {
         if (base.ngx && s[i].present != s[i - 1].present + base.present_step) return true;
         const Rel& a = r[i - 1];
@@ -673,7 +690,7 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
         if ((qpc < bt && !(base.ngx && options.before_picture)) || qpc - bt > qpc_freq() / 4 || s[0].t > bt) return false;
         for (int i = 1; i < n && s[i - 1].t < qpc; ++i) {
             if (s[i].t <= bt) continue;
-            if (s[i].t - s[i - 1].t > qpc_freq() / 10 || cut(i)) return false;
+            if (!within_gap(i) || cut(i)) return false;
         }
     }
     // An exact endpoint can land in either branch below. Accept only the
@@ -698,7 +715,7 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
         const bool discontinuous = cut(b);
         if (s[b - 1].t <= bt && s[b].t > bt) out.phase = float(qpc - bt) / float(s[b].t - bt);
         else if (qpc < bt && s[b].t == bt) out.phase = float(bt - qpc) / float(bt - s[b - 1].t);
-        out.sampled = qpc == s[b - 1].t || (!discontinuous && s[b].t - s[b - 1].t <= qpc_freq() / 10);
+        out.sampled = qpc == s[b - 1].t || (!discontinuous && within_gap(b));
         if (discontinuous) {  // not through a cut: the nearer camera
             set(u < 0.5f ? a : c);
         } else {
@@ -749,7 +766,7 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
         }
         const int64_t ahead = std::min({qpc - s[n - 1].t, span, budget});
         if (s[n - 1].t == bt && span > 0) out.phase = float(ahead) / float(span);
-        if (span > 0 && ahead > 0 && (!(in_game || base.ngx) || span <= qpc_freq() / 10)) {
+        if (span > 0 && ahead > 0 && (!(in_game || base.ngx) || within_gap(n - 1))) {
             const float k = float(double(ahead) / double(span));
             // Raw mouse continuation adds its own orbit. Extrapolating the preceding turn's eye
             // movement as well would apply that orbit twice, even after a stop or reversal.

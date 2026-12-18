@@ -480,6 +480,8 @@ void draw_overlay(reshade::api::effect_runtime*) {
                     static_cast<unsigned long long>(info.sl_tag_calls.load()));
         ImGui::Text("Frames warped: %llu, recording %.2f ms, %s device", static_cast<unsigned long long>(st.frames_warped), st.record_ms,
                     st.proxy_device ? "ReShade proxy" : "native");
+        ImGui::SetItemTooltip("Counts each picture submitted with a valid warp view once, including generated pictures.\n"
+                              "Repeated refreshes of the same picture do not increase this count. A still camera can give zero motion.");
     }
 
     if (!ImGui::CollapsingHeader("Advanced", 0)) {

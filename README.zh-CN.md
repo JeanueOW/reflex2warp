@@ -11,7 +11,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 插件优先从 Streamline 或 DLSS 读取相机矩阵。在兼容的虚幻引擎 4 游戏里，还可以从着色器使用的视图常量中获取相机。缺少矩阵时，请手动设置视野，并用 F9 校准鼠标。关闭帧生成后，插件仍可用 DLSS 深度保护人物，独立呈现还能从背景运动估计转向。
 
 > [!IMPORTANT]
-> **实验性项目。** 目前已在 **Monster Hunter Wilds: Ascendance Beta test**（怪物猎人荒野：凌越 测试版）、**Onimusha: Way of the Sword**（鬼武者）、**Vodka** 和 **Stellar Blade**（剑星）中测试。普通版《怪物猎人荒野》尚未测试。欢迎[反馈其他游戏的测试结果](https://github.com/JeanueOW/reflex2warp/issues)。
+> **实验性项目。** 目前已在 **Monster Hunter Wilds: Ascendance Beta test**（怪物猎人荒野：凌越 测试版）、**Onimusha: Way of the Sword**（鬼武者）、**Vodka**、**Stellar Blade**（剑星）和 **Warhammer 40,000: Darktide**（战锤 40K：暗潮）中测试。普通版《怪物猎人荒野》尚未测试。欢迎[反馈其他游戏的测试结果](https://github.com/JeanueOW/reflex2warp/issues)。
 
 > [!WARNING]
 > **只用于单机/离线游戏。** 插件会挂钩游戏的 NVIDIA 库（NGX、Streamline、NvAPI），在有反作弊的联网游戏里可能导致封号。
@@ -152,6 +152,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 - **帧生成**按相邻两次 Reflex 呈现标记分组。跟随游戏相机时，插件按画面在组内的位置计算视角，避免给延迟到达的画面叠加新一轮鼠标转向。
   动态多帧生成的倍数可以逐组变化。如果 DLSS-G 提供了生成帧序号、数量和相机变换矩阵，插件会核对近期的 Streamline 相机。只有矩阵唯一匹配且呈现标记指向同一帧时，才采用该组报告的倍数。数据缺失或匹配不唯一时，仍按呈现次数估算。组内不会中途改倍数。
   如果游戏只在提交 Streamline 标签时提供深度、运动矢量或无 HUD 画面，插件会尽可能按帧编号保存快照，供同组画面共用。相机不连续或人物保护所需的深度已过期时，跳过本次补偿。
+  有些游戏给深度和无 HUD 画面打标签时不带帧号。如果标签在呈现时仍然有效，且游戏紧接着在同一线程、同一视口提交了带帧号的相机，插件会尝试按该相机配对。只在匹配帧组的第一张画面读取游戏资源，组内后续画面使用插件保存的副本。标签自带的帧号优先。
   游戏没有给 Streamline 标记深度时，插件按 Reflex 呈现标记为每组画面匹配 DLSS 超分辨率深度。如果 GPU 还在写入本组深度，生成帧可以暂用上一组的深度和人物遮罩。仅限帧号相邻、镜头连续且数据不超过 100 毫秒的情况。游戏原帧不会借用上一组数据。
   如果收不到 Streamline 的无 HUD 标签，插件可直接从 DLSS-G 采集全尺寸无 HUD 画面和 UI 透明度。使用这一路数据时，**Status** 会显示 *DLSS-G UI alpha*。如果数据短暂中断，插件可能保留原画面，避免 HUD 跟着镜头移动。
   在 SDR 下，两种呈现模式都读取 DLSS-G 界面图层每个像素的透明度。插件对比同一次 DLSS-G 调用中带 HUD 和不带 HUD 的画面来计算界面颜色，避免单独的界面贴图颜色不匹配。接近不透明的文字保持固定，半透明底板后的场景仍能随镜头移动，**HUD border** 不会扩大这个图层。缺少带 HUD 的参考画面或格式不匹配时，插件会用当前画面和无 HUD 画面估算颜色，快速转动镜头时可能有偏差。HDR 和差异遮罩沿用原来的处理方式。
@@ -206,6 +207,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | Onimusha: Way of the Sword（鬼武者） | RE 引擎，装了 REFramework：它会把游戏的 DLL 记成 `_storage_` 里的副本，从 v0.4.1 起插件到自己真正所在的目录找鼠标辅助程序和设置。无 HUD 画面在游戏开始画 HUD 之前拷下。HDR 输出（RenoDX）正常，`nvngx_latewarp.dll` 310.7.0。 |
 | Vodka | 开启和关闭 DLSS 帧生成时均测试过两种呈现模式，包括 6 倍多帧生成。 |
 | Stellar Blade（剑星） | 实测在 Streamline 没有提供相机常量时仍能识别 UE4 相机。可在 **Status** 中查看 **UE4 view matrices**。同时使用 DLSS 5 插件和帧生成时，请留意转镜头时的 HUD 偏色和独立呈现下的卡顿。 |
+| Warhammer 40,000: Darktide（战锤 40K：暗潮） | 关闭 DLSS 帧生成时，实测用手柄转动镜头可正常触发 Warp。请保持 **Advanced → Camera → Between frames, follow the game's camera** 开启。开启帧生成时曾出现跳过 Warp 的情况，v0.7.3 的修复仍待实机复测。 |
 
 在别的游戏里试过？欢迎[提 issue](https://github.com/JeanueOW/reflex2warp/issues) 说一下结果，不能用也请说。
 
@@ -218,6 +220,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | `DLSS Frame Generation is on: Frame Warp pauses` | Advanced → Frame generation and artefacts 里的 Warp with DLSS Frame Generation on 关着：打开它，或者关掉帧生成 |
 | `DLSS Frame Generation: waiting for stable frame markers` | 帧生成开着，但还没法按游戏的 Reflex 标记把它的 Present 分组；一般几秒内就会稳定。一直这样的话请提 issue，附上 `ReShade.log` 里 `frame generation:` 开头的行 |
 | `Last second` 和 `Last active second` | 游戏帧内模式按秒显示 Warp 和 HUD 分离比例。**Status** 显示与相机匹配的帧组数。可在 `ReShade.log` 搜索 `FG timing:` 和 `FG UI inputs:` 查看跳过补偿的原因和 UI 采集情况。 |
+| `Frames warped` | 两种模式都按成功提交且有有效 Warp 视角的画面累计，包含生成帧。同一张画面重复刷新只计一次，暂停和切换模式会保留累计值。如果打开面板会暂停捕获，先关面板转动镜头，再打开对比。开启帧生成后计数不变时，可在 `ReShade.log` 查看 `FG depth:` 和 `FG timing:`。 |
 | `HUD: waiting for a mask` | **独立呈现**正在等待 HUD 数据，重复刷新时会保持当前画面不动。如果持续出现，请检查 **Advanced → HUD and weapon** 中的两个 HUD 来源是否都已开启，并在 `ReShade.log` 中搜索 `FG HUD:`。 |
 | `mouse helper ... is not running` | 在 **Status** 的 **Mouse helper** 一行查看启动错误或退出码，在 `ReShade.log` 搜索 `mouse helper` 可以看到找过哪些目录。`reflex2warp_input.exe` 要放在插件旁边，也要确认没有被安全软件拦截。装了 REFramework 的游戏（RE 引擎）里，Windows 会把游戏的 DLL 记成 `_storage_` 里的副本，插件会到自己真正所在的目录去找，所以两个文件都放在游戏目录就行。显示 `running (Raw Input)` 后，移动鼠标时 *Motion events* 应持续增加。如果显示 `exited (code 0x…)`，请提 issue，附上 `ReShade.log` 里含 `mouse helper` 的行 |
 | `finding the native command list behind ReShade's proxy failed` | ReShade 版本不对，换最新的完整插件版 |

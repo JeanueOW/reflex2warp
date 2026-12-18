@@ -7,7 +7,7 @@ English | [简体中文](README.zh-CN.md)
 Reflex2Warp brings Frame Warp (NVIDIA's Latewarp runtime, the technology behind Reflex 2) to D3D12 games that use DLSS but never shipped with it. The add-on captures each game frame and can update the camera at your display's refresh rate. This can smooth out turning and movement even with the game capped at 30 fps, whether you play with a mouse, a gamepad or the keyboard. When the HUD can be told apart from the 3D image, the HUD stays in place while the world turns. It also works with DLSS Frame Generation, including Multi Frame Generation.
 
 > [!IMPORTANT]
-> **Experimental.** Testing so far covers **Monster Hunter Wilds: Ascendance Beta test**, **Onimusha: Way of the Sword**, **Vodka** and **Stellar Blade**. The regular release of Monster Hunter Wilds remains untested. Please [report results from other games](https://github.com/JeanueOW/reflex2warp/issues).
+> **Experimental.** Testing so far covers **Monster Hunter Wilds: Ascendance Beta test**, **Onimusha: Way of the Sword**, **Vodka**, **Stellar Blade** and **Warhammer 40,000: Darktide**. The regular release of Monster Hunter Wilds remains untested. Please [report results from other games](https://github.com/JeanueOW/reflex2warp/issues).
 
 > [!WARNING]
 > **Single-player and offline games only.** The add-on hooks the game's NVIDIA libraries (NGX, Streamline, NvAPI). In online games with anti-cheat this can get your account banned.
@@ -141,6 +141,8 @@ When the game tags no depth for Streamline, Reflex2Warp matches DLSS Super Resol
 
 When a game provides depth, motion vectors or a HUD-less image only while tagging them in Streamline, the add-on saves available copies by frame number for the group. It skips correction when the game cameras are discontinuous or the depth needed for character protection has gone stale.
 
+Some games send depth and HUD-less images without frame numbers. If those tags remain valid until presentation and immediately precede a numbered camera on the same thread and viewport, Reflex2Warp can match them to that camera. It reads them on the first picture of the matching group and uses its own copies for the rest. Explicit frame numbers take priority.
+
 With Frame Generation, both presentation modes prefer the game's UI alpha mask. If Streamline supplies no HUD-less tag, the add-on can capture a full-size HUD-less scene and UI alpha directly from DLSS-G. **Status** shows *DLSS-G UI alpha* when this works. A short gap in this source can leave a picture unwarped to keep the HUD still.
 
 In SDR, both presentation modes use the opacity of each DLSS-G UI pixel. The add-on measures the UI colour from the pictures with and without the HUD in the same DLSS-G call. This lets the scene move behind translucent panels without relying on the colour of a separate UI texture. Nearly opaque letters stay fixed, and **HUD border** does not expand this layer. If the picture with the HUD is unavailable or incompatible, the add-on estimates the colour from the current picture and the HUD-less scene. Fast motion can make this estimate less accurate. HDR and difference masks keep their existing coverage rules.
@@ -177,6 +179,7 @@ The details are in the commented source: [src/warp.cpp](src/warp.cpp) (capture, 
 | Onimusha: Way of the Sword | RE Engine, with REFramework installed: REFramework lists the game's DLLs in its `_storage_` copies, and since v0.4.1 Reflex2Warp finds its mouse helper and settings next to its real file. The HUD-less picture is copied just before the game draws its HUD. HDR output (RenoDX) works, `nvngx_latewarp.dll` 310.7.0. |
 | Vodka | Tested both presentation modes with DLSS Frame Generation off and on, including 6x Multi Frame Generation. |
 | Stellar Blade | The UE4 camera was detected even when Streamline supplied no camera constants. Check **Status** for **UE4 view matrices**. With the DLSS 5 add-on and Frame Generation both active, watch for HUD colour shifts during turns and stutter in **Own presentation**. |
+| Warhammer 40,000: Darktide | With DLSS Frame Generation off, Frame Warp smoothed gamepad turns. Keep **Advanced → Camera → Between frames, follow the game's camera** enabled. The v0.7.3 fix for skipped warps with Frame Generation on still needs in-game confirmation. |
 
 Tried it in another game? Please [open an issue](https://github.com/JeanueOW/reflex2warp/issues) with the results, even if it did not work.
 
@@ -189,6 +192,7 @@ Tried it in another game? Please [open an issue](https://github.com/JeanueOW/ref
 | `DLSS Frame Generation is on: Frame Warp pauses` | *Warp with DLSS Frame Generation on* is off under **Advanced → Frame generation and artefacts**. Turn it on, or turn Frame Generation off. |
 | `DLSS Frame Generation: waiting for stable frame markers` | Frame Generation is on, but its presents cannot be grouped by the game's Reflex markers yet. This usually settles within a few seconds; if it stays, please open an issue with the `frame generation:` lines from `ReShade.log`. |
 | `Last second` and `Last active second` | In the game's frames, the panel reports the share of pictures warped and the share with HUD separation. **Status** shows how many groups matched the camera. Check `FG timing:` and `FG UI inputs:` in `ReShade.log` for skipped pictures and missing UI data. |
+| `Frames warped` | Both modes count each picture submitted with a valid warp view once, including generated pictures. Repeated refreshes do not add to the total. The count survives pauses and mode switches. If the panel pauses capture, close it, turn the camera, then reopen it to compare. With Frame Generation, check `FG depth:` and `FG timing:` in `ReShade.log` if the count stays flat. |
 | `HUD: waiting for a mask` | **Own presentation** is keeping the current picture still while HUD data is missing. If this persists, check that both HUD sources are enabled under **Advanced → HUD and weapon** and look for `FG HUD:` in `ReShade.log`. |
 | `mouse helper ... is not running` | **Mouse helper** under **Status** shows the launch error or exit code; search `ReShade.log` for `mouse helper` to see which folders were searched. Keep `reflex2warp_input.exe` next to the add-on, and check that security software did not block it. With REFramework (RE Engine games), Windows lists the game's DLLs in its `_storage_` copies; Reflex2Warp looks next to the add-on's real file, so keep both files in the game's folder. Once the status says `running (Raw Input)`, *Motion events* should rise as you move the mouse. If it says `exited (code 0x…)`, please open an issue with the `mouse helper` lines from `ReShade.log`. |
 | `finding the native command list behind ReShade's proxy failed` | Wrong ReShade version. Install the latest ReShade with full add-on support. |

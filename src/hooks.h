@@ -37,6 +37,9 @@ bool decode_camera(const float world_to_view[16], const float view_to_clip[16], 
 // that does takes over (another level or menu can bring another viewport).
 void on_sl_constants(const void* values, const void* frame, const void* viewport);
 
+// The same legacy slSetTag decoder used by the hook, for the developer checks.
+void on_sl_tags(const void* viewport, const void* tags, uint32_t count, void* cmd);
+
 // The screen scales of a perspective projection (1 / tan of half the field of view across and up) in either storage
 // order, whichever view axis it looks along (Direct3D: z with y up; Stingray: y with z up).
 // forward_axis: 0 x, 1 y, 2 z. False when it is not a perspective projection.

@@ -17,6 +17,7 @@ struct FrameCam {
     bool ue4 = false;      // UE4 view uniforms paired to this evaluation
     bool reset = false;    // the game invalidated temporal history
     uint32_t index = 0;    // Streamline frame index (frame token)
+    uint64_t tag_batch = 0;  // adjacent unnumbered tags of this view, if any (never a replacement for a frame token)
     uint64_t present = 0;  // the add-on's present count when the constants arrived
     int64_t qpc = 0;
     int64_t shot = 0;  // first evaluation of this continuous direct camera
@@ -87,6 +88,8 @@ bool take_sensitivity_update();
 struct Pose {
     bool ok = false;
     bool ngx = false;
+    bool has_index = false;
+    uint32_t index = 0;  // game frame at the end of this FG group
     uint32_t present_step = 1;  // direct evaluations are one game frame (one FG group) apart
     int axis = 1;          // the world's up axis
     float up_side = 1.0f;  // +1: up is that axis' positive direction
@@ -98,6 +101,12 @@ struct Pose {
     int64_t t = 0;       // the frame's input time (FrameCam::input_qpc)
 };
 Pose pose_of(const FrameCam& c);
+
+// At 15 pictures/s with 2x FG, adjacent real camera samples can be 133 ms apart.
+// Only extend the normal gap limit for verified neighbours. This never extends the prediction horizon.
+inline int64_t sample_gap_limit(bool adjacent_fg_frames) {
+    return qpc_freq() / (adjacent_fg_frames ? 6 : 10);
+}
 
 // Whether two consecutive game cameras can describe the same continuous motion.
 bool continuous(const Pose& a, const Pose& b, float orbit = 0.0f);
@@ -134,6 +143,7 @@ struct MotionOptions {
     // A target on one continuous timeline (UE4 own presentation) can come before a direct frame's camera:
     // between the previous camera of the same shot and this one, never further back.
     bool before_picture = false;
+    bool grouped = false;  // adjacent tokened cameras may straddle a slow FG group
 };
 bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, MotionOptions options = {});
 

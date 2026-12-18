@@ -56,6 +56,7 @@ struct SlTag {
     uint32_t extent[4] = {};                    // top, left, width, height (all 0: the whole texture)
     bool has_index = false;                     // tagged for a frame token (slSetTagForFrame)
     uint32_t index = 0;                         // that frame's index
+    uint64_t tag_batch = 0;                     // legacy slSetTag calls immediately preceding a camera on this thread
 };
 
 // True while the add-on records its own commands into a command list (the HUD tracker ignores them).

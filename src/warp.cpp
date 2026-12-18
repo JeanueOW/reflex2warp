@@ -467,15 +467,17 @@ void store_matrix(float* dst, const float (&m)[32]) {
     _mm_sfence();
 }
 
-void write_matrix_view(float* dst, const CamParams& c, const View& v) {
-    if (!dst) return;
+bool write_matrix_view(float* dst, const CamParams& c, const View& v) {
+    if (!dst) return false;
     float m[32];
     build_matrix(m, c, v);
-    if (!finite_matrix(m)) {
+    const bool finite = finite_matrix(m);
+    if (!finite) {
         std::memset(m, 0, sizeof(m));
         for (int i = 0; i < 4; ++i) m[i * 5] = m[16 + i * 5] = 1.0f;
     }
     store_matrix(dst, m);
+    return finite && v.valid;
 }
 
 // The view turned by the mouse, from the counts the frame was rendered with to (x, y).
@@ -730,6 +732,7 @@ struct TagEntry {
     uint32_t extent[4] = {};  // top, left, width, height
     bool has_index = false;
     uint32_t index = 0;
+    uint64_t tag_batch = 0;   // legacy tags adjacent to a particular Streamline camera
     uint64_t present = 0;     // g_presents when it was tagged
     int64_t qpc = 0;
     int64_t scene_tag = 0;    // exact tag that preceded the finished UI draw, even if tokens repeat
@@ -837,7 +840,17 @@ bool g_calibrating = false;
 int64_t g_calib_x0 = 0;
 char g_calib_result[128] = "";
 int64_t g_hist_x[32] = {}, g_hist_y[32] = {}, g_hist_qpc[32] = {};
-uint64_t g_frames_warped = 0;
+// One per input picture, including generated pictures. Count only after a successful submission
+// (and Present on the presenter thread). A repeat can be the first refresh with a usable view.
+std::atomic<uint64_t> g_frames_warped{0};
+struct PictureWarp {
+    bool counted = false;
+    void submitted(const CamParams& cam, bool valid_view) {
+        if (counted || cam.hold_picture || cam.missing_subject_depth || !valid_view) return;
+        counted = true;
+        ++g_frames_warped;
+    }
+};
 float g_last_coverage = -1.0f;
 uint64_t g_hud_untrusted_until = 0;
 // HUD-less pictures (by source) that have kept a real HUD in place: when more of the screen than the limit differs
@@ -992,7 +1005,7 @@ struct FgState {
     uint64_t batches = 0, reported = 0;
     struct FrameDepth {  // pictures with the DLSS depth of their own game frame (depth_copy_for), and when it was
         uint64_t frames = 0;  // evaluated relative to that frame's Streamline camera
-        uint64_t cached = 0, pending = 0, bridged = 0, unmatched = 0;
+        uint64_t cached = 0, pending = 0, bridged = 0, unmatched = 0, legacy = 0, legacy_color = 0;
         float min_ms = 0.0f, max_ms = 0.0f;
     } depth;
     bool logged_depth = false, logged_warmup = false;
@@ -1113,8 +1126,9 @@ void track_fg() {
              "(evaluated %.1f to %.1f ms from its camera)", g_fg.recovered, g_fg.untimed,
              g_fg.paired_depth, g_fg.protected_pictures, g_fg.depth.frames, g_fg.depth.min_ms, g_fg.depth.max_ms);
         logf(Log::info, "FG depth: %llu cached pictures, %llu writes pending (%llu covered by adjacent depth and character mask), "
-             "%llu without a matching copy, %llu busy ring skips", g_fg.depth.cached, g_fg.depth.pending, g_fg.depth.bridged,
-             g_fg.depth.unmatched, g_depth_busy.exchange(0));
+             "%llu without a matching copy, %llu busy ring skips, legacy tags paired by camera: %llu depth, %llu HUD-less",
+             g_fg.depth.cached, g_fg.depth.pending, g_fg.depth.bridged, g_fg.depth.unmatched, g_depth_busy.exchange(0),
+             g_fg.depth.legacy, g_fg.depth.legacy_color);
         g_fg.depth = {};
         const auto& m = g_fg.misses;
         logf(Log::info, "FG timing: %llu/%llu groups with a matched count, %llu/%llu indexed evaluations matched a camera; "
@@ -1411,6 +1425,7 @@ bool camera_view_at(CamParams& c, int64_t aim, int64_t now, bool mouse, bool mov
     camera::Motion m;
     camera::MotionOptions options;
     options.in_game = in_game;
+    options.grouped = c.grouped;
     options.before_picture = before_picture;
     options.orbit = c.direct || c.grouped ? c.orbit : 0.0f;
     options.fit_local = c.direct && c.depth && c.orbit == 0 && g_settings.pivot_mode == 0;
@@ -1632,7 +1647,10 @@ View presenter_view(int64_t at, CamParams c, GroupRefresh* step = nullptr) {
     return c.direct ? limit_game_view(c, v, false) : v;
 }
 
-void write_presenter_matrix(float* dst, const CamParams& c, int64_t now) { write_matrix_view(dst, c, presenter_view(now, c)); }
+// False when there is no view to warp to (the matrix then shows the picture as it is).
+bool write_presenter_matrix(float* dst, const CamParams& c, int64_t now) {
+    return write_matrix_view(dst, c, presenter_view(now, c));
+}
 
 // Interpolated pictures and unindexed DLSS cameras have uncertain scene timing. Limit the
 // exposed edge at a distant plane, with a separate budget for translation at the pivot.
@@ -2576,7 +2594,6 @@ const char* skip_reason(bool foreground) {
 
 void publish(WarpStatus& st, uint64_t frame) {
     st.presents = frame;
-    st.frames_warped = g_frames_warped;
     st.proxy_device = g_dev.proxy;
     st.latewarp_dll_loaded = g_latewarp_dll;
     std::snprintf(st.latewarp, sizeof(st.latewarp), "%s", g_lw.status);
@@ -2845,16 +2862,25 @@ int pick_tag(const TagRing& ring, uint64_t frame, bool by_index, uint32_t index,
 // With frame generation only the tag of the group's own game frame (by its index) is read, at the group's first
 // picture: later the game may draw the next frame into the same texture. The game may also tag a frame a little after
 // its Reflex present marker, so the next pictures (up to kFgLatePlaces) may still take it while no newer frame is
-// tagged. A private snapshot has no such restriction. Expire old tokens even if the index repeats.
+// tagged. A private snapshot has no such restriction. A legacy tag may only be read on the first picture,
+// from the exact camera's batch. A real token takes precedence even if the legacy tag arrived later.
 enum class FgTag { found, late, too_late, not_yet, newer_only, none };
-FgTag pick_fg_tag(TagRing& ring, uint32_t index, uint32_t place, TagEntry& out, int64_t scene_tag = 0) {
+FgTag pick_fg_tag(TagRing& ring, const Prep& p, uint32_t place, TagEntry& out, int64_t scene_tag = 0) {
+    const uint32_t index = p.present_index;
+    const uint64_t batch = p.by_index && p.cam_match == 2 && p.cam.has_index && p.cam.index == index &&
+                           !p.cam.ngx && p.cam.orientation_ok && !place ? p.cam.tag_batch : 0;
     std::lock_guard<std::mutex> lock(g_tags_mutex);
-    int match = -1;
+    int match = -1, legacy = -1;
     bool newer = false, older = false;
     const double lifetime = (&ring == &g_tags_hudless || &ring == &g_tags_draw) ? kDifferenceLifetimeMs : 1000.0;
     for (int k = 0; k < kTagRing + kSlots; ++k) {
         const TagEntry& e = ring.e[k];
-        if (!e.res || !e.has_index || (scene_tag && e.scene_tag != scene_tag)) continue;
+        if (!e.res || (scene_tag && e.scene_tag != scene_tag)) continue;
+        if (!e.has_index) {
+            if (batch && e.tag_batch == batch && !e.snapshot && e.state != D3D12_RESOURCE_STATES(~0u) &&
+                ms_since(e.qpc) <= kDifferenceLifetimeMs && (legacy < 0 || e.qpc > ring.e[legacy].qpc)) legacy = k;
+            continue;
+        }
         if (ms_since(e.qpc) > lifetime) continue;
         const int32_t d = int32_t(e.index - index);
         if (d == 0) {
@@ -2864,6 +2890,11 @@ FgTag pick_fg_tag(TagRing& ring, uint32_t index, uint32_t place, TagEntry& out, 
         } else {
             older = true;
         }
+    }
+    if (match < 0 && legacy >= 0) {
+        out = ring.e[legacy];
+        out.index = index;
+        return FgTag::found;
     }
     if (match >= 0) {
         auto& e = ring.e[match];
@@ -2903,7 +2934,7 @@ DXGI_FORMAT ui_view(DXGI_FORMAT fmt, bool alpha_only) {
 // the UI colour in the swap chain's encoding, including any post-processing.
 bool pick_ui(Prep& p, TagRing& ring, bool alpha_only) {
     TagEntry tag;
-    const FgTag got = pick_fg_tag(ring, p.present_index, g_fg.cadence.place, tag);
+    const FgTag got = pick_fg_tag(ring, p, g_fg.cadence.place, tag);
     if (got != FgTag::found && got != FgTag::late) return false;
     const D3D12_RESOURCE_DESC d = tag.res->GetDesc();
     const auto fmt = ui_view(d.Format, alpha_only);
@@ -2987,6 +3018,7 @@ void store_tag(TagRing& ring, const SlTag& t) {
     std::memcpy(e.extent, t.extent, sizeof(e.extent));
     e.has_index = t.has_index;
     e.index = t.index;
+    e.tag_batch = t.tag_batch;
     e.present = g_presents.load();
     e.qpc = qpc_now();
 }
@@ -3246,11 +3278,12 @@ bool begin_frame(Prep& p, WarpStatus& st) {
             if (own_color) p.scene_tag = f.scene_tag;
             if (!own_color) {
                 TagEntry tag;
-                const FgTag got = pick_fg_tag(g_tags_hudless, p.present_index, place, tag);
+                const FgTag got = pick_fg_tag(g_tags_hudless, p, place, tag);
                 count_fg_tag(got, place);
                 if (got == FgTag::found || got == FgTag::late) {
                     p.sl_copy = hud_copy(tag.res.Get(), tag.extent);
                     if (p.sl_copy.ok) {
+                        if (!tag.has_index) ++g_fg.depth.legacy_color;
                         if (tag.snapshot) {
                             ++g_fg.tag_copied;
                             p.scene_tag = tag.qpc;
@@ -3269,7 +3302,7 @@ bool begin_frame(Prep& p, WarpStatus& st) {
             if (p.scene_tag && g_settings.hud_patterns && !p.sl_ui.res && !own_mask &&
                 (!f.last_ui_ok || f.mask_index != p.present_index || !f.draw_ui)) {
                 TagEntry draw;
-                const FgTag got = pick_fg_tag(g_tags_draw, p.present_index, place, draw, p.scene_tag);
+                const FgTag got = pick_fg_tag(g_tags_draw, p, place, draw, p.scene_tag);
                 if ((got == FgTag::found || got == FgTag::late) && hud_copy(draw.res.Get(), nullptr).ok)
                     p.hud_draw = draw.res;
             }
@@ -3332,10 +3365,11 @@ bool begin_frame(Prep& p, WarpStatus& st) {
         if (f.depth_ok && f.depth_index == p.present_index) {
             p.fg_depth_cached = true;
             p.depth_match = 2;
-            if (f.depth_source == DepthSource::dlss) ++g_fg.depth.cached;
+            ++g_fg.depth.cached;
         } else {
-            const FgTag got = pick_fg_tag(g_tags_depth, p.present_index, g_fg.cadence.place, p.sl_depth);
+            const FgTag got = pick_fg_tag(g_tags_depth, p, g_fg.cadence.place, p.sl_depth);
             if (got == FgTag::found || got == FgTag::late) {
+                if (!p.sl_depth.has_index) ++g_fg.depth.legacy;
                 p.depth_match = 2;
             } else {
                 p.sl_depth = TagEntry{};
@@ -3431,6 +3465,8 @@ bool begin_frame(Prep& p, WarpStatus& st) {
             std::snprintf(depth, sizeof(depth), "frame %u (cached)", f.depth_index);
         else if (p.paired_eval)
             std::snprintf(depth, sizeof(depth), "frame %u (DLSS)", p.present_index);
+        else if (p.depth_match == 2 && !p.sl_depth.has_index && p.sl_depth.tag_batch)
+            std::snprintf(depth, sizeof(depth), "frame %u (camera batch)", p.present_index);
         else
             describe(p.depth_match, p.sl_depth.has_index, p.sl_depth.index, depth, sizeof(depth));
         describe(p.cam_match, p.cam.has_index, p.cam.index, cam, sizeof(cam));
@@ -3452,7 +3488,7 @@ bool character_motion(const Prep& p, TagEntry& tag, uint32_t& width, uint32_t& h
     if (!p.cam.motion_ok || p.depth_source != DepthSource::streamline || p.depth_match != 2 || p.fg_depth_cached ||
         !p.by_index || !p.cam.has_index || p.cam.index != p.present_index) return false;
     if (g_fg.on) {
-        const FgTag got = pick_fg_tag(g_tags_motion, p.present_index, g_fg.cadence.place, tag);
+        const FgTag got = pick_fg_tag(g_tags_motion, p, g_fg.cadence.place, tag);
         if (got != FgTag::found && got != FgTag::late) return false;
     } else if (pick_tag(g_tags_motion, p.frame, true, p.present_index, tag) != 2) {
         return false;
@@ -3614,7 +3650,8 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
         if (projection && p.sl_depth.res) {
             const D3D12_RESOURCE_DESC dd = p.sl_depth.res->GetDesc();
             const DXGI_FORMAT sf = depth_srv_format(dd.Format);
-            if (sf != DXGI_FORMAT_UNKNOWN && dd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && dd.SampleDesc.Count == 1) {
+            if (sf != DXGI_FORMAT_UNKNOWN && dd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && dd.SampleDesc.Count == 1 &&
+                dd.DepthOrArraySize == 1 && !(dd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) && p.sl_depth.state != D3D12_RESOURCE_STATES(~0u)) {
                 src = p.sl_depth.res.Get();
                 src_format = sf;
                 src_state = p.sl_depth.state;
@@ -3667,7 +3704,12 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
             const bool readable = (src_state & kNpsr) != 0;
             D3D12_RESOURCE_BARRIER b[2];
             UINT n = 0;
-            if (!readable) b[n++] = transition(src, src_state, kNpsr);
+            // The converter samples mip zero of the depth plane. The game's stencil
+            // plane can have a different state, even for a tag valid until Present.
+            if (!readable) {
+                b[n] = transition(src, src_state, kNpsr);
+                b[n++].Transition.Subresource = 0;
+            }
             b[n++] = transition(depth_target, kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             L->ResourceBarrier(n, b);
             L->SetPipelineState(g_dev.pso_depth_convert.Get());
@@ -3680,7 +3722,10 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
                 L->CopyBufferRegion(s.readback.Get(), 4, s.stats.Get(), 4, kStatsBytes - 4);
             }
             n = 0;
-            if (!readable) b[n++] = transition(src, kNpsr, src_state);
+            if (!readable) {
+                b[n] = transition(src, kNpsr, src_state);
+                b[n++].Transition.Subresource = 0;
+            }
             b[n++] = transition(depth_target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNpsr);
             L->ResourceBarrier(n, b);
             const bool tagged = p.depth_source == DepthSource::streamline;
@@ -3995,9 +4040,9 @@ void fg_camera(const Prep& p, CamParams& c) {
             g_settings.follow_game_camera && p.cam.has_index && p.cam.index == p.present_index) {
             camera::FrameCam old;
             if (camera::find(true, p.present_index - 1, old) == 2 && !old.ngx && old.qpc < p.cam.qpc &&
-                p.cam.qpc - old.qpc <= qpc_freq() / 10 && std::fabs(old.vfov - p.cam.vfov) < 0.2f) {
+                !p.cam.reset && p.cam.qpc - old.qpc <= camera::sample_gap_limit(true) && std::fabs(old.vfov - p.cam.vfov) < 0.2f) {
                 const auto pose = camera::pose_of(old);
-                if (camera::continuous(pose, c.base, c.orbit) && c.base.t - pose.t <= qpc_freq() / 10) {
+                if (camera::continuous(pose, c.base, c.orbit) && c.base.t - pose.t <= camera::sample_gap_limit(true)) {
                     g_fg.prev = {};
                     g_fg.prev.base = pose;
                     g_fg.prev.pitch0 = old.pitch;
@@ -4037,6 +4082,7 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target) {
     auto& misses = g_fg.misses;
     const auto skip = [](uint64_t& reason) { ++reason; return false; };
     if (!p.by_index || cadence.size < 2 || cadence.place >= cadence.size) return skip(misses.cadence);
+    if (!c.direct && p.cam_match == 2 && p.cam.reset) return skip(misses.cut);
     if (!g_fg.prev_ok || !g_fg.current_ok) return skip(misses.pose);
     if (c.missing_subject_depth) return skip(misses.depth);
     const auto& a = g_fg.prev;
@@ -4048,7 +4094,10 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target) {
     const int64_t before = target.follow ? a.base.t : a.ref_qpc;
     const int64_t after = target.follow ? b.base.t : b.ref_qpc;
     const int64_t span = after - before;
-    if (before <= 0 || span < cadence.size || span > qpc_freq() / 10) return skip(misses.interval);
+    const bool adjacent = target.follow && !c.direct && p.cam_match == 2 &&
+                          a.base.has_index && b.base.has_index && b.base.index == p.present_index &&
+                          b.base.index == a.base.index + 1;
+    if (before <= 0 || span < cadence.size || span > camera::sample_gap_limit(adjacent)) return skip(misses.interval);
     target.lead = std::min(span / cadence.size, qpc_freq() / 60);
     return target.lead > 0;
 }
@@ -4325,13 +4374,14 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
 
     // Submit on the present queue, after anything ReShade still has queued. (The blit's edge smear reads the slot's
     // matrix buffer: after a clean pass it holds that pass's view and stays as it is.)
+    bool view_ok = clean;
     if (clean) {
         store_matrix(s.matrix_ptr, g_lw.fixed.matrix);
     } else if (warped) {
         int64_t x, y;
         g_input.read(x, y);
         submitted = game_view(qpc_now(), cam, target, x, y);
-        write_matrix_view(s.matrix_ptr, cam, submitted);
+        view_ok = write_matrix_view(s.matrix_ptr, cam, submitted);
     }
     queue->flush_immediate_command_list();
     ID3D12CommandList* lists[] = {s.exec};
@@ -4348,14 +4398,17 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     }
 
     st.record_ms = qpc_ms(qpc_now() - t0);
-    st.warping = warped;
+    PictureWarp picture;
+    picture.submitted(cam, view_ok);
+    st.warping = picture.counted;
     st.hud_source = p.hud_used ? p.hud_source : HudSource::none;
     if (g_fg.on && !big_ui) {
-        g_fg.window.record(qpc_now(), g_fg.cadence, warped, p.hud_used, p.fg_depth_bridge);
+        g_fg.window.record(qpc_now(), g_fg.cadence, picture.counted, p.hud_used, p.fg_depth_bridge);
         st.fg_active = warped || !can_warp;  // failures and pauses always use their immediate message
     }
-    if (warped) {
-        ++g_frames_warped;
+    if (warped && !picture.counted) {
+        std::snprintf(st.state, sizeof(st.state), "showing the original picture while waiting for a valid camera");
+    } else if (warped) {
         if (p.hud_used)
             std::snprintf(st.state, sizeof(st.state), "warping, HUD kept in place (%s)", hud_source_name(p.hud_source));
         else if (p.hud_measured)
@@ -4866,6 +4919,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         shown_prev = gap_min = 0;
     };
     int current = -1;
+    PictureWarp current_warp;
     int64_t first_shown = 0;
     GroupRefresh group_refresh;
     uint64_t current_gen = ~0ull;
@@ -5107,6 +5161,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
                 stay_now = 0;
                 shown_seq = s.seq;
                 current = pick;
+                current_warp = {};
                 first_shown = due;
                 group_refresh = {};
                 if (s.has_flow) shown.flow = s.flow_readback;
@@ -5273,12 +5328,14 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         }
 
         // (The blit's edge smear reads the slot's matrix buffer: after a clean pass it holds that pass's view.)
-        if (in.route == WarpRoute::clean)
+        bool view_ok = true;
+        if (in.route == WarpRoute::clean) {
             store_matrix(ps.matrix_ptr, g_lw.fixed.matrix);
-        else if (fixed_refresh)
-            write_matrix_view(ps.matrix_ptr, shown.cam, fixed_view);
-        else
-            write_presenter_matrix(ps.matrix_ptr, shown.cam, std::max(qpc_now(), due));
+        } else if (fixed_refresh) {
+            view_ok = write_matrix_view(ps.matrix_ptr, shown.cam, fixed_view);
+        } else {
+            view_ok = write_presenter_matrix(ps.matrix_ptr, shown.cam, std::max(qpc_now(), due));
+        }
         ID3D12CommandList* lists[] = {ps.exec};
         ps.submitted = qpc_now();
         g_pres.queue->ExecuteCommandLists(1, lists);
@@ -5348,6 +5405,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         if (!stay_now) ++new_count;
         ++stay_now;
         ++g_pres_presented;
+        current_warp.submitted(shown.cam, view_ok);
         if (!overlay.shown()) {
             overlay.show(true);
             logf(Log::info, "own presentation shown: %s", overlay.description());
@@ -5482,6 +5540,7 @@ WarpStatus Warp::status() const {
     std::lock_guard<std::mutex> lock(g_status_mutex);
     WarpStatus st = g_status;
     // The presenter's own lines change between game frames.
+    st.frames_warped = g_frames_warped.load();
     st.overlay_shown = g_pres_shown.load();
     st.presented_fps = g_pres_fps.load();
     st.refresh_hz = g_refresh_hz.load();
@@ -5614,10 +5673,10 @@ void Warp::on_sl_tag(const SlTag& t) {
             capture_hudless(t.list, t.resource, t.state, HudSource::streamline, t.extent);
         }
     } else if (t.type == 23 || t.type == 69) {
-        if (t.until_present && t.has_index && g_settings.hud_enable && g_settings.hud_streamline)
+        if (t.until_present && (t.has_index || t.tag_batch) && g_settings.hud_enable && g_settings.hud_streamline)
             store_tag(t.type == 69 ? g_tags_alpha : g_tags_ui, t);
     } else if (t.type == 1) {  // motion vectors, only read together with this frame's depth
-        if (!t.has_index || !character_protection(g_settings)) return;
+        if (!(t.has_index || (t.until_present && t.tag_batch)) || !character_protection(g_settings)) return;
         if (t.until_present) store_tag(g_tags_motion, t);
         else snapshot_fg_tag(g_tags_motion, t);
     } else if (t.type == 0) {

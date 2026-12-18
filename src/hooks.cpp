@@ -834,11 +834,9 @@ bool token_index(const void* token, uint32_t& index) {
 }
 
 // sl::ViewportHandle: BaseStructure, then the viewport number.
-uint32_t viewport_id(const void* viewport) {
-    uint32_t v = 0;
+bool viewport_id(const void* viewport, uint32_t& v) {
     const auto* b = static_cast<const uint8_t*>(viewport);
-    if (b && guid_is(b, 0x171b6435, 0x9b3c, 0x4fc8, kViewportD4)) safe_read(b + 32, &v, 4);
-    return v;
+    return b && guid_is(b, 0x171b6435, 0x9b3c, 0x4fc8, kViewportD4) && safe_read(b + 32, &v, 4);
 }
 
 // Every kind of Streamline tag is logged once (what a game hands over tells how its HUD could be found).
@@ -907,7 +905,30 @@ void log_hudless_change(ID3D12Resource* r, uint32_t state, const uint32_t extent
          static_cast<unsigned long long>(g_info.sl_tag_calls.load()));
 }
 
-void handle_tags(const void* tags, uint32_t count, void* cmd, bool has_index, uint32_t index) {
+// Some integrations send depth and HUD-less colour with slSetTag, then immediately call
+// slSetConstants with a frame token. Keep this short run of calls together. A different
+// viewport, another constants call or a stall breaks the association. The next present
+// marker alone cannot identify the batch when the game records ahead of presentation.
+struct PendingTags {
+    uint64_t batch = 0;
+    uint32_t viewport = 0;
+    int64_t start = 0;
+
+    bool adjacent(uint32_t vp, int64_t now) const {
+        return batch && vp == viewport && now >= start && now - start <= qpc_freq() / 250;  // 4 ms
+    }
+    uint64_t add(uint32_t vp, int64_t now) {
+        static std::atomic<uint64_t> next{0};
+        if (!adjacent(vp, now)) *this = {++next, vp, now};
+        return batch;
+    }
+};
+thread_local PendingTags t_pending_tags;
+
+void handle_tags(const void* viewport, const void* tags, uint32_t count, void* cmd, bool has_index, uint32_t index, bool legacy) {
+    uint32_t vp = 0;
+    const bool pairable = viewport_id(viewport, vp) && legacy;
+    if (!pairable || vp != t_pending_tags.viewport) t_pending_tags = {};
     if (!tags || !count || count > 64) return;
     const auto* base = static_cast<const uint8_t*>(tags);
     if (!guid_is(base, 0x4c6a5aad, 0xb445, 0x496c, kResourceTagD4)) return;
@@ -919,6 +940,7 @@ void handle_tags(const void* tags, uint32_t count, void* cmd, bool has_index, ui
             if (guid_is(base + s, 0x4c6a5aad, 0xb445, 0x496c, kResourceTagD4)) stride = s;
         if (!stride) return;
     }
+    const int64_t tagged = pairable ? qpc_now() : 0;
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* tag = base + i * stride;
         const uint8_t* res = nullptr;
@@ -945,10 +967,10 @@ void handle_tags(const void* tags, uint32_t count, void* cmd, bool has_index, ui
             const D3D12_RESOURCE_DESC d = r->GetDesc();
             char frame[48] = "no frame token";
             if (has_index) std::snprintf(frame, sizeof(frame), "frame %u", index);
-            logf(Log::info, "Streamline tag: %s (type %u), %llux%u, format %d, state 0x%X, area %ux%u at %u,%u, %s, %s, %s", tag_name(type), type,
+            logf(Log::info, "Streamline tag: %s (type %u), %llux%u, format %d, state 0x%X, area %ux%u at %u,%u, %s, %s, %s, %s, viewport %u", tag_name(type), type,
                  static_cast<unsigned long long>(d.Width), d.Height, int(d.Format), state, extent[2], extent[3], extent[1], extent[0],
                  lifecycle == kLifecycleUntilPresent ? "valid until present" : "valid only now", cmd ? "with a command list" : "no command list",
-                 frame);
+                 frame, legacy ? "slSetTag" : "slSetTagForFrame", vp);
         }
         if (!wanted) {
             r->Release();
@@ -969,6 +991,7 @@ void handle_tags(const void* tags, uint32_t count, void* cmd, bool has_index, ui
         std::memcpy(t.extent, extent, sizeof(extent));
         t.has_index = has_index;
         t.index = index;
+        if (pairable && t.until_present && g_settings.fg_support) t.tag_batch = t_pending_tags.add(vp, tagged);
         g_warp.on_sl_tag(t);
         if (list) list->Release();
         r->Release();
@@ -976,14 +999,14 @@ void handle_tags(const void* tags, uint32_t count, void* cmd, bool has_index, ui
 }
 
 int hk_set_tag(const void* viewport, const void* tags, uint32_t count, void* cmd) {
-    handle_tags(tags, count, cmd, false, 0);
+    handle_tags(viewport, tags, count, cmd, false, 0, true);
     return g_set_tag_orig(viewport, tags, count, cmd);
 }
 int hk_set_tag_for_frame(const void* frame, const void* viewport, const void* tags, uint32_t count, void* cmd) {
     uint32_t index = 0;
     const bool has_index = token_index(frame, index);
     if (has_index) g_info.sl_frame_tokens = true;
-    handle_tags(tags, count, cmd, has_index, index);
+    handle_tags(viewport, tags, count, cmd, has_index, index, false);
     return g_set_tag_frame_orig(frame, viewport, tags, count, cmd);
 }
 
@@ -1167,11 +1190,13 @@ int64_t on_ngx_camera(const float in_w[16], const float in_p[16], int inverted) 
 // sl::Constants (Streamline 2.x): BaseStructure (32 bytes), cameraViewToClip +32, clipToPrevClip +224, mvecScale +360, cameraPos +376,
 // cameraUp +388, cameraRight +400, cameraFwd +412, cameraNear +424, cameraFar +428, depthInverted (char) +444.
 void handle_constants(const void* values, const void* frame, const void* viewport) {
+    const PendingTags pending = std::exchange(t_pending_tags, PendingTags{});
     const auto* b = static_cast<const uint8_t*>(values);
     if (!b || !guid_is(b, 0xdcd35ad7, 0x4e4a, 0x4bad, kConstantsD4)) return;
     // The first viewport with constants is the game's main view. Another level or menu can bring another viewport
     // (Darktide's character selection and its hub), so one that has sent nothing for a while hands over.
-    const uint32_t vp = viewport_id(viewport);
+    uint32_t vp = 0;
+    const bool have_viewport = viewport_id(viewport, vp);
     const int64_t now = qpc_now();
     bool switched = false;
     uint32_t main = g_main_viewport.load();
@@ -1209,7 +1234,10 @@ void handle_constants(const void* values, const void* frame, const void* viewpor
     c.qpc = now;
     c.present = g_warp.present_count();
     c.has_index = token_index(frame, c.index);
-    if (c.has_index) g_info.sl_frame_tokens = true;
+    if (c.has_index) {
+        g_info.sl_frame_tokens = true;
+        if (have_viewport && pending.adjacent(vp, now)) c.tag_batch = pending.batch;
+    }
     // Direct3D's layout keeps the screen scales on the diagonal (P[0][0], P[1][1]); a camera looking along y has
     // the vertical one in another row.
     Perspective persp;
@@ -1499,6 +1527,10 @@ bool present_frame(uint32_t& index, bool frame_generation) {
 }
 
 void on_sl_constants(const void* values, const void* frame, const void* viewport) { handle_constants(values, frame, viewport); }
+
+void on_sl_tags(const void* viewport, const void* tags, uint32_t count, void* cmd) {
+    handle_tags(viewport, tags, count, cmd, false, 0, true);
+}
 
 bool projection_scales(const float view_to_clip[16], float& sx, float& sy, int* forward_axis) {
     Perspective p;

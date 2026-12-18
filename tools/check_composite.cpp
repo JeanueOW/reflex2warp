@@ -536,6 +536,7 @@ static int check_game_view() {
         camera::FrameCam f;
         f.qpc = start + frame * dt;
         f.valid = f.has_index = f.orientation_ok = f.position_ok = f.depth_ok = true;
+        f.reset = frame == 0;  // new camera trace, independent of previous GPU tests
         f.index = 1000 + frame;
         f.fwd[0] = std::sin(yaw);
         f.fwd[2] = std::cos(yaw);
@@ -1331,7 +1332,107 @@ static int check_fg_depth_pairing() {
 // Streamline constants. A camera that looks along y with z up (Stingray, as in Darktide) stores its projection with
 // permuted rows: its field of view and depth must come out as with Direct3D's layout. A game that moves to another
 // viewport (another level) hands its camera over once the first viewport falls silent.
-static int check_sl_constants() {
+// 15 fps with a limiter can mean 15 or 7.5 game cameras per second at 2x.
+// Keep the mouse still. A successful submission alone does not prove that a stick turn moved the view.
+static int check_slow_fg() {
+    using namespace r2w;
+    g_settings = Settings{};
+    g_settings.use_markers = false;
+    g_settings.warp_movement_third_person = true;
+    g_settings.latency_reduction = 0;
+    g_mouse_moved = 0;
+    const uint64_t initial = g_warp.status().frames_warped;
+    uint64_t pictures = 0;
+    for (int factor : {1, 2}) for (uint32_t size : {2u, 6u}) {
+        const int64_t now = qpc_now();
+        const int64_t dt = qpc_freq() * factor / 15;
+        g_fg = {};
+        g_fg.on = true;
+        for (int i = 0; i < 2; ++i) {
+            camera::FrameCam f{};
+            f.reset = i == 0;
+            f.valid = f.has_index = f.orientation_ok = f.position_ok = f.depth_ok = true;
+            f.index = 8100 + i;
+            f.qpc = now - qpc_freq() * 30 / 1000 - (1 - i) * dt;
+            f.vfov = 0.384f;
+            f.near_dist = 0.1f;
+            f.up_axis = 2;
+            f.up[2] = 1;
+            f.fwd[0] = std::sin(0.04f * i);
+            f.fwd[1] = std::cos(0.04f * i);
+            f.right[0] = f.fwd[1];
+            f.right[1] = -f.fwd[0];
+            for (int j = 0; j < 3; ++j) f.pos[j] = -3 * f.fwd[j];
+            camera::on_constants(f);
+        }
+        Prep p{};
+        p.by_index = true;
+        p.present_index = 8101;
+        p.w = 2560;
+        p.h = 1440;
+        p.orbit = 3;
+        p.character_mask = true;
+        p.depth_source = DepthSource::streamline;
+        p.depth_match = 2;
+        pick_camera(p);
+        REQUIRE(p.cam_match == 2);
+        WarpStatus st{};
+        for (uint32_t i = 0; i < size; ++i) {
+            g_fg.cadence.next(p.present_index, i ? 0 : size);
+            p.generated = g_fg.cadence.generated();
+            p.fg_t = g_fg.cadence.fraction();
+            auto c = make_cam(p, st);
+            fg_camera(p, c);
+            REQUIRE(game_target(p, c, c.refresh) && c.refresh.follow && c.refresh.lead == std::min(dt / size, qpc_freq() / 60));
+            const auto in_game = game_view(now, c, c.refresh, 0, 0);
+            c.first_shown = now;
+            GroupRefresh step;
+            const auto first = presenter_view(now, c, &step);
+            const auto half = presenter_view(now + c.refresh.lead / 2, c, &step);
+            const auto full = presenter_view(now + c.refresh.lead, c, &step);
+            REQUIRE(in_game.valid && std::fabs(in_game.yaw) > 0.0001f);
+            REQUIRE(first.valid && !first.yaw && half.valid && full.valid);
+            REQUIRE(std::fabs(half.yaw * 2 - in_game.yaw) < 0.00001f && std::fabs(full.yaw - in_game.yaw) < 0.00001f);
+            float m[32]{};
+            PictureWarp band, own;
+            band.submitted(c, write_matrix_view(m, c, in_game));
+            own.submitted(c, false);
+            REQUIRE(band.counted && !own.counted);
+            own.submitted(c, write_matrix_view(m, c, half));
+            own.submitted(c, write_matrix_view(m, c, full));
+            ++pictures;
+            REQUIRE(g_warp.status().frames_warped == initial + 2 * pictures);
+        }
+        auto c = make_cam(p, st);
+        p.cam.reset = true;
+        REQUIRE(!game_target(p, c, c.refresh) && g_fg.misses.cut == 1);
+        p.cam.reset = false;
+        if (factor == 2) {
+            --g_fg.prev.base.index;
+            REQUIRE(!game_target(p, c, c.refresh));
+            ++g_fg.prev.base.index;
+        }
+        g_fg.prev.base.t = g_fg.current.base.t - qpc_freq() / 5;
+        REQUIRE(!game_target(p, c, c.refresh));
+        g_fg.prev.base.t = g_fg.current.base.t - dt;
+        p.depth_source = DepthSource::none;
+        auto missing = make_cam(p, st);
+        REQUIRE(missing.missing_subject_depth && !game_target(p, missing, c.refresh));
+        PictureWarp skipped;
+        skipped.submitted(missing, true);
+        c.hold_picture = true;
+        skipped.submitted(c, true);
+        REQUIRE(!skipped.counted);
+    }
+    g_fg = {};
+    WarpStatus paused{};
+    publish(paused, 123);
+    REQUIRE(g_warp.status().frames_warped == initial + 2 * pictures);
+    std::puts("Slow FG OK: 15 and 7.5 fps, 2x/6x, both modes rotate, missing depth, gaps, repeat and pause counters");
+    return 0;
+}
+
+static int check_sl_constants(ID3D12Resource* depth, ID3D12Resource* scene) {
     using namespace r2w;
     using namespace DirectX;
     for (bool rh : {false, true})
@@ -1422,6 +1523,84 @@ static int check_sl_constants() {
     REQUIRE(hooks::g_info.sl_other_viewport_constants.load() == ignored + 2);
     hooks::on_sl_constants(hub.b, nullptr, views[1].b);
     REQUIRE(camera::find(false, 0, cam) == 1 && std::fabs(cam.fwd[0] - 0.6f) < 1e-5f && !cam.reset);
+
+    // Legacy slSetTag has no frame token, followed immediately by slSetConstants on the render thread.
+    g_settings = Settings{};
+    g_settings.enabled = g_settings.fg_support = g_settings.hud_enable = g_settings.hud_streamline = g_settings.use_depth = true;
+    g_fg = {};
+    g_fg.on = true;
+    struct Token {
+        virtual operator uint32_t() const { return index; }
+        uint8_t base[32]{};
+        uint32_t index = 9001;
+    } token;
+    guid(token.base, 0x830a0f35, 0xdb84, 0x4171, {0xa8, 0x04, 0x59, 0xb2, 0x06, 0x49, 0x9b, 0x18});
+    Buffer resources[2]{};
+    struct LegacyTag { alignas(8) uint8_t b[64]; } tags[2]{};
+    const uint32_t state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    for (uint32_t i = 0; i < 2; ++i) {
+        auto* tex = i ? scene : depth;
+        auto* res = resources[i].b;
+        auto* tag = tags[i].b;
+        guid(res, 0x3a9d70cf, 0x2418, 0x4b72, {0x83, 0x91, 0x13, 0xf8, 0x72, 0x1c, 0x72, 0x61});
+        std::memcpy(res + 40, &tex, 8);
+        std::memcpy(res + 64, &state, 4);
+        guid(tag, 0x4c6a5aad, 0xb445, 0x496c, {0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53});
+        std::memcpy(tag + 32, &res, 8);
+        tag[40] = i ? 2 : 0;
+        tag[44] = 1;  // valid until present
+    }
+    const auto send = [&](int vp) { hooks::on_sl_tags(views[vp].b, tags, 2, nullptr); };
+    const auto receive = [&]() {
+        ++token.index;
+        hooks::on_sl_constants(hub.b, &token, views[1].b);
+        Prep p{};
+        p.by_index = true;
+        p.present_index = token.index;
+        pick_camera(p);
+        return p;
+    };
+    send(0);
+    REQUIRE(!receive().cam.tag_batch);
+    std::thread other([&] { send(1); });
+    other.join();
+    REQUIRE(!receive().cam.tag_batch);
+    send(1);
+    Sleep(8);
+    REQUIRE(!receive().cam.tag_batch);
+    send(1);
+    auto p = receive();
+    REQUIRE(p.cam_match == 2 && p.cam.tag_batch);
+    hooks::on_sl_constants(hub.b, &token, views[1].b);
+    REQUIRE(camera::find(true, token.index, cam) == 2 && cam.tag_batch == p.cam.tag_batch);
+    REQUIRE(!receive().cam.tag_batch);
+    TagEntry e;
+    REQUIRE(pick_fg_tag(g_tags_depth, p, 0, e) == FgTag::found && !e.has_index && e.index == p.present_index && e.res.Get() == depth);
+    REQUIRE(pick_fg_tag(g_tags_hudless, p, 0, e) == FgTag::found && !e.has_index && e.res.Get() == scene);
+    REQUIRE(pick_tag(g_tags_depth, g_warp.present_count(), true, p.present_index, e) == 1);
+    REQUIRE(pick_fg_tag(g_tags_depth, p, 1, e) == FgTag::none);
+    p.cam_match = 1;
+    REQUIRE(pick_fg_tag(g_tags_depth, p, 0, e) == FgTag::none);
+    p.cam_match = 2;
+    ++p.present_index;
+    REQUIRE(pick_fg_tag(g_tags_depth, p, 0, e) == FgTag::none);
+    --p.present_index;
+    SlTag indexed{};
+    indexed.has_index = indexed.until_present = true;
+    indexed.index = p.present_index;
+    indexed.state = state;
+    indexed.resource = depth;
+    g_warp.on_sl_tag(indexed);
+    REQUIRE(pick_fg_tag(g_tags_depth, p, 0, e) == FgTag::found && e.has_index);
+    for (auto& t : g_tags_hudless.e) t.qpc -= qpc_freq();
+    REQUIRE(pick_fg_tag(g_tags_hudless, p, 0, e) == FgTag::none);
+    auto duplicate = p.cam;
+    duplicate.tag_batch = 0;
+    duplicate.qpc += qpc_freq() / 50;
+    camera::on_constants(duplicate);
+    REQUIRE(camera::find(true, duplicate.index, cam) == 2 && !cam.tag_batch);
+    g_tags_depth = g_tags_hudless = {};
+    std::puts("Legacy tag pairing OK: exact camera, first picture, viewport, thread, expiry and explicit frame priority");
     std::printf("Streamline constants OK: Direct3D layouts, Darktide's y-forward projection (vertical FOV %.1f deg, aspect %.3f, depth "
                 "from the matrix), orthographic rejected, viewport handover after %.0f ms of silence\n",
                 vfov * 57.29578f, aspect, 500.0);
@@ -2736,7 +2915,9 @@ static int check_transient_hud(ID3D12CommandQueue* queue, bool paired = false) {
                     }
                     REQUIRE(!t_hud_draw.tagged);
                     TagEntry mismatch{};
-                    REQUIRE(pick_fg_tag(g_tags_draw, t.index, 0, mismatch, scene_tag - 1) != FgTag::found && !mismatch.res);
+                    Prep other{};
+                    other.present_index = t.index;
+                    REQUIRE(pick_fg_tag(g_tags_draw, other, 0, mismatch, scene_tag - 1) != FgTag::found && !mismatch.res);
                     for (const auto& e : g_tags_draw.e)
                         if (e.scene_tag == scene_tag) REQUIRE(!e.read_until);
                     barrier(list, finished, D3D12_RESOURCE_STATE_COMMON, dest);
@@ -3225,12 +3406,26 @@ static int check_presentation(ID3D12CommandQueue* queue) {
     using namespace r2w;
     REQUIRE(check_pacing() == 0);
     REQUIRE(g_settings.present_mode == 1 && update_presentation_mode(true));
+    const auto total = g_warp.status().frames_warped;
+    CamParams view{};
+    view.vfov = 0.8f;
+    view.aspect = 1.6f;
+    view.max_angle = 0.2f;
+    float matrix[32]{};
+    PictureWarp own;
+    for (int i = 0; i < 16; ++i) own.submitted(view, write_presenter_matrix(matrix, view, qpc_now()));
+    REQUIRE(g_warp.status().frames_warped == total + 1);
     g_rtss_fallback = true;  // simulate an unavailable composition API on the presenter
     for (int i = 0; i < 120; ++i)
         REQUIRE(!update_presentation_mode(g_settings.present_mode != 0) && !g_overlay_mode && g_rtss_fallback.load());
     REQUIRE(g_settings.present_mode == 1 && !update_presentation_mode(false) && !g_rtss_fallback.load());
+    PictureWarp band;
+    band.submitted(view, write_matrix_view(matrix, view, game_view(qpc_now(), view, GameTarget{}, 0, 0)));
+    REQUIRE(g_warp.status().frames_warped == total + 2);
     REQUIRE(update_presentation_mode(true) && g_overlay_mode);
     REQUIRE(!update_presentation_mode(false));
+    REQUIRE(g_warp.status().frames_warped == total + 2);
+    std::puts("Warp counter OK: no FG, static view, 16 refreshes counted once, presentation switch and fallback");
     std::puts("RTSS fallback OK: 120 game frames, preference retained, manual retry");
     struct Window {
         HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"Reflex2Warp check", WS_POPUP,
@@ -3676,8 +3871,16 @@ int main() {
     auto scene = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, writable, L"Test scene");
     auto ui = make_texture(w, h, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, D3D12_RESOURCE_FLAG_NONE, writable, L"Test UI");
     auto depth = make_texture(w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, writable, L"Test depth");
+    auto legacy_depth = make_texture(w, h, DXGI_FORMAT_R32G8X24_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                                     writable, L"Legacy depth, stencil left in COPY_DEST");
+    REQUIRE(legacy_depth);
+    const auto desc = legacy_depth->GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT plane{};
+    device->GetCopyableFootprints(&desc, 0, 1, 0, &plane, nullptr, nullptr, nullptr);
+    const UINT depth_pitch = plane.Footprint.RowPitch;
+    REQUIRE(depth_pitch >= w * sizeof(float) && depth_pitch <= 4096 && plane.Footprint.Height == h);
     constexpr UINT stride = 256 * h;
-    auto upload = make_buffer(5 * stride, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+    auto upload = make_buffer(6 * stride + 2 * depth_pitch * h, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
                               D3D12_RESOURCE_STATE_GENERIC_READ, L"Test input");
     auto readback = make_buffer(2 * stride, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
                                 D3D12_RESOURCE_STATE_COPY_DEST, L"Test readback");
@@ -3693,6 +3896,9 @@ int main() {
             pixels[2 * stride / 4 + k] = x < 8 ? 0xff000000 : 0;
             pixels[3 * stride / 4 + k] = 0xff000000;
             pixels[4 * stride / 4 + k] = 0x3f000000; // 0.5f
+            pixels[5 * stride / 4 + k] = x < 8 ? 0xc00ffc00 : 0xc00003ff;
+            pixels[(6 * stride + y * depth_pitch) / 4 + x] = 0x3f000000;
+            pixels[(6 * stride + (y + h) * depth_pitch) / 4 + x] = 0;
         }
     upload->Unmap(0, nullptr);
     g_fg.on = g_fg.by_index = true;
@@ -3721,14 +3927,19 @@ int main() {
         {4, 2, true, true, 1, false, false, 1, 6},   // only frame 5 tagged: frame 3's snapshots stand in
         {6, 1, false, true, 2, false, true, 0, 1},   // no UI alpha: the difference mask covers too much, not used
         {7, 1, false, true, 2, false, true, 0, 1},
+        {8, 1, false, true, 2, false, true, 0, 2},   // legacy tags without UI alpha, previous mask over limit
+        {8, 0, false, true, 2, false, false, 1, 2},  // game's depth overwritten, read our snapshots
+        {9, 1, false, true, 2, false, true, 1, 2},   // next generated picture can use frame 8's difference mask
+        {9, 0, false, true, 2, false, false, 1, 2},
     };
     constexpr UINT kSteps = UINT(sizeof(steps) / sizeof(steps[0]));
     for (UINT i = 0; i <= kSteps; ++i) {
         const bool regular = i == kSteps;  // frame generation stopped
         const Step s = regular ? Step{0, 1, false, true, 1, false, true, 0, 1} : steps[i];
         if (regular) {
-            REQUIRE(g_fg.tag_first == 4 && g_fg.tag_not_yet == 1 && g_fg.tag_late == 1 && g_fg.tag_newer == 1);
-            REQUIRE(g_fg.reused == 2);
+            REQUIRE(g_fg.tag_first == 6 && g_fg.tag_not_yet == 1 && g_fg.tag_late == 1 && g_fg.tag_newer == 1);
+            REQUIRE(g_fg.depth.legacy == 2 && g_fg.depth.legacy_color == 2);
+            REQUIRE(g_fg.reused == 4);
             for (auto& e : g_tags_hudless.e) e.qpc = 0;
             track_fg();
             REQUIRE(!g_fg.on && !g_frame.last_ui_ok && !g_frame.depth_ok);
@@ -3741,18 +3952,33 @@ int main() {
         g_fg.cadence.next(g_fg.index);
         g_fg.cadence.size = s.size;
         g_presents = i;
+        const bool legacy = s.frame >= 8;
+        auto* zbuf = legacy ? legacy_depth.Get() : depth.Get();
+        const auto scene_state = legacy ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : kAllSrv;
         SlTag tag{};
-        tag.has_index = tag.until_present = true;
-        tag.index = g_fg.index + (s.tags == 2 ? 1 : 0);
-        tag.state = kAllSrv;
+        tag.has_index = !legacy;
+        tag.until_present = true;
+        tag.index = legacy ? 0 : g_fg.index + (s.tags == 2 ? 1 : 0);
+        tag.state = scene_state;
         if (s.tags) {
+            if (legacy) {
+                camera::FrameCam f{};
+                f.valid = f.has_index = f.orientation_ok = true;
+                f.reset = s.frame == 8;
+                f.index = s.frame;
+                f.qpc = qpc_now();
+                f.tag_batch = tag.tag_batch = 1234 + s.frame;
+                f.fwd[2] = f.right[0] = f.up[1] = 1;
+                camera::on_constants(f);
+            }
             tag.resource = scene.Get();
             tag.type = 2;
             g_warp.on_sl_tag(tag);
-            tag.resource = depth.Get();
+            tag.resource = zbuf;
             tag.type = 0;
             g_warp.on_sl_tag(tag);
             if (s.ui) {
+                tag.state = kAllSrv;
                 tag.resource = ui.Get();
                 tag.type = 23;
                 g_warp.on_sl_tag(tag);
@@ -3769,6 +3995,10 @@ int main() {
         REQUIRE(regular || p.hud_match == s.match);
         REQUIRE((p.sl_ui.res != nullptr) == s.reads_ui);
         REQUIRE((p.sl_depth.res != nullptr) == s.reads_depth);
+        if (legacy) {
+            REQUIRE(p.cam_match == 2 && p.cam.tag_batch == 1234 + s.frame);
+            REQUIRE(p.depth_match == 2 && p.fg_depth_cached == !s.tags);
+        }
         p.cam_match = 2;
         p.cam.depth_ok = true;
         p.cam.lin_a = 0;
@@ -3780,18 +4010,24 @@ int main() {
             from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
             from.PlacedFootprint.Offset = slot * stride;
             from.PlacedFootprint.Footprint = {tex->GetDesc().Format, w, h, 1, 256};
+            if (tex == legacy_depth.Get()) {
+                from.PlacedFootprint.Footprint = plane.Footprint;
+                from.PlacedFootprint.Offset = 6 * stride + (slot ? 0 : depth_pitch * h);
+            }
             to.pResource = tex;
             to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
             list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
         };
         fill(back.Get(), 0);
-        fill(scene.Get(), 1);
+        fill(scene.Get(), legacy ? (s.tags ? 5 : 0) : 1);
         fill(ui.Get(), s.narrow ? 2 : 3);
-        fill(depth.Get(), s.reads_depth ? 4 : 0);
+        fill(zbuf, s.reads_depth ? 4 : 0);
         barrier(list, back.Get(), writable, D3D12_RESOURCE_STATE_PRESENT);
-        barrier(list, scene.Get(), writable, kAllSrv);
+        barrier(list, scene.Get(), writable, scene_state);
         barrier(list, ui.Get(), writable, kAllSrv);
-        barrier(list, depth.Get(), writable, kAllSrv);
+        auto depth_barrier = transition(zbuf, writable, scene_state);
+        depth_barrier.Transition.Subresource = 0;
+        list->ResourceBarrier(1, &depth_barrier);
         record_common(p, out.ui.Get(), out.mask.Get(), out.depth.Get(), writable);
         REQUIRE(p.depth_source == DepthSource::streamline);
         if (regular) {
@@ -3800,9 +4036,10 @@ int main() {
         } else {
             REQUIRE(record_compose(p, out.color.Get(), out.ui.Get(), kNpsr));
         }
-        barrier(list, scene.Get(), kAllSrv, writable);
+        barrier(list, scene.Get(), scene_state, writable);
         barrier(list, ui.Get(), kAllSrv, writable);
-        barrier(list, depth.Get(), kAllSrv, writable);
+        std::swap(depth_barrier.Transition.StateBefore, depth_barrier.Transition.StateAfter);
+        list->ResourceBarrier(1, &depth_barrier);
         barrier(list, out.color.Get(), kNpsr, D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
         src.pResource = out.color.Get();
@@ -3839,6 +4076,10 @@ int main() {
             }
         readback->Unmap(0, nullptr);
     }
+    std::puts("Legacy FG GPU OK: R32G8X24 depth plane, separate stencil state, HUD difference without UI alpha, snapshots");
+    auto legacy_scene = make_texture(128, 72, DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D12_RESOURCE_FLAG_NONE,
+                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, L"Legacy HUD-less");
+    REQUIRE(legacy_depth && legacy_scene);
     teardown();
     REQUIRE(check_game_view() == 0);
     REQUIRE(check_group_views() == 0);
@@ -3849,7 +4090,8 @@ int main() {
     REQUIRE(check_ue4_views() == 0);
     REQUIRE(check_ue4_motion() == 0);
     REQUIRE(check_ue4_timeline() == 0);
-    REQUIRE(check_sl_constants() == 0);
+    REQUIRE(check_sl_constants(legacy_depth.Get(), legacy_scene.Get()) == 0);
+    REQUIRE(check_slow_fg() == 0);
     if (messages) {
         bool ok = true;
         for (UINT64 i = 0; i < messages->GetNumStoredMessages(); ++i) {
