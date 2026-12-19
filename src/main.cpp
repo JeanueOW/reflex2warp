@@ -248,8 +248,10 @@ void draw_overlay(reshade::api::effect_runtime*) {
                 ImGui::TextWrapped("DLSS Frame Generation detected. \"In the game's frames\" is selected, as recommended for lower input latency.");
             ImGui::PopStyleColor();
         }
-        // In the game's frames it applies without Frame Generation (with it, each picture advances by one interval).
-        if (own || !st.fg_on) {
+        if (st.fg_on) {
+            ImGui::TextWrapped("Frame Generation uses automatic timing. Fast turns are limited to reduce stretching at the edges. "
+                               "Latency reduction applies when Frame Generation is off.");
+        } else {
             float percent = s.latency_reduction * 100.0f;
             if (ImGui::SliderFloat("Latency reduction", &percent, 0.0f, 100.0f, percent < 0.5f ? "0%% (smoothest)" : "%.0f%%", 0)) {
                 s.latency_reduction = std::clamp(percent / 100.0f, 0.0f, 1.0f);
@@ -259,9 +261,6 @@ void draw_overlay(reshade::api::effect_runtime*) {
                 ImGui::TextWrapped("0%% turns each frame towards newer input by one game frame at most (up to 16.7 ms), which keeps "
                                    "stretched edges small. Higher values aim closer to the latest input: lower latency, but fast turns "
                                    "stretch and mirror the screen's edges and can show near objects twice.");
-            else if (st.fg_on)
-                ImGui::TextWrapped("At 0%% each new picture starts at its own camera. Extra submissions fill in motion. "
-                                   "Higher values advance the view by up to one Frame Generation interval.");
             else if (st.relative_depth && s.follow_game_camera)
                 ImGui::TextWrapped("At 0%% the view follows estimated background turns when possible. Higher values use more "
                                    "mouse input. Set the field of view and calibrate the mouse for accurate turns.");
@@ -560,6 +559,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
         ImGui::EndDisabled();
         if (s.auto_fov && st.camera_match) ImGui::TextDisabled("(the game's field of view is used: %.1f deg vertically)", st.vfov_deg);
         changed(ImGui::SliderFloat("Largest correction", &s.max_angle, 1.0f, 45.0f, "%.0f deg", 0));
+        if (st.fg_on) ImGui::TextWrapped("Frame Generation may use a smaller angle depending on field of view and depth.");
         changed(ImGui::Checkbox("Use the game's depth (Streamline or DLSS)", &s.use_depth));
         {
             const char* pivots[] = {"Auto (camera or scene depth)", "Off: turn around the camera (first person)", "Manual distance"};

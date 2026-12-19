@@ -28,6 +28,8 @@ struct FrameCam {
     float pitch = 0.0f;                // radians above the world's horizontal plane
     int up_axis = 1;                   // the world's up axis (1: y, 2: z)
     int64_t input_qpc = 0;             // when the frame read its input (its Reflex marker), else when its constants arrived
+    int64_t input_x = 0, input_y = 0;  // same snapshot as input_qpc, never from a later repeat of the marker
+    bool input_marker = false;
     // View distance of a depth buffer value d: w = |lin_b / (d - lin_a)|.
     bool depth_ok = false;
     float lin_a = 0.0f, lin_b = 0.0f;
@@ -115,6 +117,10 @@ bool continuous(const Pose& a, const Pose& b, float orbit = 0.0f);
 // of the game's frames. `b` itself across a cut (a turn of about 23 degrees or more) or when `a` is unusable.
 Pose lerp_pose(const Pose& a, const Pose& b, float t, float orbit = 0.0f);
 
+// From an interpolated FG picture to the real frame at the end of its group.
+// Use the same horizontal axes and handedness as motion_at().
+void turn_between(const Pose& from, const Pose& to, float& yaw, float& pitch);
+
 // The game's camera at some moment, relative to a frame's camera.
 struct Motion {
     float yaw = 0.0f, pitch = 0.0f;  // radians: to the right, up
@@ -149,8 +155,17 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
 
 // Mouse history: raw counts with the time they were read (the late-latch thread records them), so the
 // presenter can aim at where the mouse was a moment ago.
+void clear_mouse_history();
 void record_mouse(int64_t qpc, int64_t x, int64_t y);
 // A time past the newest sample still returns its counts, with *sampled false.
 bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled = nullptr);
+
+// Absolute travel since the picture, including reversals. Use live counts at
+// the end or replace them with the historical sample for a spaced target.
+struct MouseTravel {
+    double x = 0, y = 0;
+    bool has_start = false;
+};
+bool mouse_window(int64_t start, int64_t end, bool live, int64_t& x, int64_t& y, MouseTravel& travel);
 
 }  // namespace r2w::camera

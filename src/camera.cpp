@@ -110,6 +110,13 @@ std::atomic<int> g_sens_yaw_n{0}, g_sens_pitch_n{0};
 
 struct MouseSample {
     int64_t qpc = 0, x = 0, y = 0;
+    MouseTravel travel;  // cumulative absolute counts, independent of ring wrap
+    void advance(int64_t nx, int64_t ny) {
+        travel.x += std::fabs(double(nx) - double(x));
+        travel.y += std::fabs(double(ny) - double(y));
+        x = nx;
+        y = ny;
+    }
 };
 std::mutex g_mouse_mutex;
 MouseSample g_mouse[kMouse];
@@ -302,6 +309,9 @@ void on_constants(const FrameCam& c) {
         g_frames[slot].shot = g_prev.valid && c.qpc - g_prev.qpc <= qpc_freq() / 10 ? g_prev.shot : c.qpc;
     g_frames[slot].valid = true;
     g_frames[slot].input_qpc = marker ? marker_qpc : c.qpc;
+    g_frames[slot].input_x = x;
+    g_frames[slot].input_y = y;
+    g_frames[slot].input_marker = marker;
 
     if (!c.orientation_ok) return;
     const bool same_frame = g_prev.valid && (c.has_index && g_prev.has_index ? c.index == g_prev.index : qpc_ms(c.qpc - g_prev.qpc) < 1.0);
@@ -430,6 +440,10 @@ void sensitivity(float& yaw, float& pitch, const char** source) {
 namespace {
 
 float dot3(const float* a, const float* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+
+float right_sign(const Pose& base) {
+    return !base.ngx && g_sens_yaw_n.load() >= 5 && g_sens_yaw.load() < 0.0f ? -1.0f : 1.0f;
+}
 
 struct Sample {
     int64_t t;
@@ -581,6 +595,15 @@ Pose lerp_pose(const Pose& a, const Pose& b, float t, float orbit) {
     return r;
 }
 
+void turn_between(const Pose& from, const Pose& to, float& yaw, float& pitch) {
+    Sample s{};
+    std::memcpy(s.fwd, to.fwd, sizeof(s.fwd));
+    s.pitch = to.pitch;
+    const auto r = relative(from, s, right_sign(from), false, 0);
+    yaw = r.yaw;
+    pitch = r.pitch;
+}
+
 bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, MotionOptions options) {
     out = Motion{};
     if (!base.ok) return false;
@@ -619,7 +642,7 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
             }
     }
     // The game's "right" vector should point right; the mouse measurement tells if it does not.
-    const float flip = !base.ngx && g_sens_yaw_n.load() >= 5 && g_sens_yaw.load() < 0.0f ? -1.0f : 1.0f;
+    const float flip = right_sign(base);
     // Movement needs the size of the game's units (a step or a cut?): its near plane.
     const bool moves = base.pos_ok && base.scale > 0.0f;
     if (options.fit_local && moves && n >= 2) {
@@ -811,16 +834,26 @@ bool take_sensitivity_update() {
     return changed;
 }
 
+void clear_mouse_history() {
+    std::lock_guard<std::mutex> lock(g_mouse_mutex);
+    g_mouse_next = g_mouse_n = 0;
+}
+
 void record_mouse(int64_t qpc, int64_t x, int64_t y) {
     std::lock_guard<std::mutex> lock(g_mouse_mutex);
-    if (g_mouse_n && qpc <= g_mouse[(g_mouse_next + kMouse - 1) % kMouse].qpc) return;
-    g_mouse[g_mouse_next] = MouseSample{qpc, x, y};
+    MouseSample s{qpc, x, y};
+    if (g_mouse_n) {
+        s = g_mouse[(g_mouse_next + kMouse - 1) % kMouse];
+        if (qpc <= s.qpc) return;
+        s.qpc = qpc;
+        s.advance(x, y);
+    }
+    g_mouse[g_mouse_next] = s;
     g_mouse_next = (g_mouse_next + 1) % kMouse;
     g_mouse_n = std::min(g_mouse_n + 1, kMouse);
 }
 
-bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
-    std::lock_guard<std::mutex> lock(g_mouse_mutex);
+static bool mouse_at_locked(int64_t qpc, MouseSample& out, bool* sampled = nullptr, bool interpolate = true) {
     if (sampled) *sampled = false;
     if (!g_mouse_n) return false;
     const int oldest = (g_mouse_next + kMouse - g_mouse_n) % kMouse;
@@ -828,13 +861,11 @@ bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
     const MouseSample& first = g_mouse[oldest];
     if (sampled) *sampled = qpc >= first.qpc && qpc <= last.qpc;
     if (qpc >= last.qpc) {
-        x = last.x;
-        y = last.y;
+        out = last;
         return true;
     }
     if (qpc < first.qpc) {
-        x = first.x;
-        y = first.y;
+        out = first;
         return false;
     }
     int lo = 0, hi = g_mouse_n - 1;  // ages from the oldest sample
@@ -846,10 +877,45 @@ bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
             hi = mid;
     }
     const MouseSample& a = g_mouse[(oldest + lo) % kMouse];
+    out = a;
+    if (!interpolate || qpc == a.qpc) return true;
     const MouseSample& b = g_mouse[(oldest + hi) % kMouse];
     const double t = b.qpc > a.qpc ? double(qpc - a.qpc) / double(b.qpc - a.qpc) : 0.0;
-    x = a.x + std::llround(double(b.x - a.x) * t);
-    y = a.y + std::llround(double(b.y - a.y) * t);
+    out.qpc = qpc;
+    out.advance(a.x + std::llround((double(b.x) - double(a.x)) * t),
+                a.y + std::llround((double(b.y) - double(a.y)) * t));
+    return true;
+}
+
+bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled) {
+    std::lock_guard<std::mutex> lock(g_mouse_mutex);
+    MouseSample s;
+    const bool ok = mouse_at_locked(qpc, s, sampled);
+    if (g_mouse_n) {
+        x = s.x;
+        y = s.y;
+    }
+    return ok;
+}
+
+bool mouse_window(int64_t start, int64_t end, bool live, int64_t& x, int64_t& y, MouseTravel& travel) {
+    std::lock_guard<std::mutex> lock(g_mouse_mutex);
+    travel = {};
+    MouseSample a, b;
+    // The live counts already describe the endpoint. Don't interpolate
+    // towards a newer report that arrived while acquiring the history lock.
+    if (!mouse_at_locked(end, b, nullptr, !live)) return live;
+    if (live) b.advance(x, y);
+    else {
+        x = b.x;
+        y = b.y;
+    }
+    // With incomplete history the caller can still bound the net turn.
+    if (start < end && start <= b.qpc && mouse_at_locked(start, a)) {
+        travel.has_start = true;
+        travel.x = b.travel.x - a.travel.x;
+        travel.y = b.travel.y - a.travel.y;
+    }
     return true;
 }
 

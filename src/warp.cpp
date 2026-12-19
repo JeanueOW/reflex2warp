@@ -269,15 +269,25 @@ bool compile_shaders() {
 
 // Captured with the picture. A queued list may outlive the group that produced it.
 struct GameTarget {
-    int64_t lead = 0;     // positive: advance from this picture by one FG interval at most. Zero: aim at now, but see horizon.
+    // DLSS Frame Generation: turn the picture to the newest input (fg_view), aimed `earlier` than the warp runs when
+    // its group's pictures are presented together and shown apart (fg_earlier).
+    bool grouped = false;
+    int64_t earlier = 0;
     bool follow = false, move = false;
     int64_t horizon = 0;  // without FG: at most this far past the picture's own input (0: no limit) ...
     float reach = 1.0f;   // ... then this share of the rest of the way to the newest input (the latency setting)
+    // Real frame at the end of the group. The source pose interpolates, the
+    // input reference does not. Keep both with the queued picture for late updates.
+    struct {
+        int64_t x = 0, y = 0, qpc = 0;
+        float yaw = 0, pitch = 0;  // from this picture's camera to the real one
+    } real;
 };
 
 struct CamParams {
     int64_t ref_x = 0, ref_y = 0;   // mouse counts the frame was rendered with
     int64_t ref_qpc = 0;            // when they were read (0: unknown)
+    bool paired_input = false;      // from this token's camera, never from the present history
     float yaw_per_count = 0.0f;     // radians per count (mouse right = turn right)
     float pitch_per_count = 0.0f;   // radians per count, sign included (mouse down = look down)
     float max_angle = 0.35f;        // radians
@@ -311,6 +321,7 @@ struct View {
     bool valid = false;    // mouse or camera available, including live and predicted views
     bool sampled = false;  // the requested time was covered by input history
     float travel_phase = 0.0f;  // paired or steady travel, separate from the turn horizon
+    bool fg_mouse = false;      // this view can be refined from mouse reports alone
 };
 
 // The direction of a view turned `yaw` right and `dpitch` up from the rendered camera (in its frame: x right, y up,
@@ -518,6 +529,15 @@ struct Slot {
     std::mutex cam_mutex;
     CamParams cam;
     GameTarget target;
+    // Per-slot fences: a later picture on another queue must never open this
+    // one's gate. Armed only for a live FG mouse correction, under cam_mutex.
+    struct {
+        ComPtr<ID3D12Fence> ready, go;
+        uint64_t value = 0;
+        int64_t armed = 0;
+        float yaw = 0, pitch = 0;  // compare with submission without reading the upload heap
+        bool unavailable = false;
+    } gate;
     std::atomic<bool> active{false};          // the latch thread keeps the matrix current
 };
 
@@ -947,6 +967,7 @@ std::atomic<int64_t> g_cam_delay{0};    // the same from the frame's camera time
 std::atomic<int64_t> g_steady_delay{0};
 std::atomic<int64_t> g_mouse_moved{0};  // when the mouse last moved (QPC, latch thread)
 std::atomic<int> g_turn_source{0};  // 1 mouse, 2 game camera, 3 both, 4 DLSS motion
+std::atomic<uint64_t> g_fg_mouse_late{0}, g_fg_mouse_changed{0}, g_fg_mouse_fallback{0}, g_fg_mouse_own{0};
 
 // When the own presentation captures the frame (present thread only).
 struct CaptureSchedule {
@@ -1000,6 +1021,12 @@ struct FgState {
     CamParams prev, current;
     camera::FrameCam direct_camera;  // pinned for the remaining presents of this Reflex group
     bool prev_ok = false, current_ok = false;
+    // When groups are presented (fg_earlier): the first present of the current one, the last present, and smoothed,
+    // the time between the game's frames and between two presents of one group.
+    struct Burst {
+        int64_t first = 0, last = 0, frame = 0, gap = 0;
+        uint32_t gaps = 0;
+    } burst, group_timing;
     uint64_t made = 0, own = 0, unknown = 0, unmatched = 0, composed = 0, sizes[8] = {};
     uint64_t recovered = 0, untimed = 0, paired_depth = 0, protected_pictures = 0;
     uint64_t batches = 0, reported = 0;
@@ -1031,6 +1058,39 @@ constexpr uint32_t kFgLatePlaces = 2;
 
 void bury(ComPtr<ID3D12Resource>&& r);
 
+// One present of a Frame Generation group at `now` (`first`: the group's first).
+void note_burst(FgState::Burst& b, bool first, int64_t now, bool rate_changed) {
+    if (b.last && (now < b.last || now - b.last >= qpc_freq() / 5)) b = {};
+    if (first) {
+        const int64_t frame = now - b.first;
+        if (frame >= qpc_freq() / 5) b = {};
+        // A new multiplier changes the interval between generated pictures,
+        // even when the underlying game runs at exactly the same rate.
+        if (rate_changed) {
+            b.gap = 0;
+            b.gaps = 0;
+        }
+        if (b.first && frame > qpc_freq() / 500 && frame < qpc_freq() / 5)
+            b.frame = b.frame ? b.frame + (frame - b.frame) / 8 : frame;
+        b.first = now;
+    } else if (b.last && now >= b.last && now - b.last < qpc_freq() / 10) {
+        const int64_t gap = now - b.last;
+        b.gap = b.gaps ? b.gap + (gap - b.gap) / 8 : gap;
+        b.gaps = std::min(b.gaps + 1, 1000u);
+    }
+    b.last = now;
+}
+
+// How much earlier than its warp a picture aims (fg_view). The display shows a group's pictures evenly apart, the
+// game's own last; DLSS-G may present them together (chasmlol's reflex2-framewarp-reshade, MIT, aims each picture
+// as long before the group's last as it is shown before it). Presents already as far apart as the pictures are
+// shown need nothing: each aims at its own warp.
+int64_t fg_earlier(const fg::Cadence& cadence, const FgState::Burst& b) {
+    if (!cadence.generated() || cadence.size < 2 || b.frame <= 0 || b.gaps < 4) return 0;
+    const int64_t shown = b.frame / cadence.size;
+    return int64_t(cadence.size - 1 - cadence.place) * std::max<int64_t>(0, shown - b.gap);
+}
+
 void track_fg() {
     const int64_t last_fg = hooks::g_info.fg_qpc.load();
     const bool on = ms_since(last_fg) < 1000.0;
@@ -1048,6 +1108,7 @@ void track_fg() {
         }
         g_fg = {};
         g_fg.on = on;
+        g_fg_mouse_late = g_fg_mouse_changed = g_fg_mouse_fallback = g_fg_mouse_own = 0;
         if (on) g_fg.started = qpc_now();
         g_big_ui_until = g_hud_untrusted_until = 0;
         g_last_coverage = -1.0f;
@@ -1076,6 +1137,7 @@ void track_fg() {
                 if (!g_fg.by_index || !e.matched || e.index != g_fg.index) e.time = 0;
         }
         g_fg.menu = {};
+        g_fg.burst = g_fg.group_timing = {};
         g_big_ui_until = 0;
         g_frame.last_ui_ok = g_frame.previous_ok = g_frame.color_ok = false;
         g_frame.depth_ok = g_frame.character_ok = false;
@@ -1093,9 +1155,14 @@ void track_fg() {
             if (g_fg.prev_ok) g_fg.prev = g_fg.current;
             g_fg.current_ok = false;
         }
-        const uint32_t batch = first && g_settings.fg_support ? camera::batch_size(g_fg.index, qpc_now()) : 0;
+        const int64_t now = qpc_now();
+        const uint32_t previous_size = cadence.size;
+        const uint32_t batch = first && g_settings.fg_support ? camera::batch_size(g_fg.index, now) : 0;
         const uint32_t count = cadence.next(g_fg.index, batch);
+        note_burst(g_fg.burst, first, now, previous_size != cadence.size);
         if (first) {
+            // Don't change the spacing partway through a burst as its gaps arrive.
+            g_fg.group_timing = g_fg.burst;
             ++g_fg.batches;
             if (cadence.reported) ++g_fg.reported;
         }
@@ -1131,12 +1198,19 @@ void track_fg() {
              g_fg.depth.legacy, g_fg.depth.legacy_color);
         g_fg.depth = {};
         const auto& m = g_fg.misses;
+        fg::Cadence first = cadence;
+        first.place = 0;
         logf(Log::info, "FG timing: %llu/%llu groups with a matched count, %llu/%llu indexed evaluations matched a camera; "
-             "skipped pictures: cadence %llu, camera %llu, depth %llu, cut %llu, interval %llu",
+             "skipped pictures: cadence %llu, camera %llu, depth %llu, cut %llu, interval %llu; game frames %.1f ms apart, "
+             "presents of a group %.2f ms apart: in the game's frames a %ux group's first picture aims %.1f ms before its warp",
              g_fg.reported, g_fg.batches, hooks::g_info.fg_matches.exchange(0), hooks::g_info.fg_reports.exchange(0),
-             m.cadence, m.pose, m.depth, m.cut, m.interval);
+             m.cadence, m.pose, m.depth, m.cut, m.interval, qpc_ms(g_fg.burst.frame), qpc_ms(g_fg.burst.gap), cadence.size,
+             qpc_ms(fg_earlier(first, g_fg.group_timing)));
         g_fg.batches = g_fg.reported = 0;
         g_fg.misses = {};
+        logf(Log::info, "FG mouse: %llu updates at GPU arrival (%llu changed angle), %llu kept at submission, "
+             "%llu own presentation refreshes", g_fg_mouse_late.exchange(0), g_fg_mouse_changed.exchange(0),
+             g_fg_mouse_fallback.exchange(0), g_fg_mouse_own.exchange(0));
         logf(Log::info, "FG HUD: %llu masks from pre-interpolation draws (%llu over limit), %llu estimated originals, "
              "%llu own presentation pictures held unwarped for missing HUD data",
              g_fg.draws, g_fg.rejected_draws, g_fg.differences - g_fg.draws, g_fg.unwarped);
@@ -1301,7 +1375,13 @@ bool wait_fence(ID3D12Fence* fence, HANDLE event, uint64_t value, DWORD ms) {
     }
     return done != UINT64_MAX && done >= value;
 }
-bool wait_idle() { return wait_fence(g_dev.fence.Get(), g_dev.fence_event, g_dev.fence_next, 2000); }
+void release_stale_fg_gates(int64_t now);
+bool wait_idle() {
+    if (wait_fence(g_dev.fence.Get(), g_dev.fence_event, g_dev.fence_next, 100)) return true;
+    if (!g_dev.fence || g_dev.fence->GetCompletedValue() == UINT64_MAX) return false;
+    release_stale_fg_gates(qpc_now());
+    return wait_fence(g_dev.fence.Get(), g_dev.fence_event, g_dev.fence_next, 1900);
+}
 bool wait_pres_idle() { return wait_fence(g_pres.fence.Get(), g_pres.fence_event, g_pres.fence_next, 2000); }
 
 // No changes to the game's debug settings. If the runtime already collected
@@ -1332,7 +1412,7 @@ void report_device_loss() {
 }
 
 // FG can move presents to another queue. A larger value signalled there could
-// overtake all our outstanding work. Do not enqueue any waits on game queues.
+// overtake all our outstanding work. Never make game queues wait on each other.
 bool present_queue_ready(ID3D12CommandQueue* queue, WarpStatus& st) {
     const auto done = g_dev.fence->GetCompletedValue();
     if (!queue || g_dev.fence_failed || done == UINT64_MAX || g_dev.removed.load()) {
@@ -1357,10 +1437,11 @@ bool signal_present(ID3D12CommandQueue* queue, WarpStatus& st) {
 }
 
 // ----------------------------------------------------------------------------------------------------
-// Late-latch thread: rewrites the camera matrix of every frame still waiting for the GPU.
+// Late-latch thread. FG uses a single update before the GPU reads the matrix.
 // ----------------------------------------------------------------------------------------------------
 
 HANDLE g_latch_thread = nullptr;
+HANDLE g_latch_wake = nullptr;
 std::atomic<bool> g_latch_stop{false};
 
 // How far back the presenter aims: the game shows its frames this late after reading their input, so aiming at
@@ -1475,14 +1556,12 @@ bool camera_view_at(CamParams& c, int64_t aim, int64_t now, bool mouse, bool mov
     return true;
 }
 
-View game_view(int64_t now, CamParams c, const GameTarget& target, int64_t x, int64_t y, float phase = 1.0f);
+View game_view(int64_t now, CamParams c, const GameTarget& target, int64_t x, int64_t y);
 
-// Each picture has a single endpoint. If the next game camera arrives during a
-// repeat, it must not reverse a correction already visible on this picture.
+// A picture without camera matrices has one estimate of the background's turn (from DLSS motion), read once.
 struct GroupRefresh {
     View end;
     bool sampled = false;
-    float phase = 0.0f;
 };
 
 // DLSS reports where each current pixel was in the previous picture. Estimate
@@ -1582,33 +1661,11 @@ View presenter_view(int64_t at, CamParams c, GroupRefresh* step = nullptr) {
     if (c.hold_picture) return View{0, 0, {}, true, true};
     if (c.relative_depth && !c.grouped) return relative_view(c, at, step ? step->end : View{});
     if (c.grouped) {
-        // The age of a generated picture varies with queueing. Its *own* first
-        // refresh is always phase zero, regardless of the previous group's delay.
-        GameTarget target = c.refresh;
-        if (!c.first_shown || at < c.first_shown || target.lead <= 0) return {};
-        const double reduction = std::clamp(double(g_settings.latency_reduction), 0.0, 1.0);
-        const int64_t interval = target.lead;
-        target.lead = std::min(interval, at - c.first_shown + int64_t(reduction * double(interval)));
-        if (!target.lead && (!step || !step->sampled)) return View{0, 0, {}, true, true};
-        const float phase = float(target.lead) / float(interval);
-        if (target.follow && step) {
-            if (!step->sampled) {
-                step->end = game_view(at, c, c.refresh, c.ref_x, c.ref_y);
-                step->sampled = true;
-            }
-            step->phase = std::max(step->phase, phase);
-            View v = step->end;
-            if (!v.valid || step->phase >= 1.0f) return v;
-            add_orbit(c, v.yaw, v.pitch, 0, 0, v.eye);
-            v.yaw *= step->phase;
-            v.pitch *= step->phase;
-            for (float& d : v.eye) d *= step->phase;
-            add_orbit(c, 0, 0, v.yaw, v.pitch, v.eye);
-            return v;
-        }
-        int64_t x = c.ref_x, y = c.ref_y;
-        if (!target.follow) g_input.read(x, y);
-        return game_view(at, c, target, x, y, phase);
+        // Missing group timing at capture means we must show this picture as drawn.
+        if (!c.refresh.grouped) return {};
+        int64_t x, y;
+        g_input.read(x, y);
+        return game_view(at, c, c.refresh, x, y);
     }
     if (c.direct && g_settings.follow_game_camera && !c.base.ok) return {};
     if (g_settings.follow_game_camera && c.base.ok) {
@@ -1652,6 +1709,18 @@ bool write_presenter_matrix(float* dst, const CamParams& c, int64_t now) {
     return write_matrix_view(dst, c, presenter_view(now, c));
 }
 
+// For a turn through a small angle a, the exposed fraction at the far edge
+// is about a * (1 + tan(fov/2)^2) / (2 * tan(fov/2)). Keep the mouse and
+// camera paths on the same budget, including zooms and narrow vertical FOV.
+float edge_angle(float tangent, float fraction) {
+    return fraction * 2.0f * tangent / (1.0f + tangent * tangent);
+}
+
+float edge_budget(const CamParams& c, bool fg) {
+    if (c.direct) return c.depth ? 0.018f : 0.0025f;
+    return fg && c.depth && c.base.ok ? 0.04f : 0.025f;
+}
+
 // Interpolated pictures and unindexed DLSS cameras have uncertain scene timing. Limit the
 // exposed edge at a distant plane, with a separate budget for translation at the pivot.
 View limit_game_view(const CamParams& c, View v, bool fg, float phase, bool smooth_pan) {
@@ -1661,12 +1730,12 @@ View limit_game_view(const CamParams& c, View v, bool fg, float phase, bool smoo
     if (c.missing_subject_depth) return View{0, 0, {}, v.valid, v.sampled};
     const float tan_y = std::tan(c.vfov * 0.5f), tan_x = tan_y * c.aspect;
     // With no paired depth even a pure rotation drags the whole foreground across the screen.
-    const float fraction = !c.direct ? 0.025f : c.depth ? 0.018f : 0.0025f;
+    const float fraction = edge_budget(c, fg);
     // Spread the same finite correction across the picture's refreshes. Otherwise
     // a fast pan spends the entire budget on the first one and repeats until the next picture.
     if (phase <= 0) return View{0, 0, {}, v.valid, v.sampled};
     const auto limit = [&](float tangent, float budget) {
-        const float edge = budget * 2.0f * tangent / (1.0f + tangent * tangent);
+        const float edge = edge_angle(tangent, budget);
         return limited ? std::min(c.max_angle, edge) * phase : c.max_angle;
     };
     // A fixed one-degree budget leaves a conspicuous jump on the next game
@@ -1678,7 +1747,11 @@ View limit_game_view(const CamParams& c, View v, bool fg, float phase, bool smoo
     const float yaw_limit = limit(tan_x, smooth_ue4 ? 0.11f : pan ? 0.072f : fraction);
     const float pitch_limit = limit(tan_y, smooth_ue4 ? 0.06f : fraction);
     if (!(yaw_limit > 0 && pitch_limit > 0)) return {};
-    const float k = 1.0f / std::max({1.0f, std::fabs(v.yaw) / yaw_limit, std::fabs(v.pitch) / pitch_limit});
+    const float ratio = std::max(std::fabs(v.yaw) / yaw_limit, std::fabs(v.pitch) / pitch_limit);
+    // Ease a continuing camera pan into the limit instead of freezing the
+    // first refresh that touches it. Mouse reports are bounded individually.
+    const float k = fg && ratio > 0.8f ? (1.0f - 0.04f / (ratio - 0.6f)) / ratio
+                                       : 1.0f / std::max(1.0f, ratio);
     if (!limited && k == 1.0f) return v;
     // Remove the original orbit, then rebuild it at the limited angles. Clamping just the turn
     // would still translate the camera by the entire unclamped orbit.
@@ -1743,49 +1816,98 @@ View limit_frame_turn(const CamParams& c, View v, float reach) {
     return v;
 }
 
-View game_view(int64_t now, CamParams c, const GameTarget& target, int64_t x, int64_t y, float phase) {
+// The mouse turns the game's camera: counts since the picture's input, not just sensor noise, while the game's camera
+// follows the mouse (not in a cutscene or menu).
+bool mouse_turned(const CamParams& c, int64_t now, int64_t x, int64_t y) {
+    return (x != c.ref_x || y != c.ref_y) && (mouse_in_use(now) || std::abs(x - c.ref_x) + std::abs(y - c.ref_y) >= 3) &&
+           camera::follows_mouse() == 1;
+}
+
+// Like chasmlol's reflex2-framewarp-reshade (MIT), distinguish the camera
+// drawn on this picture from the real frame's camera plus newer mouse input.
+// Input at a Reflex marker (or at constants arrival) estimates what the game
+// read. Without a paired sample, use measured camera motion when available.
+bool fg_uses_mouse(int64_t now, const GameTarget& target, int64_t x, int64_t y) {
+    const auto& r = target.real;
+    return !target.follow || (r.qpc && camera::follows_mouse() == 1 &&
+        (mouse_in_use(now) || std::abs(double(x) - double(r.x)) + std::abs(double(y) - double(r.y)) >= 3));
+}
+
+// No camera history, game calls or queue operations on the GPU's critical path.
+View fg_mouse_view(int64_t now, const CamParams& c, const GameTarget& target, int64_t x, int64_t y) {
+    const bool follow = target.follow && c.base.ok;
+    const int64_t floor = follow ? c.base.t : c.ref_qpc;
+    if (!floor || c.missing_subject_depth || !(c.max_angle > 0) || (target.follow && (!follow || !target.real.qpc))) return {};
+    const int64_t aim = now - std::max<int64_t>(target.earlier, 0);
+    camera::MouseTravel travel;
+    if (aim <= floor || !camera::mouse_window(floor, aim, aim == now, x, y, travel)) return View{0, 0, {}, true, false};
+    const auto& r = target.real;
+    const float ty = std::tan(c.vfov * 0.5f);
+    const float budget = edge_budget(c, true);
+    const float yaw = std::min(c.max_angle, edge_angle(ty * c.aspect, budget));
+    const float pitch = std::min(c.max_angle, edge_angle(ty, budget));
+    if (!(yaw > 0 && pitch > 0)) return {};
+    // Net displacement selects the target. Scale it by the distance travelled
+    // since this picture, including both legs of a reversal. Clipping each
+    // report separately can make the output oscillate as the source advances.
+    // Without samples spanning the picture's input time, only the net angle
+    // is known. Don't infer a reversal from two different camera references.
+    const bool split = follow && c.ref_qpc && travel.has_start && aim > r.qpc;
+    const auto turn = [split](float to_real, int64_t value, int64_t reference, float per_count, double distance, float cap) {
+        const float tail = float(double(value) - double(reference)) * per_count;
+        const float angle = to_real + tail;
+        const float extent = split ? std::fabs(to_real) + std::fabs(tail) : std::fabs(angle);
+        const float path = std::max(extent, float(distance) * std::fabs(per_count));
+        return path > cap ? angle * (cap / path) : angle;
+    };
+    View v{turn(follow ? r.yaw : 0, x, follow ? r.x : c.ref_x, c.yaw_per_count, travel.x, yaw),
+           turn(follow ? r.pitch : 0, y, follow ? r.y : c.ref_y, c.pitch_per_count, travel.y, pitch), {}, true, false};
+    if (!std::isfinite(v.yaw) || !std::isfinite(v.pitch)) return {};
+    v.fg_mouse = true;
+    add_orbit(c, 0, 0, v.yaw, v.pitch, v.eye);
+    g_turn_source.store(1, std::memory_order_relaxed);
+    return v;
+}
+
+View fg_view(int64_t now, CamParams c, const GameTarget& target, int64_t x, int64_t y) {
+    if (fg_uses_mouse(now, target, x, y)) return fg_mouse_view(now, c, target, x, y);
+    const int64_t aim = now - std::max<int64_t>(target.earlier, 0);
+    if (!c.base.ok || !c.base.t || c.missing_subject_depth || !(c.max_angle > 0)) return {};
+    if (aim <= c.base.t) return View{0, 0, {}, true, false};
+    View v;
+    if (!camera_view_at(c, aim, now, false, target.move, v, true, nullptr, x, y)) return {};
+    v.sampled = false;  // re-evaluate at submission rather than fixing this while recording
+    return limit_game_view(c, v, true);
+}
+
+View game_view(int64_t now, CamParams c, const GameTarget& target, int64_t x, int64_t y) {
     if (c.hold_picture) return View{0, 0, {}, true, true};
     if (c.direct && g_settings.follow_game_camera && !c.base.ok) return {};
-    const bool fg = target.lead > 0;
-    // FG already contains a fraction of the camera turn. Appending the live
-    // mouse tail to a delayed group can apply a different turn to its last picture.
-    const bool mouse = !fg && (x != c.ref_x || y != c.ref_y) &&
-                       (mouse_in_use(now) || std::abs(x - c.ref_x) + std::abs(y - c.ref_y) >= 3) &&
-                       camera::follows_mouse() == 1;
+    if (target.grouped) return fg_view(now, c, target, x, y);
+    const bool mouse = mouse_turned(c, now, x, y);
     // Bound the target from this picture's own timestamp, even if another
     // evaluation arrives while its command list is waiting for the GPU.
-    if (target.follow && c.base.ok && (c.direct || fg || !mouse)) {
+    if (target.follow && c.base.ok && (c.direct || !mouse)) {
         if (c.direct && now - c.base.t > qpc_freq() / 10) return {};
-        const int64_t lead = fg ? target.lead : c.direct ? qpc_freq() * 16 / 1000 : 0;
+        const int64_t lead = c.direct ? qpc_freq() * 16 / 1000 : 0;
         const int64_t aim = lead ? std::min(now, c.base.t + lead) : horizon_aim(target, c.base.t, now);
         View v;
         if (!camera_view_at(c, aim, now, mouse, target.move, v, true, nullptr, x, y)) return {};
-        v.sampled = v.sampled && fg && aim == c.base.t + target.lead;
-        return limit_game_view(c, lead ? v : limit_frame_turn(c, v, target.reach), fg, phase);
+        v.sampled = false;
+        return limit_game_view(c, lead ? v : limit_frame_turn(c, v, target.reach), false);
     }
     g_turn_source.store(1, std::memory_order_relaxed);
-    bool sampled = false;
-    if (fg && c.ref_qpc + target.lead < now && !camera::mouse_at(c.ref_qpc + target.lead, x, y, &sampled)) return {};
-    if (!fg) {
-        // The counts at the aim, when the history (written every millisecond) covers it; else the live ones.
-        const int64_t aim = horizon_aim(target, c.ref_qpc, now);
-        int64_t hx = x, hy = y;
-        bool covered = false;
-        if (aim < now && camera::mouse_at(aim, hx, hy, &covered) && covered) {
-            x = hx;
-            y = hy;
-        }
+    // The counts at the aim, when the history (written every millisecond) covers it; else the live ones.
+    const int64_t aim = horizon_aim(target, c.ref_qpc, now);
+    int64_t hx = x, hy = y;
+    bool covered = false;
+    if (aim < now && camera::mouse_at(aim, hx, hy, &covered) && covered) {
+        x = hx;
+        y = hy;
     }
     View v = mouse_view(c, x, y);
-    v.sampled = sampled;
-    return limit_game_view(c, fg ? v : limit_frame_turn(c, v, target.reach), fg, phase);
-}
-
-// Cheap rejection before sampling. The camera or mouse history must also cover the requested time.
-bool game_aim_elapsed(const CamParams& c, const GameTarget& target, int64_t now) {
-    if (target.lead <= 0) return false;
-    const int64_t ref = target.follow && c.base.ok ? c.base.t : c.ref_qpc;
-    return ref > 0 && now - ref >= target.lead;
+    v.sampled = false;
+    return limit_game_view(c, limit_frame_turn(c, v, target.reach), false);
 }
 
 // The presenter latches at max(now, due). After the deadline even an interpolated target moves
@@ -1794,10 +1916,92 @@ bool presenter_aim_stable(int64_t due, int64_t now) {
     return g_settings.latency_reduction < 1.0f && due > now && qpc_ms(due - now) > g_pres_gpu_wait_hi.load();
 }
 
+// Called with cam_mutex held. The submission-time matrix is already valid.
+// Do not touch it again after opening the gate, even if the list is still running.
+void finish_fg_mouse(Slot& s, bool update) {
+    auto& gate = s.gate;
+    if (!gate.armed) return;
+    if (update) {
+        int64_t x, y;
+        g_input.read(x, y);
+        const View v = fg_mouse_view(qpc_now(), s.cam, s.target, x, y);
+        float matrix[32];
+        if (v.valid) build_matrix(matrix, s.cam, v);
+        update = v.valid && finite_matrix(matrix);
+        if (update) {
+            store_matrix(s.matrix_ptr, matrix);
+            if (std::fabs(v.yaw - gate.yaw) > 1e-6f || std::fabs(v.pitch - gate.pitch) > 1e-6f)
+                ++g_fg_mouse_changed;
+        }
+    }
+    gate.armed = 0;
+    s.active = false;
+    if (update) ++g_fg_mouse_late;
+    else ++g_fg_mouse_fallback;
+    gate.go->Signal(gate.value);
+}
+
+// A temporarily stalled latch thread must not keep the present queue waiting.
+// Never race a matrix write or open a newer slot merely because an older one expired.
+void release_stale_fg_gates(int64_t now) {
+    for (Slot& s : g_dev.slots) {
+        if (!s.active.load(std::memory_order_acquire)) continue;
+        std::unique_lock<std::mutex> lock(s.cam_mutex, std::try_to_lock);
+        if (lock && s.gate.armed && now - s.gate.armed >= qpc_freq() / 10)
+            finish_fg_mouse(s, false);
+    }
+}
+
+// Like chasmlol's in-game warp, wait on the GPU only at the boundary between
+// game rendering and reprojection. A slot has no dependency on another queue,
+// another picture, the presenter, or work in the next Present callback.
+bool arm_fg_mouse(ID3D12CommandQueue* queue, Slot& s, const CamParams& cam, const GameTarget& target, const View& submitted) {
+    auto& gate = s.gate;
+    if (!g_latch_thread || !g_latch_wake || g_latch_stop || gate.unavailable || !target.grouped ||
+        cam.hold_picture || cam.missing_subject_depth || !(target.follow ? target.real.qpc : cam.ref_qpc)) return false;
+    if (!gate.ready || !gate.go) {
+        if (FAILED(g_dev.native->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate.ready))) ||
+            FAILED(g_dev.native->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate.go)))) {
+            gate.unavailable = true;
+            return false;
+        }
+    }
+    const uint64_t value = ++gate.value;
+    if (FAILED(queue->Signal(gate.ready.Get(), value)) ||
+        FAILED(gate.ready->SetEventOnCompletion(value, g_latch_wake))) {
+        gate.unavailable = true;
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(s.cam_mutex);
+        if (g_latch_stop) return false;
+        s.cam = cam;
+        s.target = target;
+        gate.yaw = submitted.yaw;
+        gate.pitch = submitted.pitch;
+        gate.armed = qpc_now();
+        s.active = true;
+    }
+    // The arrival event may have fired before the slot was published.
+    if (gate.ready->GetCompletedValue() >= value) SetEvent(g_latch_wake);
+    if (SUCCEEDED(queue->Wait(gate.go.Get(), value))) return true;
+    std::lock_guard<std::mutex> lock(s.cam_mutex);
+    gate.unavailable = true;
+    finish_fg_mouse(s, false);
+    return true;  // published and already accounted for, including a possible early arrival
+}
+
 bool latch_slot(Slot& s, uint64_t done, int64_t now, int64_t x, int64_t y) {
     if (!s.active.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(s.cam_mutex);
     if (!s.active.load(std::memory_order_relaxed)) return false;
+    if (s.gate.armed) {
+        const uint64_t ready = s.gate.ready->GetCompletedValue();
+        const bool stale = ready == UINT64_MAX || g_latch_stop || now - s.gate.armed >= qpc_freq() / 10;
+        if (!stale && ready < s.gate.value) return true;
+        finish_fg_mouse(s, !stale);
+        return false;
+    }
     if (done >= s.fence_value) {
         s.active.store(false, std::memory_order_relaxed);
         return false;
@@ -1857,8 +2061,11 @@ DWORD WINAPI latch_main(void* module) {
         const bool busy = latch_once();
         LARGE_INTEGER due;
         due.QuadPart = busy ? -5000 : -10000;  // 0.5 ms while a frame waits for the GPU, else 1 ms
-        if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE))
-            WaitForSingleObject(timer, 20);
+        if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            const HANDLE waits[] = {timer, g_latch_wake};
+            WaitForMultipleObjects(g_latch_wake ? 2 : 1, waits, FALSE, 20);
+        } else if (g_latch_wake)
+            WaitForSingleObject(g_latch_wake, 1);
         else
             Sleep(1);
     }
@@ -1878,15 +2085,29 @@ HANDLE start_thread(LPTHREAD_START_ROUTINE fn) {
 void start_latch() {
     if (g_latch_thread) return;
     g_latch_stop = false;
+    g_latch_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_latch_thread = start_thread(latch_main);
+    if (!g_latch_thread && g_latch_wake) {
+        CloseHandle(g_latch_wake);
+        g_latch_wake = nullptr;
+    }
 }
 
 void stop_latch() {
     if (!g_latch_thread) return;
     g_latch_stop = true;
+    if (g_latch_wake) SetEvent(g_latch_wake);
+    for (Slot& s : g_dev.slots) {
+        std::lock_guard<std::mutex> lock(s.cam_mutex);
+        finish_fg_mouse(s, false);
+    }
     WaitForSingleObject(g_latch_thread, 2000);
     CloseHandle(g_latch_thread);
     g_latch_thread = nullptr;
+    if (g_latch_wake) CloseHandle(g_latch_wake);
+    g_latch_wake = nullptr;
+    camera::clear_mouse_history();  // never interpolate across a device restart
+    g_mouse_moved = 0;
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -2142,6 +2363,7 @@ void teardown() {
     g_dev.ready = false;
     for (Slot& s : g_dev.slots) {
         s.active = false;
+        s.gate = {};
         if (s.matrix && s.matrix_ptr) s.matrix->Unmap(0, nullptr);
         s.matrix_ptr = nullptr;
         s.matrix.Reset();
@@ -3182,6 +3404,7 @@ bool begin_frame(Prep& p, WarpStatus& st) {
     const int slot_index = g_dev.next_slot;
     Slot& s = g_dev.slots[slot_index];
     if (!wait_fence(g_dev.fence.Get(), g_dev.fence_event, s.fence_value, 100)) {
+        release_stale_fg_gates(qpc_now());
         std::snprintf(st.state, sizeof(st.state), "skipped a frame: GPU work has not completed");
         static int64_t last_timeout = 0;
         if (ms_since(last_timeout) > 1000.0) {
@@ -3893,7 +4116,18 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
 CamParams make_cam(const Prep& p, WarpStatus& st) {
     CamParams c;
     int64_t rx = 0, ry = 0, rq = 0;
-    if (g_settings.use_markers && p.by_index && hooks::frame_ref(p.present_index, rx, ry, rq)) {
+    // A later INPUT_SAMPLE for the same token can replace SIMULATION_START.
+    // Use the exact counts that went with this camera's input time. When a
+    // marker was unavailable, constants arrival is a conservative estimate.
+    if (g_fg.on && g_settings.follow_game_camera && g_settings.use_markers && p.by_index && p.cam_match == 2 &&
+        !p.cam.ngx && p.cam.has_index && p.cam.index == p.present_index && p.cam.orientation_ok && p.cam.input_qpc &&
+        ms_since(p.cam.qpc) < 250.0) {
+        rx = p.cam.input_x;
+        ry = p.cam.input_y;
+        rq = p.cam.input_qpc;
+        st.reference_from_markers = p.cam.input_marker;
+        c.paired_input = true;
+    } else if (g_settings.use_markers && p.by_index && hooks::frame_ref(p.present_index, rx, ry, rq)) {
         st.reference_from_markers = true;
     } else {
         const uint64_t k = uint64_t(std::clamp(g_settings.presents_ago, 0, 8));
@@ -4013,10 +4247,11 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
 // The camera model of a picture DLSS Frame Generation made: part of the way (t) from the game's frame before to its own.
 CamParams lerp_cam(const CamParams& a, const CamParams& b, float t) {
     CamParams c = b;
-    const auto mix = [t](int64_t x, int64_t y) { return x + int64_t(double(y - x) * double(t)); };
+    const auto mix = [t](int64_t x, int64_t y) { return x + int64_t(std::llround(double(y - x) * double(t))); };
     c.ref_x = mix(a.ref_x, b.ref_x);
     c.ref_y = mix(a.ref_y, b.ref_y);
-    if (a.ref_qpc && b.ref_qpc) c.ref_qpc = mix(a.ref_qpc, b.ref_qpc);
+    // Without the frame before's input (a camera recovered without its marker) the counts are unknown: 0.
+    c.ref_qpc = a.ref_qpc && b.ref_qpc ? mix(a.ref_qpc, b.ref_qpc) : 0;
     c.pitch0 = a.pitch0 + (b.pitch0 - a.pitch0) * t;
     if (a.base.ok && b.base.ok)
         c.base = camera::lerp_pose(a.base, b.base, t, c.orbit);
@@ -4055,6 +4290,21 @@ void fg_camera(const Prep& p, CamParams& c) {
             }
         }
     }
+    // A later callback for the same token can repeat the constants or
+    // recalibrate sensitivity. Pin the group, but keep per-picture masks,
+    // tracking flags and depth, and never revive a missing or cut camera.
+    const auto& real = g_fg.current;
+    if (!c.direct && !real.direct && !p.cam.reset && p.cam_match == 2 && c.base.ok && real.base.ok &&
+        c.base.has_index && real.base.has_index && c.base.index == p.present_index && real.base.index == p.present_index) {
+        c.base = real.base;
+        c.pitch0 = real.pitch0;
+        c.paired_input = real.paired_input;
+        c.ref_qpc = real.ref_qpc;
+        c.ref_x = real.ref_x;
+        c.ref_y = real.ref_y;
+        c.yaw_per_count = real.yaw_per_count;
+        c.pitch_per_count = real.pitch_per_count;
+    }
     if (p.generated) {
         if (g_fg.prev_ok)
             c = lerp_cam(g_fg.prev, c, p.fg_t);
@@ -4063,9 +4313,10 @@ void fg_camera(const Prep& p, CamParams& c) {
     }
 }
 
-// A generated picture was drawn between the two game cameras. Advance it by at most one
-// picture interval, including the original at the end of the group. An unstable group gets
-// no warp until it has a reliable reference again. Still cache its depth, HUD and camera.
+// With Frame Generation every picture turns to the newest input (fg_view). The game's own picture, the group's last,
+// has its own camera and input. A generated one was drawn between the frame before and this one: both cameras must
+// be known, continuous and a plausible interval apart, else it gets no warp until it has a reliable reference again.
+// Still cache its depth, HUD and camera.
 bool game_target(const Prep& p, const CamParams& c, GameTarget& target) {
     target = {};
     target.follow = g_settings.follow_game_camera && c.base.ok;
@@ -4083,8 +4334,15 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target) {
     const auto skip = [](uint64_t& reason) { ++reason; return false; };
     if (!p.by_index || cadence.size < 2 || cadence.place >= cadence.size) return skip(misses.cadence);
     if (!c.direct && p.cam_match == 2 && p.cam.reset) return skip(misses.cut);
-    if (!g_fg.prev_ok || !g_fg.current_ok) return skip(misses.pose);
     if (c.missing_subject_depth) return skip(misses.depth);
+    if (!p.generated) {
+        if (g_settings.follow_game_camera && !c.base.ok && (c.direct || p.cam.has_index)) return skip(misses.pose);
+        if (target.follow && c.paired_input && !c.direct && c.ref_qpc == c.base.t)
+            target.real = {c.ref_x, c.ref_y, c.ref_qpc};
+        target.grouped = true;
+        return true;
+    }
+    if (!g_fg.prev_ok || !g_fg.current_ok) return skip(misses.pose);
     const auto& a = g_fg.prev;
     const auto& b = g_fg.current;
     if (g_settings.follow_game_camera && (!a.base.ok || !b.base.ok || !c.base.ok) &&
@@ -4098,8 +4356,12 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target) {
                           a.base.has_index && b.base.has_index && b.base.index == p.present_index &&
                           b.base.index == a.base.index + 1;
     if (before <= 0 || span < cadence.size || span > camera::sample_gap_limit(adjacent)) return skip(misses.interval);
-    target.lead = std::min(span / cadence.size, qpc_freq() / 60);
-    return target.lead > 0;
+    if (target.follow && b.paired_input && !c.direct && b.ref_qpc && b.ref_qpc == b.base.t) {
+        target.real = {b.ref_x, b.ref_y, b.ref_qpc};
+        camera::turn_between(c.base, b.base, target.real.yaw, target.real.pitch);
+    }
+    target.grouped = true;
+    return true;
 }
 
 // The blit's root parameters: its constants, the warp's matrix buffer (the edge smear works out where the warp made
@@ -4305,6 +4567,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     GameTarget target;
     const bool timed = game_target(p, cam, target);
     if (!timed) ++g_fg.untimed;
+    if (target.grouped) target.earlier = fg_earlier(g_fg.cadence, g_fg.group_timing);
     const bool composed = g_fg.on && record_compose(p, f.gen.Get(), f.ui.Get(), kNpsr);
     if (g_fg.on && !composed) p.hud_used = cam.blend_ui = false;
     if (g_fg.on && g_settings.hud_enable && !p.hud_used) ++g_fg.bare;
@@ -4328,7 +4591,8 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     View submitted;
     if (can_warp) {
         const int64_t now = qpc_now();
-        in.route = select_route(cam, h, frame, now, game_aim_elapsed(cam, target, now), [&] {
+        // (The aim moves on until the GPU runs the warp: never final when it is recorded.)
+        in.route = select_route(cam, h, frame, now, false, [&] {
             int64_t x, y;
             g_input.read(x, y);
             submitted = game_view(now, cam, target, x, y);
@@ -4374,16 +4638,18 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
 
     // Submit on the present queue, after anything ReShade still has queued. (The blit's edge smear reads the slot's
     // matrix buffer: after a clean pass it holds that pass's view and stays as it is.)
+    queue->flush_immediate_command_list();
     bool view_ok = clean;
     if (clean) {
         store_matrix(s.matrix_ptr, g_lw.fixed.matrix);
     } else if (warped) {
         int64_t x, y;
         g_input.read(x, y);
-        submitted = game_view(qpc_now(), cam, target, x, y);
+        const int64_t now = qpc_now();
+        submitted = game_view(now, cam, target, x, y);
         view_ok = write_matrix_view(s.matrix_ptr, cam, submitted);
+        if (view_ok && submitted.fg_mouse && !arm_fg_mouse(native_queue, s, cam, target, submitted)) ++g_fg_mouse_fallback;
     }
-    queue->flush_immediate_command_list();
     ID3D12CommandList* lists[] = {s.exec};
     native_queue->ExecuteCommandLists(1, lists);
     if (!signal_present(native_queue, st)) return;
@@ -4391,10 +4657,12 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     if (warped && cam.direct && g_settings.follow_game_camera) record_game_turn(submitted, cam, h, frame);
     {
         std::lock_guard<std::mutex> lock(s.cam_mutex);
-        s.cam = cam;
-        s.target = target;
         s.fence_value = g_dev.fence_next;
-        s.active = warped && !clean;
+        if (!target.grouped) {
+            s.cam = cam;
+            s.target = target;
+            s.active = warped && !clean;
+        }
     }
 
     st.record_ms = qpc_ms(qpc_now() - t0);
@@ -4598,7 +4866,7 @@ void capture_for_presenter(reshade::api::command_queue* queue, ID3D12Resource* b
     st.warping = g_pres_shown.load();
     st.hud_source = p.hud_used ? p.hud_source : HudSource::none;
     if (g_fg.on && frame >= g_big_ui_until)
-        g_fg.window.record(qpc_now(), g_fg.cadence, cam.refresh.lead > 0, p.hud_used, p.fg_depth_bridge);
+        g_fg.window.record(qpc_now(), g_fg.cadence, cam.refresh.grouped, p.hud_used, p.fg_depth_bridge);
 
     // How many of the game's frames get shown: 5 s after the overlay appears, then every minute.
     static int64_t next_report = 0;
@@ -5268,12 +5536,14 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         in.w = w;
         in.h = h;
         const int64_t aim_now = qpc_now();
-        // A group's refresh is tied to the picture, even when the GPU runs late.
-        const bool fixed_refresh = shown.cam.grouped || (shown.cam.relative_depth && g_settings.latency_reduction < 1.0f) ||
-            (shown.cam.direct && g_settings.follow_game_camera && g_settings.latency_reduction == 0.0f);
+        // Below 100% a picture without camera matrices, and a direct DLSS camera at 0%, are tied to the picture even
+        // when the GPU runs late. With FG the last mouse sample is taken just before submission.
+        const bool fixed_refresh = !shown.cam.grouped &&
+            ((shown.cam.relative_depth && g_settings.latency_reduction < 1.0f) ||
+             (shown.cam.direct && g_settings.follow_game_camera && g_settings.latency_reduction == 0.0f));
         View fixed_view;
         if (fixed_refresh) fixed_view = presenter_view(due, shown.cam, &group_refresh);
-        in.route = select_route(shown.cam, h, sequence, aim_now, fixed_refresh || presenter_aim_stable(due, aim_now),
+        in.route = select_route(shown.cam, h, sequence, aim_now, fixed_refresh || (!shown.cam.grouped && presenter_aim_stable(due, aim_now)),
                                 [&] { return fixed_refresh ? fixed_view : presenter_view(std::max(aim_now, due), shown.cam); });
         if (!evaluate_latewarp(L, in)) {
             L->Close();
@@ -5334,7 +5604,11 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
         } else if (fixed_refresh) {
             view_ok = write_matrix_view(ps.matrix_ptr, shown.cam, fixed_view);
         } else {
-            view_ok = write_presenter_matrix(ps.matrix_ptr, shown.cam, std::max(qpc_now(), due));
+            // Sample once per refresh before Execute. Present can block until
+            // after both the warp and its edge fill have read this buffer.
+            const View v = presenter_view(std::max(qpc_now(), due), shown.cam);
+            view_ok = write_matrix_view(ps.matrix_ptr, shown.cam, v);
+            if (view_ok && v.fg_mouse) ++g_fg_mouse_own;
         }
         ID3D12CommandList* lists[] = {ps.exec};
         ps.submitted = qpc_now();
@@ -5352,7 +5626,7 @@ void presenter_loop(Overlay& overlay, HANDLE timer) {
             ps.cam = shown.cam;
             ps.target = due;
             ps.fence_value = value;
-            ps.active = !fixed_refresh && in.route != WarpRoute::clean;
+            ps.active = !shown.cam.grouped && !fixed_refresh && in.route != WarpRoute::clean;
         }
         ps.held[0] = shown.color;
         ps.held[1] = shown.ui;
