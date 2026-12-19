@@ -10,6 +10,13 @@
 
 namespace r2w::camera {
 
+// Eye to pivot, in the rendered camera's basis. A zero distance means
+// there was not enough evidence for a fixed, off-axis rotation centre.
+struct Pivot {
+    float side = 0, up = 0, distance = 0;
+    bool partial = false;  // only one offset component was observable
+};
+
 struct FrameCam {
     bool valid = false;
     bool has_index = false;
@@ -30,6 +37,7 @@ struct FrameCam {
     int64_t input_qpc = 0;             // when the frame read its input (its Reflex marker), else when its constants arrived
     int64_t input_x = 0, input_y = 0;  // same snapshot as input_qpc, never from a later repeat of the marker
     bool input_marker = false;
+    Pivot pivot;  // captured with this picture, including repeats of its frame token
     // View distance of a depth buffer value d: w = |lin_b / (d - lin_a)|.
     bool depth_ok = false;
     float lin_a = 0.0f, lin_b = 0.0f;
@@ -101,6 +109,9 @@ struct Pose {
     float pos[3] = {};
     float scale = 0.0f;  // its near-plane distance in game units (0: unknown; the camera's movement is then left out)
     int64_t t = 0;       // the frame's input time (FrameCam::input_qpc)
+    Pivot pivot;
+    float up[3] = {};
+    float screen_sign = 1.0f;  // sign of the game's right vector on screen
 };
 Pose pose_of(const FrameCam& c);
 
@@ -150,6 +161,7 @@ struct MotionOptions {
     // between the previous camera of the same shot and this one, never further back.
     bool before_picture = false;
     bool grouped = false;  // adjacent tokened cameras may straddle a slow FG group
+    int64_t check_through = 0;  // live rotation can be newer than the interpolated position
 };
 bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, MotionOptions options = {});
 

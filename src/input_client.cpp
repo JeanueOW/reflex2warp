@@ -1,4 +1,6 @@
 #include "input_client.h"
+#include "hooks.h"
+#include <mutex>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -128,7 +130,318 @@ DWORD launch_process(const std::wstring& exe, std::wstring cmdline, const std::w
     return error;
 }
 
+namespace {
+
+// WM_INPUT carries an opaque token. Keep packets available for header queries,
+// size probes and repeated reads, including after the game changes registration.
+constexpr uintptr_t kTag = 0x5232000000000000ull;
+constexpr uintptr_t kTagMask = 0xffff000000000000ull;
+constexpr size_t kPackets = 16384;
+struct MousePacket {
+    RAWINPUT raw{};
+    uintptr_t token = 0;
+    int64_t qpc = 0;
+    int64_t sum_x = 0, sum_y = 0;
+};
+struct MouseReader {
+    std::atomic<bool> active{false};
+    std::atomic<int64_t> acc_x{0}, acc_y{0}, game_consumed_x{0}, game_consumed_y{0}, last_qpc{0}, events{0};
+    std::atomic<int64_t> last_consumed_qpc{0};
+    std::atomic<InputShared*> helper{nullptr};
+    std::atomic<int64_t> offset_x{0}, offset_y{0};
+    std::mutex mutex;  // protects routing and packet reuse, never taken by the presenter
+    RAWINPUTDEVICE game{};
+    HWND window = nullptr;
+    HANDLE thread = nullptr, quit = nullptr;
+    bool enabled = false, buffered = false;
+    uintptr_t seq = 0, first = 1, took_seq = 0;
+    MousePacket packets[kPackets];
+
+    // Called under mutex. A newer prefix includes any reports the game skipped.
+    void consume_through(uintptr_t packet_seq, int64_t x, int64_t y) {
+        took_seq = packet_seq;
+        game_consumed_x.store(x, std::memory_order_relaxed);
+        game_consumed_y.store(y, std::memory_order_relaxed);
+        last_consumed_qpc = qpc_now();
+    }
+
+    void select(bool local) {
+        if (!local && !active.load()) return;
+        int64_t x, y;
+        g_input.read(x, y);
+        if (local) {
+            acc_x = x;
+            acc_y = y;
+            consume_through(seq, x, y);
+            first = seq + 1;
+            last_qpc = 0;
+        } else {
+            // Anchor the helper's independent counters at the handoff.
+            const auto* shared = helper.load();
+            offset_x = x - (shared ? shared->acc_x : 0);
+            offset_y = y - (shared ? shared->acc_y : 0);
+        }
+        active = local;
+    }
+} mouse;
+
+decltype(&RegisterRawInputDevices) register_devices = nullptr;
+decltype(&GetRawInputData) get_data = nullptr;
+decltype(&GetRawInputBuffer) get_buffer = nullptr;
+
+UINT WINAPI on_get_raw_input_data(HRAWINPUT handle, UINT command, LPVOID data, PUINT size, UINT header) {
+    const uintptr_t token = reinterpret_cast<uintptr_t>(handle);
+    if ((token & kTagMask) != kTag) return get_data(handle, command, data, size, header);
+    std::lock_guard<std::mutex> lock(mouse.mutex);
+    const auto& packet = mouse.packets[token % kPackets];
+    if (packet.token != token || !size || header != sizeof(RAWINPUTHEADER) || (command != RID_HEADER && command != RID_INPUT)) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return UINT(-1);
+    }
+    const UINT bytes = command == RID_HEADER ? sizeof(RAWINPUTHEADER) : packet.raw.header.dwSize;
+    if (!data) {
+        *size = bytes;
+        return 0;
+    }
+    if (*size < bytes) {
+        *size = bytes;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return UINT(-1);
+    }
+    std::memcpy(data, &packet.raw, bytes);
+    const uintptr_t packet_seq = token & ~kTagMask;
+    if (command == RID_INPUT && packet_seq >= mouse.first && packet_seq > mouse.took_seq)
+        mouse.consume_through(packet_seq, packet.sum_x, packet.sum_y);
+    return bytes;
+}
+
+void restore_mouse() {
+    if (!mouse.active) return;
+    RAWINPUTDEVICE original = mouse.game;
+    if (original.hwndTarget && !IsWindow(original.hwndTarget)) original = {1, 2, RIDEV_REMOVE, nullptr};
+    if (register_devices(&original, 1, sizeof(original))) mouse.select(false);
+}
+
+// Posted WM_INPUT tokens cannot appear in the operating system's buffered
+// queue. Return ownership immediately if an engine uses buffered reads.
+UINT WINAPI on_get_raw_input_buffer(PRAWINPUT data, PUINT size, UINT header) {
+    {
+        std::lock_guard<std::mutex> lock(mouse.mutex);
+        mouse.buffered = true;
+        restore_mouse();
+    }
+    return get_buffer(data, size, header);
+}
+
+BOOL register_mouse(PCRAWINPUTDEVICE devices, UINT count, UINT size) {
+    if (!mouse.enabled || mouse.buffered || !devices || size != sizeof(RAWINPUTDEVICE) || !count)
+        return register_devices(devices, count, size);
+    UINT index = count;
+    for (UINT i = 0; i < count; ++i)
+        if (devices[i].usUsagePage == 1 && devices[i].usUsage == 2) index = i;
+    if (index == count) return register_devices(devices, count, size);
+
+    const RAWINPUTDEVICE request = devices[index];
+    const DWORD kind = request.dwFlags & (RIDEV_EXCLUDE | RIDEV_PAGEONLY);
+    RAWINPUTDEVICE copy[64];
+    const bool sink = (request.dwFlags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK)) != 0;
+    if (count <= 64 && (!sink || request.hwndTarget) && !(request.dwFlags & RIDEV_REMOVE) && kind != RIDEV_EXCLUDE && kind != RIDEV_PAGEONLY &&
+        request.hwndTarget != mouse.window && (!request.hwndTarget || IsWindow(request.hwndTarget))) {
+        std::memcpy(copy, devices, count * size);
+        copy[index].hwndTarget = mouse.window;
+        if (!(request.dwFlags & RIDEV_EXINPUTSINK)) copy[index].dwFlags |= RIDEV_INPUTSINK;
+        if (register_devices(copy, count, size)) {
+            mouse.game = request;
+            mouse.select(true);
+            return TRUE;
+        }
+    }
+    // On failure let Windows try the unmodified request. A failed registration
+    // leaves the previous target and delivery policy in force.
+    const BOOL ok = register_devices(devices, count, size);
+    if (ok && request.hwndTarget != mouse.window) mouse.select(false);
+    return ok;
+}
+
+BOOL WINAPI on_register_raw_input_devices(PCRAWINPUTDEVICE devices, UINT count, UINT size) {
+    std::lock_guard<std::mutex> lock(mouse.mutex);
+    return register_mouse(devices, count, size);
+}
+
+// Called with the routing lock held. Readers may ask for the same packet
+// repeatedly, and may finish packets out of order.
+uintptr_t store_packet(const RAWINPUT& raw, int64_t now) {
+    const uintptr_t token = kTag | ++mouse.seq;
+    const auto& m = raw.data.mouse;
+    if (!(m.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+        mouse.acc_x += m.lLastX;
+        mouse.acc_y += m.lLastY;
+    }
+    mouse.packets[token % kPackets] = {raw, token, now, mouse.acc_x.load(), mouse.acc_y.load()};
+    mouse.last_qpc = now;
+    ++mouse.events;
+    return token;
+}
+
+void forward_mouse(UINT msg, WPARAM wp, LPARAM lp) {
+    RAWINPUT raw{};
+    UINT bytes = sizeof(raw);
+    const int64_t now = qpc_now();
+    if (msg == WM_INPUT) {
+        const UINT read = get_data(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &bytes, sizeof(RAWINPUTHEADER));
+        if (read == UINT(-1) || read < sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) || raw.header.dwSize != read ||
+            raw.header.dwType != RIM_TYPEMOUSE) return;
+    }
+    std::lock_guard<std::mutex> lock(mouse.mutex);
+    if (!mouse.active) return;
+    HWND target = mouse.game.hwndTarget;
+    if (!target) {
+        GUITHREADINFO info{sizeof(info)};
+        if (!GetGUIThreadInfo(0, &info)) return;
+        target = info.hwndFocus ? info.hwndFocus : info.hwndActive;
+    }
+    DWORD pid = 0;
+    if (!target || !GetWindowThreadProcessId(target, &pid) || pid != GetCurrentProcessId()) {
+        if (mouse.game.hwndTarget) restore_mouse();
+        return;
+    }
+    if (msg == WM_INPUT_DEVICE_CHANGE) {
+        PostMessageW(target, msg, wp, lp);
+        return;
+    }
+    DWORD foreground = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+    if (foreground != pid && !(mouse.game.dwFlags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return;
+    wp = foreground == pid ? RIM_INPUT : RIM_INPUTSINK;
+    raw.header.wParam = wp;
+    const uintptr_t token = store_packet(raw, now);
+    if (!PostMessageW(target, WM_INPUT, wp, static_cast<LPARAM>(token))) {
+        mouse.consume_through(mouse.seq, mouse.acc_x.load(), mouse.acc_y.load());
+        restore_mouse();
+    }
+}
+
+LRESULT CALLBACK mouse_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INPUT || msg == WM_INPUT_DEVICE_CHANGE) forward_mouse(msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+DWORD WINAPI mouse_thread(void* ready) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    WNDCLASSW wc{};
+    wc.hInstance = self_module();
+    wc.lpszClassName = L"Reflex2WarpMouse";
+    wc.lpfnWndProc = mouse_proc;
+    if (RegisterClassW(&wc))
+        mouse.window = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance, nullptr);
+    SetEvent(static_cast<HANDLE>(ready));
+    if (mouse.window) {
+        MSG msg{};
+        while (MsgWaitForMultipleObjectsEx(1, &mouse.quit, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) {
+                    SetEvent(mouse.quit);
+                    break;
+                }
+                DispatchMessageW(&msg);
+            }
+        }
+        DestroyWindow(mouse.window);
+    }
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    FreeLibraryAndExitThread(wc.hInstance, 0);
+    return 0;
+}
+
+template<class Fn> bool hook_user32(const char* name, Fn replacement, Fn& original) {
+    const auto target = GetProcAddress(GetModuleHandleW(L"user32.dll"), name);
+    return hooks::hook_function(reinterpret_cast<void*>(target), reinterpret_cast<void*>(replacement),
+                                reinterpret_cast<void**>(&original), name) && original;
+}
+
+void start_mouse() {
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ready) return;
+    mouse.quit = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!mouse.quit) {
+        CloseHandle(ready);
+        return;
+    }
+    // As for the presenter, keep the module loaded until the message pump
+    // exits. Joining a live window thread in DLL_PROCESS_DETACH would deadlock.
+    HMODULE owner = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(mouse_thread), &owner)) {
+        mouse.thread = CreateThread(nullptr, 0, mouse_thread, ready, 0, nullptr);
+        if (mouse.thread) WaitForSingleObject(ready, INFINITE);
+        else FreeLibrary(owner);
+    }
+    CloseHandle(ready);
+    if (!mouse.thread) {
+        CloseHandle(mouse.quit);
+        mouse.quit = nullptr;
+        return;
+    }
+    if (!mouse.window) return;
+    static const bool hooked = hook_user32("GetRawInputData", on_get_raw_input_data, get_data) &&
+                               hook_user32("GetRawInputBuffer", on_get_raw_input_buffer, get_buffer) &&
+                               hook_user32("RegisterRawInputDevices", on_register_raw_input_devices, register_devices);
+    if (!hooked) return;
+    std::lock_guard<std::mutex> lock(mouse.mutex);
+    mouse.enabled = true;
+    RAWINPUTDEVICE devices[64];
+    UINT count = 64;
+    const UINT found = GetRegisteredRawInputDevices(devices, &count, sizeof(RAWINPUTDEVICE));
+    if (found == UINT(-1)) return;
+    for (UINT i = 0; i < found; ++i) {
+        if (devices[i].usUsagePage == 1 && devices[i].usUsage == 2) {
+            register_mouse(devices + i, 1, sizeof(RAWINPUTDEVICE));
+            break;
+        }
+    }
+}
+
+}  // namespace
+
+bool InputClient::in_process_active() const { return mouse.active.load(); }
+
+void InputClient::read(int64_t& x, int64_t& y) const {
+    if (in_process_active()) {
+        x = mouse.acc_x;
+        y = mouse.acc_y;
+    } else {
+        const auto* shared = mouse.helper.load();
+        x = mouse.offset_x.load() + (shared ? shared->acc_x : 0);
+        y = mouse.offset_y.load() + (shared ? shared->acc_y : 0);
+    }
+}
+
+void InputClient::read_consumed(int64_t& x, int64_t& y) const {
+    // Ignore a stale game baseline while reports arrive without any new reads.
+    if (in_process_active() && qpc_ms(mouse.last_qpc.load() - mouse.last_consumed_qpc.load()) <= 150.0) {
+        x = mouse.game_consumed_x;
+        y = mouse.game_consumed_y;
+    } else read(x, y);
+}
+
+int64_t InputClient::events() const {
+    if (in_process_active()) return mouse.events;
+    const auto* shared = mouse.helper.load();
+    return shared ? shared->events : 0;
+}
+
+int64_t InputClient::last_event_qpc() const {
+    if (in_process_active()) return mouse.last_qpc;
+    const auto* shared = mouse.helper.load();
+    return shared ? shared->last_qpc : 0;
+}
+
 bool InputClient::start() {
+    if (!mouse.thread) start_mouse();
+    if (in_process_active()) return true;
+    return start_helper();
+}
+
+bool InputClient::start_helper() {
     if (shared_) return process_ != nullptr;
     wchar_t name[64];
     swprintf(name, 64, kInputMappingFormat, static_cast<unsigned long>(GetCurrentProcessId()));
@@ -151,6 +464,12 @@ bool InputClient::start() {
         shared_->magic = kInputMagic;
     }
     shared_->quit = 0;
+    {
+        std::lock_guard<std::mutex> lock(mouse.mutex);
+        mouse.offset_x -= shared_->acc_x;
+        mouse.offset_y -= shared_->acc_y;
+        mouse.helper = shared_;
+    }
 
     // A helper started by an earlier load of the add-on in this game process may still run: reuse it.
     if (existed && shared_->helper_pid) {
@@ -208,7 +527,25 @@ bool InputClient::start() {
     return true;
 }
 
+void InputClient::suspend() {
+    {
+        std::lock_guard<std::mutex> lock(mouse.mutex);
+        mouse.enabled = false;
+        restore_mouse();
+    }
+    if (mouse.thread) {
+        SetEvent(mouse.quit);
+        WaitForSingleObject(mouse.thread, INFINITE);
+        CloseHandle(mouse.thread);
+        CloseHandle(mouse.quit);
+        mouse.thread = mouse.quit = nullptr;
+        mouse.window = nullptr;
+    }
+}
+
 void InputClient::stop() {
+    suspend();
+    mouse.helper = nullptr;
     if (shared_) shared_->quit = 1;
     if (process_) {
         CloseHandle(process_);
@@ -227,6 +564,8 @@ void InputClient::stop() {
 }
 
 void InputClient::poll() {
+    if (in_process_active()) return;
+    if (!shared_ && std::strcmp(status_.load(), "not started") == 0) start_helper();
     if (!shared_ || !process_) return;
     const int64_t beat = shared_->heartbeat, now = qpc_now();
     if (beat != last_beat_) {
@@ -246,7 +585,7 @@ void InputClient::poll() {
         CloseHandle(process_);
         process_ = nullptr;
     } else if (ok) {
-        if (!alive()) status_ = kRunning;
+        status_ = kRunning;
     } else {
         status_ = "waiting for the helper";
     }

@@ -25,6 +25,7 @@ namespace r2w {
 namespace {
 HMODULE g_module = nullptr;
 bool g_started = false;
+reshade::api::device* g_input_device = nullptr;
 bool g_settings_dirty = false;
 int64_t g_settings_changed_qpc = 0;
 
@@ -54,11 +55,14 @@ void logf(Log level, const char* fmt, ...) {
 
 namespace {
 
-void start() {
-    if (g_started) return;
-    g_started = true;
-    load_settings();
-    hooks::init();
+void start(reshade::api::device* device) {
+    if (!g_started) {
+        g_started = true;
+        load_settings();
+        hooks::init();
+    }
+    if (g_input_device) return;
+    g_input_device = device;
     if (!g_input.start()) logf(Log::warning, "mouse helper: %s", g_input.status());
 }
 
@@ -68,7 +72,7 @@ void start() {
 
 void on_init_swapchain(reshade::api::swapchain* swapchain, bool) {
     if (!swapchain || swapchain->get_device()->get_api() != reshade::api::device_api::d3d12) return;
-    start();
+    start(swapchain->get_device());
     ue4::attach(swapchain->get_device());
     hud::on_init_swapchain(swapchain);
     g_warp.on_init_swapchain(swapchain);
@@ -82,6 +86,10 @@ void on_destroy_swapchain(reshade::api::swapchain* swapchain, bool) {
 }
 
 void on_destroy_device(reshade::api::device* device) {
+    if (device && device == g_input_device) {
+        g_input.suspend();
+        g_input_device = nullptr;
+    }
     ue4::detach(device);
     if (device && device->get_api() == reshade::api::device_api::d3d12) g_warp.on_destroy_device(device);
 }
@@ -99,7 +107,7 @@ void on_present(reshade::api::command_queue* queue, reshade::api::swapchain* swa
     if (!swapchain || swapchain->get_device()->get_api() != reshade::api::device_api::d3d12) return;
     const PresentGuard guard;
     if (!guard.entered) return;
-    start();
+    start(swapchain->get_device());
     g_input.poll();
     static bool trace_down = false;
     const int vk = g_settings.trace_key;
@@ -151,6 +159,7 @@ void draw_third_person_settings(Settings& s) {
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("Keep the character steady during turns and sideways movement.\n"
+                          "With matching motion vectors, the outline follows each generated picture.\n"
                           "Works even with background motion smoothing off. Requires game depth.");
 
     const bool movement = s.follow_game_camera && s.warp_movement;
@@ -179,9 +188,9 @@ void draw_clean_warp(Settings& s) {
         changed(true);
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
-        ImGui::SetTooltip("May reduce dotted edges on small turns. Large turns and parallax keep late updates.\n"
-                          "Auto requires recorded input at the target time. Prefer can also use a predicted view\n"
-                          "and may increase input latency. Off keeps late updates on every frame.");
+        ImGui::SetTooltip("May reduce dotted edges on small turns. Auto requires a recorded target view.\n"
+                          "Prefer can also freeze a predicted view and may increase input latency.\n"
+                          "Off always uses the matrix buffer. Own presentation samples matched mouse turns at submission.");
 }
 
 void draw_route_status(const WarpStatus& st, const Settings& s) {
@@ -237,8 +246,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
         const bool own = s.present_mode && !st.rtss_fallback;
         if (s.present_mode && st.rtss_fallback) {
             ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
-            ImGui::TextWrapped("RTSS detected. Windows composition is unavailable. Using \"In the game's frames\" temporarily. "
-                               "Switch presentation modes to retry.");
+            ImGui::TextWrapped("%s", kRtssWarning);
             ImGui::PopStyleColor();
         } else if (st.fg_on) {
             ImGui::PushStyleColor(ImGuiCol_Text, own ? ImVec4(1.0f, 0.84f, 0.25f, 1.0f) : kGood);
@@ -253,17 +261,21 @@ void draw_overlay(reshade::api::effect_runtime*) {
                                "Latency reduction applies when Frame Generation is off.");
         } else {
             float percent = s.latency_reduction * 100.0f;
-            if (ImGui::SliderFloat("Latency reduction", &percent, 0.0f, 100.0f, percent < 0.5f ? "0%% (smoothest)" : "%.0f%%", 0)) {
+            if (ImGui::SliderFloat("Latency reduction", &percent, 0.0f, 100.0f, "%.0f%%", 0)) {
                 s.latency_reduction = std::clamp(percent / 100.0f, 0.0f, 1.0f);
                 changed(true);
             }
             if (!own)
                 ImGui::TextWrapped("0%% turns each frame towards newer input by one game frame at most (up to 16.7 ms), which keeps "
                                    "stretched edges small. Higher values aim closer to the latest input: lower latency, but fast turns "
-                                   "stretch and mirror the screen's edges and can show near objects twice.");
+                                   "expose the screen's edges and can show near objects twice.");
             else if (st.relative_depth && s.follow_game_camera)
                 ImGui::TextWrapped("At 0%% the view follows estimated background turns when possible. Higher values use more "
                                    "mouse input. Set the field of view and calibrate the mouse for accurate turns.");
+            else if (!st.direct_camera && s.follow_game_camera && s.use_markers && st.camera_match == 2)
+                ImGui::TextWrapped("At 0%% mouse turns are smoothed between game frames to minimize edge stretching. "
+                                   "Higher values shorten the input delay and may stretch edges more. At 100%% the latest "
+                                   "mouse input gives the lowest latency. Largest correction applies at every setting.");
             else
                 ImGui::TextWrapped("0%% fills in camera motion between game frames. Higher values aim closer to the latest input "
                                    "and may stretch edges and the HUD. Direct DLSS limits prediction to reduce sudden jumps.");
@@ -282,19 +294,30 @@ void draw_overlay(reshade::api::effect_runtime*) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("  |  Refresh %.0f Hz", st.refresh_hz);
             }
-            if (st.composed_fps >= 0)
-                ImGui::Text("Windows composition  |  %.0f distinct presents/s, %.0f skipped/s", st.composed_fps, st.skipped_fps);
             if (st.overlay_shown) {
                 const bool few = st.shown_fps < 0.7f * std::min(st.picture_fps, st.presented_fps);
                 ImGui::TextColored(few ? kWarn : kGood, "Distinct pictures used %.0f/s", st.shown_fps);
                 ImGui::SameLine();
                 ImGui::TextColored(st.late_share > 0.05f ? kWarn : kGood, "  late frames %.0f%%", st.late_share * 100.0f);
-                ImGui::SameLine();
-                ImGui::TextDisabled("  (frame delay %.0f ms, the presenter aims %.0f ms back)", st.show_delay_ms, st.aim_delay_ms);
+                if (st.show_delay_ms > 0) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("  Source age %.0f ms", st.show_delay_ms);
+                    ImGui::SetItemTooltip("From the source picture's input reference to its first target time.\n"
+                                          "Mouse correction can use newer input. This does not measure display latency.");
+                }
+            }
+            if (!st.fg_on && !st.direct_camera && !st.relative_depth && st.turns.live_mouse) {
+                const auto& t = st.turns;
+                if (t.extra)
+                    ImGui::Text("Last active mouse sample  |  %d live submissions, %d/%d repeats changed", t.live_mouse, t.changed, t.extra);
+                else
+                    ImGui::Text("Last active mouse sample  |  %d live submissions, no repeats", t.live_mouse);
+                ImGui::SetItemTooltip("Counts a change of at least 0.25 pixels at the centre of a distant image.\n"
+                                      "Holding the mouse still should leave the view unchanged.");
             }
             if (st.overlay_shown && st.gpu_work_ms > 0.0f)
-                ImGui::TextDisabled("  presenter GPU work: starts %.1f ms after it is submitted (90%%: %.1f ms), takes %.2f ms; %d frame%s queued ahead",
-                                    st.gpu_wait_ms, st.gpu_wait_hi_ms, st.gpu_work_ms, st.queued_frames, st.queued_frames == 1 ? "" : "s");
+                ImGui::TextDisabled("  presenter GPU work starts after %.1f ms (90%% under %.1f ms), takes %.2f ms  |  Queue setting %d",
+                                    st.gpu_wait_ms, st.gpu_wait_hi_ms, st.gpu_work_ms, st.queued_frames);
             if (st.late_share > 0.05f && st.overlay_shown)
                 ImGui::TextWrapped("Frequent late submissions. Try lowering the Warp rate or leaving more GPU time free by limiting the game's frame rate.");
         } else if (st.fg_on) {
@@ -338,9 +361,10 @@ void draw_overlay(reshade::api::effect_runtime*) {
                                          st.movement_warped ? "the game's camera (turning and movement)"
                                          : st.pivot > 0.0f  ? "the game's camera (turning around the character)"
                                                             : "the game's camera (turning)",
-                                         "the game's camera, and the mouse past it", "estimated background motion"};
+                                         "the game's camera, and the mouse past it", "estimated background motion",
+                                         "the mouse at submission"};
                 ImGui::SameLine();
-                ImGui::TextDisabled("  (last warp followed %s)", sources[std::clamp(st.turn_source, 0, 4)]);
+                ImGui::TextDisabled("  (last warp followed %s)", sources[std::clamp(st.turn_source, 0, 5)]);
             }
         }
         if (st.direct_camera) {
@@ -377,6 +401,8 @@ void draw_overlay(reshade::api::effect_runtime*) {
                 ImGui::SameLine();
                 if (st.relative_depth) ImGui::Text("  relative character distance %.2f", st.pivot);
                 else ImGui::Text("  third-person pivot %.2f units ahead%s", st.pivot, st.depth_pivot ? " (from scene depth)" : "");
+                if (st.pivot_side != 0 || st.pivot_up != 0)
+                    ImGui::Text("  Off-axis pivot  |  right %+.3f, up %+.3f", st.pivot_side, st.pivot_up);
             }
         }
         if (character_protection(s)) {
@@ -442,8 +468,8 @@ void draw_overlay(reshade::api::effect_runtime*) {
             ImGui::TextDisabled("  Misses: no view %u, size %u, jitter %u, ambiguous %u, expired %u",
                                 ue.no_view, ue.wrong_size, ue.wrong_jitter, ue.ambiguous, ue.expired);
         if (info.ngx_camera_calls.load() > 0) yes_no("DLSS camera matrices:", true, "received");
-        const char* helper_status = g_input.status();
-        yes_no("Mouse helper:", g_input.alive(), helper_status, helper_status);
+        const char* input_status = g_input.status();
+        yes_no("Mouse input:", g_input.alive(), input_status, input_status);
         if (g_input.alive()) {
             ImGui::SameLine();
             ImGui::Text("  Motion events: %lld", static_cast<long long>(g_input.events()));
@@ -496,8 +522,8 @@ void draw_overlay(reshade::api::effect_runtime*) {
         changed(ImGui::Checkbox("Warp with DLSS Frame Generation on", &s.fg_support));
         ImGui::TextDisabled("Off: Frame Warp pauses while frame generation runs.");
         draw_clean_warp(s);
-        changed(ImGui::SliderFloat("Edge blur", &s.edge_blur, 0.0f, 2.0f, s.edge_blur < 0.05f ? "off" : "%.1f", 0));
-        ImGui::TextDisabled("Mirrors and softens the scenery at uncovered edges. Set to zero to disable.");
+        changed(ImGui::SliderFloat("Edge blur", &s.edge_blur, 0.0f, 2.0f, s.edge_blur <= 0.0f ? "off" : "%.2f", 0));
+        ImGui::TextDisabled("Off by default (0). Higher values soften exposed edges along the direction of the turn.");
         changed(ImGui::SliderFloat("First-person near exclusion", &s.near_exclude, 0.0f, 2.0f, s.near_exclude < 0.01f ? "off" : "%.2f units", 0));
         ImGui::TextDisabled("First-person cameras only: what is nearer (hands, weapon) is not warped. Game units, usually metres.");
     }
@@ -509,12 +535,12 @@ void draw_overlay(reshade::api::effect_runtime*) {
         changed(ImGui::Checkbox("Tell the NVIDIA driver the presenter runs outside the game's frames (out-of-band queue)", &s.out_of_band_queue));
         ImGui::TextDisabled("(takes effect when the presenter starts again: switch the presentation off and on)");
         changed(ImGui::Checkbox("NVIDIA low-latency queue for the presenter (driver hint)", &s.present_low_latency_queue));
-        if (ImGui::SliderInt("Frames queued ahead", &s.present_queued_frames, 1, 3, "%d", 0)) {
+        if (ImGui::SliderInt("Frames queued ahead (FG)", &s.present_queued_frames, 1, 3, "%d", 0)) {
             s.present_queued_frames = std::clamp(s.present_queued_frames, 1, 3);
             changed(true);
         }
-        ImGui::TextWrapped("1 has the lowest latency. 2 or 3 lets the presenter work ahead when the GPU is busy. "
-                           "Each step advances the camera target by one submission interval.");
+        ImGui::TextWrapped("Without Frame Generation, the presenter uses 1 and targets the next available refresh. "
+                           "With Frame Generation, each step above 1 allows one extra submission interval of lead.");
     }
 
     if (ImGui::CollapsingHeader("Camera", 0)) {
@@ -589,6 +615,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
         ImGui::SetItemTooltip("With Frame Generation, leave both HUD sources on to detect UI draws before interpolation.");
         changed(ImGui::SliderFloat("HUD colour difference", &s.hud_threshold, 0.005f, 0.2f, "%.3f", 0));
         changed(ImGui::SliderInt("HUD border (pixels)", &s.hud_dilate, 0, 4, "%d", 0));
+        ImGui::SetItemTooltip("Expands estimated HUD masks. Streamline alpha and SDR DLSS-G layers keep their original edges.");
         changed(ImGui::SliderFloat("Largest HUD share of the screen", &s.hud_max_coverage, 0.05f, 1.0f, "%.2f", 0));
         ImGui::EndDisabled();
         changed(ImGui::Checkbox("Keep the first-person weapon in place (depth from DLSS)", &s.weapon_mask));
@@ -656,8 +683,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
             reshade::unregister_event<reshade::addon_event::destroy_swapchain>(on_destroy_swapchain);
             reshade::unregister_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
             reshade::unregister_addon(module);
-            hooks::shutdown();
             g_input.stop();
+            hooks::shutdown();
             break;
         default:
             break;

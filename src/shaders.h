@@ -124,7 +124,8 @@ void main(uint3 id : SV_DispatchThreadID)
 
 // HUD coverage. Keep the binary area test for menus even when the UI is translucent.
 constexpr const char* kCoverage = R2W_CS_RS R"hlsl(
-// 0: regular UI, 1: FG difference, 2/3: tagged colour/alpha or alpha, 4: paired SDR, 5: DLSS-G layer.
+// 0: regular UI, 1: FG difference, 2/3: Streamline RGBA or alpha, 4: paired SDR,
+// 5: DLSS-G layer, 6/7: Streamline RGBA or alpha on a rendered picture, 8: legacy DLSS-G.
 cbuffer Params : register(b0) { uint2 size; float threshold; uint radius; uint mode; uint3 unused; };
 Texture2D<float4> frame : register(t0);
 Texture2D<float4> hudless : register(t1);
@@ -155,13 +156,22 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
     if (gi == 0) g_count = 0;
     GroupMemoryBarrierWithGroupSync();
-    if (all(id.xy < size) && mode == 5)
+    if (all(id.xy < size) && (mode == 2 || mode == 3 || mode == 5 || mode == 6 || mode == 7))
     {
-        // No binary threshold or neighbourhood expansion on native coverage.
-        // Keep the area count separate for the existing menu detector.
-        float4 v = tagged_ui.Load(int3(id.xy, 0));
-        coverage[id.xy] = v;
-        if (v.a > 0.01) InterlockedAdd(g_count, 1);
+        const int3 p = int3(id.xy, 0);
+        const float4 v = tagged_ui.Load(p);
+        float a = saturate(mode == 3 || mode == 7 ? v.r : v.a);
+        // Native coverage already includes antialiasing. The menu counter
+        // is binary, but neither dilation nor its threshold belongs in alpha.
+        if (mode == 5) coverage[id.xy] = v;
+        else if (mode < 4) coverage[id.xy] = a;
+        else {
+            // Matched before/after pair, possibly in a different colour
+            // space than the UI tag. Keep the residual in the frame encoding.
+            float3 ink = frame.Load(p).rgb - (1 - a) * hudless.Load(p).rgb;
+            ui[id.xy] = a > 0 ? float4(ink, a) : 0;
+        }
+        if (a > 0.01) InterlockedAdd(g_count, 1);
     }
     else if (all(id.xy < size))
     {
@@ -173,9 +183,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             [loop] for (int x = -r; x <= r; ++x)
             {
                 const int2 p = clamp(int2(id.xy) + int2(x, y), int2(0, 0), hi);
-                [branch] if (mode == 2 || mode == 3) {
-                    const float4 sample_ui = tagged_ui.Load(int3(p, 0));
-                    if ((mode == 3 ? sample_ui.r : sample_ui.a) > 0.01) a = 1;
+                [branch] if (mode == 8) {
+                    if (tagged_ui.Load(int3(p, 0)).a > 0.01) a = 1;
                 } else {
                     const float3 c = frame.Load(int3(p, 0)).rgb;
                     const float3 h = hudless.Load(int3(p, 0)).rgb;
@@ -243,11 +252,14 @@ cbuffer Params : register(b0) {
     float pivot; float lin_a; float lin_b; uint radius;
     uint2 mv_size; float2 mv_scale;
     row_major float4x4 to_previous;
-    uint depth_pivot;
+    uint depth_pivot; uint phases; uint phase_bit; uint compare_scene;
 };
 Texture2D<float> depth : register(t0);
 Texture2D<float2> motion : register(t1);
+Texture2D<float4> picture : register(t2);
+Texture2D<float4> scene : register(t3);
 RWTexture2D<float> mask : register(u0);
+RWTexture2D<uint> silhouettes : register(u1);
 float distance_at(int2 p)
 {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
@@ -283,7 +295,19 @@ bool foreground(int2 p, float z)
             float speed = length(expected);
             float residual = length(actual - expected);
             float noise = max(2.5, size.y * 0.0025);
-            if (speed > noise && residual < max(noise * 0.6, speed * 0.12)) silhouette = false;
+            if (speed > noise && residual < max(noise * 0.6, speed * 0.12)) {
+                // Orbiting a stationary player also gives it the motion of
+                // a static point. Keep a raised silhouette near the pivot
+                // when the distant scene moves much faster. A weapon on
+                // the camera side of the pivot can move the other way
+                // just as fast. A pan past a post has neither cue.
+                float4 sky = prev - to_previous[2] * (lin_b / z);
+                float2 far_motion = (sky.xy / max(sky.w, 1e-5) * float2(0.5,-0.5) + 0.5 - uv) * size;
+                float far_speed = length(far_motion);
+                bool slow = far_speed > 1.5 * speed;
+                bool opposite = z < pivot && dot(expected, far_motion) < -0.75 * speed * far_speed;
+                silhouette = silhouette && z >= 0.40 * pivot && sky.w > 1e-5 && far_speed > noise * 2 && (slow || opposite);
+            }
             else if (!silhouette && residual > max(noise, speed * 0.24)) {
                 // A zero-filled vector texture must not turn the entire floor into a stationary foreground.
                 float2 offset = float2(3 * dx, 0) / size;
@@ -296,33 +320,258 @@ bool foreground(int2 p, float z)
     }
     return silhouette;
 }
+float subject_fade(uint2 p)
+{
+    float2 uv = (float2(p) + 0.5) / size;
+    return smoothstep(0.18, 0.20, min(uv.x, 1 - uv.x)) * smoothstep(0.12, 0.14, uv.y);
+}
 uint classify(int2 p)
 {
-    float2 offset = (float2(p) + 0.5 - float2(size) * 0.5) / size.y;
+    float2 uv = (float2(p) + 0.5) / size;
+    // Bound the silhouette seeds before dilation and FG projection. Keep
+    // the height-based limit too, so ultrawide views do not admit distant objects.
     float z = distance_at(p);
     bool keep = false;
-    [branch] if (abs(offset.x) <= 0.67 && offset.y >= -0.42 && z >= pivot * 0.25 && z <= pivot * 1.40 && z < far_o * 0.99)
+    [branch] if (abs(uv.x - 0.5) <= min(0.32, 0.67 * size.y / size.x) && uv.y >= 0.12 &&
+                 z >= pivot * 0.40 && z <= pivot * 1.45 && z < far_o * 0.99)
         keep = foreground(p, z);
     return keep ? 1 : 0;
 }
 // Cover fine edges lost when upscaling depth. Include adjacent tiles so no seams appear at group boundaries.
-groupshared uint tile[20][20];
+static const int border = 3;
+static const uint tile_size = 16 + 2 * border;
+groupshared uint tile[tile_size][tile_size];
 [RootSignature(RS)]
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {
-    for (uint i = gi; i < 400; i += 256) {
-        int2 k = int2(i % 20, i / 20);
-        int2 p = clamp(int2(group.xy * 16) + k - 2, int2(0, 0), int2(size) - 1);
+    for (uint i = gi; i < tile_size * tile_size; i += 256) {
+        int2 k = int2(i % tile_size, i / tile_size);
+        int2 p = clamp(int2(group.xy * 16) + k - border, int2(0, 0), int2(size) - 1);
         tile[k.y][k.x] = classify(p);
     }
     GroupMemoryBarrierWithGroupSync();
     if (any(id.xy >= size)) return;
+    // The game vectors describe the rendered endpoint -> previous render.
+    // Project only actual foreground samples, never their dilated neighbours
+    // (whose vectors often belong to the moving scenery). Overlapping
+    // projections must preserve every phase, including very thin weapons.
+    [branch] if (phases && tile[tid.y + border][tid.x + border]) {
+        float2 delta = velocity((float2(id.xy) + 0.5) / size) * size;
+        bool valid = all(abs(delta) <= size.y * 0.25);
+        if (!all(abs(delta) <= size.y * 0.08)) delta = 0;
+        // Only this pixel writes the displacement. Splats from its
+        // neighbours only set bits 0..7, irrespective of draw order.
+        uint2 packed = uint2(int2(round(clamp(delta, -1023, 1023))) + 1024);
+        uint here = valid ? ((packed.x << 10) | (packed.y << 21)) : 256u;
+        [loop] for (uint i = 1; i < phases; ++i) {
+            int2 q = int2(id.xy) + int2(round(delta * (float(phases - i) / phases)));
+            if (all(q == int2(id.xy))) here |= 1u << (i - 1);
+            else if (all(uint2(q) < size)) InterlockedOr(silhouettes[q], 1u << (i - 1));
+        }
+        InterlockedOr(silhouettes[id.xy], here | (1u << (phases - 1)));
+    }
     uint keep = 0;
-    for (uint y = 2 - radius; y <= 2 + radius; ++y)
-        for (uint x = 2 - radius; x <= 2 + radius; ++x)
+    for (uint y = border - radius; y <= border + radius; ++y)
+        for (uint x = border - radius; x <= border + radius; ++x)
             keep |= tile[tid.y + y][tid.x + x];
-    mask[id.xy] = keep ? 1.0 : 0.0;
+    mask[id.xy] = keep ? subject_fade(id.xy) : 0.0;
+}
+
+// The generated colour can disagree with both the motion vector and
+// the endpoint (notably on hair, sleeves and a weapon during an orbit).
+// Look for a local match on BOTH sides of the rendered silhouette. A
+// similar colour alone must not turn a strip of scenery into a player.
+groupshared uint edge_votes, best_match, refined_match, nearest_motion;
+groupshared float3 samples[16];
+float portion()
+{
+    return (phases - 1 - firstbitlow(phase_bit)) / float(phases);
+}
+int2 predicted(uint word)
+{
+    return -int2(round((int2((word >> 10) & 2047, word >> 21) - 1024) * portion()));
+}
+float colour_error(float3 a, float3 b)
+{
+    float3 diff = abs(a - b) / max(1, max(abs(a), abs(b)));
+    return max(diff.r, max(diff.g, diff.b));
+}
+int2 probe(uint n) { return int2(n & 3, n >> 2) * 4 + 2; }
+int2 shift_at(uint n, int step_size)
+{
+    return (int2(n & 31, n >> 5) - int2(16, 8)) * step_size;
+}
+uint match_score(int2 base, int2 delta, uint endpoint, uint stride)
+{
+    float votes = 0;
+    [unroll] for (uint j = 0; j < 16; j += stride) {
+        uint i = j + ((j >> 2) & (stride - 1));
+        int2 q = clamp(base + probe(i) + delta, int2(0,0), int2(size)-1);
+        float err = colour_error(samples[i], scene.Load(int3(q,0)).rgb);
+        if (silhouettes[q] & endpoint) votes += max(-0.45, 1 - 10 * err);
+    }
+    return uint(max(0, votes) * 256 * stride);
+}
+float patch_error(int2 p, int2 offset)
+{
+    int2 hi = int2(size) - 1;
+    float total = 0;
+    [unroll] for (int i = 0; i < 4; ++i) {
+        int s = (i & 1) ? 2 : -2;
+        int2 q = p + (i < 2 ? int2(s, 0) : int2(0, s));
+        float3 a = picture.Load(int3(clamp(q, int2(0,0), hi), 0)).rgb;
+        float3 b = scene.Load(int3(clamp(q + offset, int2(0,0), hi), 0)).rgb;
+        total += min(0.13, colour_error(a,b));
+    }
+    return total * 0.25;
+}
+bool align_character(int2 p, uint bits, uint endpoint, int2 delta, uint score)
+{
+    bool projected = (bits & phase_bit) != 0;
+    bool rendered = (bits & endpoint) != 0;
+    float3 c = picture.Load(int3(p, 0)).rgb;
+    float same = colour_error(c, scene.Load(int3(p, 0)).rgb);
+    int2 q = clamp(p + delta, int2(0,0), int2(size)-1);
+    bool found = (silhouettes[q] & endpoint) != 0;
+    float err = colour_error(c, scene.Load(int3(q, 0)).rgb);
+    bool keep = projected && found && (err <= 0.065 || (score >= 1670 && err < 0.20));
+    [branch] if (found && !keep && score >= 430 && err < 0.095)
+        keep = (score >= 2000 && err < 0.045) || patch_error(p,delta) < (projected ? 0.075 : 0.041);
+    // A thin edge can fall between the four-pixel probes. Complete
+    // only exact, high-contrast matches either side of the estimate.
+    [branch] if (!keep && !found && err > 0.12) {
+        [unroll] for (int i = 0; i < 4; ++i) {
+            int2 v = i < 2 ? int2(1,0) : int2(0,1);
+            int2 a = clamp(q + (i & 1 ? 3 : -3) * v, int2(0,0), int2(size)-1);
+            keep = keep || ((silhouettes[a] & endpoint) && colour_error(c, scene.Load(int3(a,0)).rgb) < 0.022);
+        }
+    }
+    if (rendered && same < 0.012) keep = true;
+    return keep;
+}
+
+// One word per pixel for a whole FG group. Clear it before projection,
+// then select a silhouette for each generated picture without retaining
+// any of the game's textures after the first present.
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void phase(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+    if (!phase_bit) {
+        if (all(id.xy < size)) silhouettes[id.xy] = 0;
+        return;
+    }
+    uint endpoint = 1u << (phases - 1);
+    int step_size = clamp(int(size.y * 0.00285 * portion() + 0.5), 1, 8);
+    int2 reach = int2(16,8) * step_size;
+    int2 base = int2(group.xy * 16);
+    // Sparsely test the neighbourhood once per tile. Only tiles near
+    // a silhouette need a full-resolution colour comparison.
+    if (gi == 0) edge_votes = best_match = refined_match = nearest_motion = 0;
+    GroupMemoryBarrierWithGroupSync();
+    [branch] if (compare_scene) {
+        int2 q = base - reach + int2((tid.xy * uint2(15 + 2 * reach) + 7u) / 15u);
+        uint word = silhouettes[clamp(q, int2(0, 0), int2(size) - 1)];
+        InterlockedOr(edge_votes, ((word & endpoint) ? 1 : 2) | ((word & phase_bit) ? 0 : 2) | (word & 256u));
+        if (word >> 10) {
+            int2 d = q - predicted(word) - base - 8;
+            uint distance = min(1023u, uint(abs(d.x) + abs(d.y)));
+            InterlockedMax(nearest_motion, ((1023u - distance) << 22) | (word >> 10));
+        }
+        if (gi < 16) samples[gi] = picture.Load(int3(min(base + probe(gi), int2(size)-1),0)).rgb;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    int2 prior = predicted(nearest_motion << 10);
+    if (!nearest_motion) prior = 0;
+    bool compare_edge = edge_votes == 3 && nearest_motion != 0;
+    [branch] if (compare_edge) {
+        uint winner = 0;
+        [unroll] for (uint n = gi; n < 512; n += 256) {
+            int2 d = n == 0 ? prior : shift_at(n, step_size);
+            uint score = match_score(base, d, endpoint, 2);
+            winner = max(winner, ((score + (n == 0 ? 128u : 0u)) << 18) | ((511u - uint(abs(d.x)+abs(d.y))) << 9) | n);
+        }
+        InterlockedMax(best_match, winner);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint coarse = best_match;
+    int2 delta = (coarse & 511) ? shift_at(coarse & 511, step_size) : prior;
+    [branch] if (compare_edge && gi < 121) {
+        int2 d = delta + int2(gi % 11, gi / 11) - 5;
+        uint score = match_score(base, d, endpoint, 1);
+        InterlockedMax(refined_match, (score << 18) | ((1023u - uint(abs(d.x)+abs(d.y))) << 8) | gi);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (refined_match) {
+        uint fine = refined_match & 255;
+        delta += int2(fine % 11, fine / 11) - 5;
+    }
+    for (uint i = gi; i < tile_size * tile_size; i += 256) {
+        int2 k = int2(i % tile_size, i / tile_size);
+        int2 p = clamp(int2(group.xy * 16) + k - border, int2(0, 0), int2(size) - 1);
+        uint b = silhouettes[p];
+        bool keep = (b & phase_bit) != 0;
+        [branch] if (compare_edge) {
+            keep = align_character(p, b, endpoint, delta, refined_match >> 18);
+            [branch] if (!keep && (b & phase_bit)) {
+                int2 q = clamp(p + prior, int2(0,0), int2(size)-1);
+                float err = colour_error(picture.Load(int3(p,0)).rgb, scene.Load(int3(q,0)).rgb);
+                keep = (silhouettes[q] & endpoint) && (err < 0.046 || (err < 0.09 && patch_error(p,prior) < 0.075));
+            }
+        }
+        else if (!keep && compare_scene && (b & endpoint)) {
+            float3 a = picture.Load(int3(p, 0)).rgb;
+            float3 c = scene.Load(int3(p, 0)).rgb;
+            keep = all(abs(a - c) < 0.035 * max(1, abs(c)));
+        }
+        tile[k.y][k.x] = keep;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (any(id.xy >= size)) return;
+    uint keep = 0;
+    for (uint y = border - radius; y <= border + radius; ++y)
+        for (uint x = border - radius; x <= border + radius; ++x)
+            keep |= tile[tid.y + y][tid.x + x];
+    mask[id.xy] = keep ? subject_fade(id.xy) : 0.0;
+}
+)hlsl";
+
+// A generated picture can carry the UI of either render. Count evidence
+// at old-only and new-only glyphs, skipping static text and transparent
+// panels. Never copy the previous picture's RGB to the current output.
+constexpr const char* kMatchHud = R2W_CS_RS R"hlsl(
+cbuffer Params : register(b0) { uint2 size; };
+Texture2D<float> current_alpha : register(t0);
+Texture2D<float4> old_layer : register(t1);
+Texture2D<float4> picture : register(t2);
+RWByteAddressBuffer counts : register(u0);
+groupshared uint trials, matches, arrivals;
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+    if (gi == 0) trials = matches = arrivals = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (all(id.xy < size)) {
+        int3 p = int3(id.xy, 0);
+        float a = current_alpha.Load(p);
+        float4 layer = old_layer.Load(p);
+        float old = layer.a;
+        if (a >= 0.9 && old <= 0.1) InterlockedAdd(arrivals, 1);
+        [branch] if (old >= 0.9 && a <= 0.1) {
+            float3 ref = layer.rgb / old;
+            float3 diff = abs(picture.Load(p).rgb - ref);
+            InterlockedAdd(trials, 1);
+            if (all(diff <= (0.035 + 0.5 * (1 - old)) * max(1, abs(ref)))) InterlockedAdd(matches, 1);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0) {
+        if (trials) counts.InterlockedAdd(8, trials);
+        if (matches) counts.InterlockedAdd(12, matches);
+        if (arrivals) counts.InterlockedAdd(16, arrivals);
+    }
 }
 )hlsl";
 
@@ -339,7 +588,7 @@ Texture2D<float4> warped : register(t0);
 Texture2D<float4> ui : register(t1);
 Texture2D<float4> mask : register(t2);
 Buffer<uint> mask_count : register(t3);
-Texture2D<float> previous_mask : register(t4);
+Texture2D<float4> previous_mask : register(t4); // R8 difference or a rendered Streamline layer
 struct V { float4 pos : SV_Position; };
 [RootSignature(RS)]
 V vs_main(uint id : SV_VertexID)
@@ -359,63 +608,124 @@ float3 srgb_to_linear(float3 c)
 {
     return c <= 0.04045 ? c / 12.92 : pow((abs(c) + 0.055) / 1.055, 2.4);
 }
-// Reflect uncovered pixels across the original picture's border, then map them back into the
-// warped image. Filtering only the reflected area avoids dragging stale border pixels inward.
 bool scene_pixel(int3 p)
 {
     // In the paired path the warped texture is still entirely HUD-less.
     return ((mask_flags & 4) || ui.Load(p).a <= 0.001) && mask.Load(p).r < 0.5;
 }
-float3 edge_smear(int2 p, float3 here)
+void edge_smear(int2 p, inout float3 here)
 {
-    float3 result = here;
+    [branch] if (strength <= 0) return;
     const float2 at = float2(p) + 0.5;
     const float2 ndc = at / size * float2(2, -2) + float2(-1, 1);
     const float4 from = mul(float4(ndc, 0.99999, 1.0), to_drawn);
-    [branch] if (strength > 0.01 && from.w > 1e-6 && any(abs(from.xy) > from.w))
-    {
-        // A one-pixel inset keeps rounded taps on the valid side of both edges at a corner.
-        const float2 limit = (1.0 - 2.0 / size) * from.w;
-        // Only reuse a thin strip of scenery. A wide reflection can copy the
-        // player into the exposed edge. Also keep the blur inside that strip.
-        const float2 border = clamp(from.xy, -limit, limit);
-        const float2 reach = max(8.0 / size, 0.035) * from.w;
-        const float2 reflected = border + clamp(border - from.xy, -reach, reach);
-        const float4 back = mul(float4(reflected, from.zw), from_drawn);
-        const float2 centre = clamp((back.xy / max(back.w, 1e-6) * float2(0.5, -0.5) + 0.5) * size, 0.5, size - 0.5);
-        const float2 delta = centre - at;
-        const float spanLimit = clamp(min(size.x, size.y) * 0.008, 1.0, 32.0);
-        const float2 span = delta * min(0.2 * strength, spanLimit / max(length(delta), 1.0));
-        float3 sum = 0.0;
-        float weight = 0.0;
-        [unroll] for (int i = 0; i < 8; ++i)
-        {
-            const float2 q = centre + span * ((i + 0.5) * 0.25 - 1.0);
-            const int3 k = int3(clamp(q, 0.0, size - 1.0), 0);
-            const float w = all(q >= 0.0) && all(q < size) && scene_pixel(k) ? 1.0 : 0.0;
-            sum += warped.Load(k).rgb * w;
-            weight += w;
+    if (from.w <= 1e-6) return;
+    const float2 source = from.xy / from.w;
+    const float2 motion = (source - ndc) * size * float2(0.5, -0.5);
+    const float shift = length(motion);
+    const float2 excess = (abs(source) - 1) * size * 0.5;
+    const float soft = max(3.0, shift * 0.2);
+    const float amount = smoothstep(-soft, soft, max(excess.x, excess.y)) * saturate(strength);
+    [branch] if (shift < 0.5 || amount <= 0 || !scene_pixel(int3(p, 0))) return;
+
+    // Filter around each output pixel along its own motion. Reject off-screen
+    // taps rather than piling samples onto a single row or column.
+    const float2 inward = -motion / shift * min(shift * (0.5 + strength), 240.0);
+    const float jitter = frac(52.9829189 * frac(dot(at, float2(0.06711056, 0.00583715))));
+    float3 sum = 0;
+    float weight = 0;
+    [loop] for (int i = 0; i < 16; ++i) {
+        const float2 q = at + inward * ((i + jitter) * (1.5 / 16.0) - 0.5);
+        if (all(q >= 0) && all(q < size) && scene_pixel(int3(q, 0))) {
+            sum += warped.Load(int3(q, 0)).rgb;
+            weight += 1;
         }
-        // A short reflection can land entirely on the HUD. Look a little further inward.
-        [branch] if (weight == 0.0)
-        {
-            const int3 k = int3(clamp(centre + 2.0 * delta / max(length(delta), 1.0), 0.0, size - 1.0), 0);
-            weight = scene_pixel(k) ? 1.0 : 0.0;
-            sum = warped.Load(k).rgb;
-        }
-        if (back.w > 1e-6 && weight > 0.0 && scene_pixel(int3(p, 0)))
-            result = sum / weight;
     }
-    return result;
+    if (weight > 0) here = lerp(here, sum / max(weight, 1.0), amount);
 }
 // Check the mask on the GPU before applying it, even to the first picture of a group.
 // A mismatch must never replace an interpolated scene with a rendered one.
 struct Composed { float4 color : SV_Target0; float4 ui : SV_Target1; };
+// Narrow antialiased strokes may have no colour history. Across a contrast
+// edge only accept a side if the other would require out-of-gamut ink.
+float3 stroke_background(int3 p, float3 fallback, float3 shown, float opacity)
+{
+    float3 result = fallback;
+    [unroll] for (int axis = 0; axis < 2; ++axis) {
+        int3 step = axis ? int3(0, 1, 0) : int3(1, 0, 0);
+        int3 lo = p, hi = p;
+        bool left = true, right = true;
+        [loop] for (int i = 0; i < 6; ++i) {
+            if (left) lo -= step;
+            if (right) hi += step;
+            left = mask.Load(lo).r > 0;
+            right = mask.Load(hi).r > 0;
+            if (!left && !right) break;
+        }
+        if (!left && !right && all(lo.xy >= 0) && all(hi.xy < size)) {
+            float3 a = warped.Load(lo).rgb, b = warped.Load(hi).rgb;
+            if (all(abs(a - b) < 0.012)) {
+                result = (a + b) * 0.5;
+                break;
+            }
+            float3 ink_a = shown - (1 - opacity) * a;
+            float3 ink_b = shown - (1 - opacity) * b;
+            bool fits_a = all(ink_a >= -0.008) && all(ink_a <= opacity + 0.008);
+            bool fits_b = all(ink_b >= -0.008) && all(ink_b <= opacity + 0.008);
+            if (fits_a != fits_b) {
+                result = fits_a ? a : b;
+                break;
+            }
+        }
+    }
+    return result;
+}
 [RootSignature(RS)]
 Composed ps_compose(V i)
 {
     const int3 p = int3(i.pos.xy, 0);
     const float4 m = warped.Load(p);
+    [branch] if (mask_flags & 16) {
+        // Choose one complete layer. Deciding independently per pixel
+        // splits outlines and freezes the background at the other position.
+        bool prior = false;
+        [branch] if (mask_flags & 1) {
+            uint tests = mask_count[2];
+            prior = tests >= 12 && mask_count[3] * 4 >= tests * 3 && mask_count[4] >= 8;
+        }
+        float a = mask.Load(p).r;
+        float4 old = 0;
+        [branch] if (mask_flags & 1) {
+            old = previous_mask.Load(p);
+            if (prior) a = old.a;
+        }
+        Composed o;
+        o.color = float4(m.rgb, 1);
+        o.ui = 0;
+        if (a == 0) return o;
+        float3 under = ui.Load(p).rgb;
+        // A generated frame can have a different background from the
+        // HUD-less render. Bound the latter to colours that could have
+        // produced this pixel. Floating-point scRGB can exceed [0,1].
+        float t = 1 - a;
+        [branch] if (!(mask_flags & 32) && t > 0.02) {
+            [branch] if ((mask_flags & 64) && !prior && abs(a - old.a) >= 0.002)
+                under = stroke_background(p, under, m.rgb, a);
+            under = clamp(under, (m.rgb - a) / t, m.rgb / t);
+            // A stable translucent HUD over a moving scene. Only use
+            // calibrated ink if all three channels yield a plausible
+            // current background. The current picture still determines
+            // the final colour, including any change in the HUD itself.
+            if (abs(a - old.a) < 0.002 && old.a > 0 && t > 0.08) {
+                float3 recovered = (m.rgb - old.rgb) / t;
+                if (all(recovered >= -0.008 && recovered <= 1.008))
+                    under = saturate(recovered);
+            }
+        }
+        o.color.rgb = under;
+        o.ui = float4(m.rgb - t * under, a);
+        return o;
+    }
     [branch] if (mask_flags & 4) {
         const float4 layer = mask.Load(p);
         const float a = layer.a;
@@ -452,7 +762,7 @@ Composed ps_compose(V i)
     [branch] if (mask_count[mask_slot] <= max_hud_pixels)
         a = mask.Load(p).r;
     else if ((mask_flags & 1) && mask_count[mask_slot ^ 1] <= max_hud_pixels)
-        a = previous_mask.Load(p);
+        a = previous_mask.Load(p).r;
     else if (mask_flags & 2) {
         // Both candidates failed. Keep this picture stationary for every repeat.
         // Neither the mismatched scene nor the previous frame should be visible.
@@ -471,10 +781,10 @@ float4 ps_main(V i) : SV_Target
 {
     const int3 p = int3(i.pos.xy, 0);
     float4 c = warped.Load(p);
-    c.rgb = edge_smear(p.xy, c.rgb);
+    edge_smear(p.xy, c.rgb);
     if (mask_flags & 4) {
         float4 layer = ui.Load(p);
-        c.rgb = saturate(layer.rgb + (1 - layer.a) * c.rgb);
+        c.rgb = layer.rgb + (1 - layer.a) * c.rgb;
     }
     const float peak = max(1.0, max(c.r, max(c.g, c.b)));
     if (debug_view == 1) c.rgb = lerp(c.rgb, float3(1, 0, 1) * peak, 0.6 * ui.Load(p).a);

@@ -208,6 +208,105 @@ bool fit_pivot(const float a[3], const float b[3], const double dF[3], double n2
     return true;
 }
 
+// Like the third-person camera in reflex2-framewarp-reshade v0.5.0
+// (chasmlol, MIT), keep the offset in the camera's own basis. Streamline
+// has no native pivot, so only accept a common centre supported by several
+// adjacent turns. Never use a presumed screen location of the character.
+Pivot fit_offset(const FrameCam& current, const FrameCam& previous) {
+    if (current.ngx || !current.has_index || current.reset || !current.position_ok || !current.orientation_ok ||
+        !previous.has_index || current.index - previous.index > 2) return {};
+    // Each interval supplies three equations:
+    //   (basis[i] - basis[i-1]) * pivot = eye[i-1] - eye[i].
+    const FrameCam* recent[kFrames]{};
+    for (const auto& f : g_frames) {
+        const uint32_t age = current.index - f.index;
+        if (f.valid && f.has_index && age < kFrames) recent[age] = &f;
+    }
+    double normal[3][4]{}, travel = 0;
+    int turns = 0;
+    Pivot retained{};
+    const FrameCam* b = &current;
+    bool skipped = false;
+    for (int j = 1; j < kFrames; ++j) {
+        // One missing token is tolerable if the measured interval is short.
+        // Never skip a present but invalid pose or a shot boundary.
+        if (!recent[j] && !skipped && j + 1 < kFrames) {
+            ++j;
+            skipped = true;
+        }
+        const FrameCam* a = recent[j];
+        if (!a || a->ngx || !a->position_ok || !a->orientation_ok || b->reset ||
+            a->qpc >= b->qpc || b->qpc - a->qpc > sample_gap_limit(a->index + 1 == b->index) ||
+            a->up_axis != b->up_axis || a->up[a->up_axis] * b->up[b->up_axis] <= 0 ||
+            std::fabs(a->vfov - b->vfov) > 0.08f || std::fabs(b->right[b->up_axis]) > 0.035f ||
+            std::fabs(a->right[a->up_axis]) > 0.035f) break;
+        double rows[3][4], rotation = 0, step = 0;
+        for (int k = 0; k < 3; ++k) {
+            double* r = rows[k];
+            r[0] = double(b->right[k]) - a->right[k];
+            r[1] = double(b->up[k]) - a->up[k];
+            r[2] = double(b->fwd[k]) - a->fwd[k];
+            r[3] = double(a->pos[k]) - b->pos[k];
+            rotation += r[2] * r[2];
+            step += r[3] * r[3];
+        }
+        if (!(rotation < 0.12 && std::isfinite(step))) break;
+        // Once the offset is known, a slow pan should not drop it just
+        // because the new interval cannot determine all three components.
+        if (b == &current && a->pivot.distance > 0) {
+            double residual2 = 0;
+            for (const auto& row : rows) {
+                const double d = row[0] * a->pivot.side + row[1] * a->pivot.up + row[2] * a->pivot.distance - row[3];
+                residual2 += d * d;
+            }
+            const double noise = 0.0005 * a->pivot.distance;
+            if (residual2 <= noise * noise + 0.0036 * step) {
+                if (!a->pivot.partial) return a->pivot;
+                // A second turn axis may now reveal the missing component.
+                // Keep the partial estimate until a full fit is supported.
+                retained = a->pivot;
+            }
+        }
+        if (rotation < 1e-5) {
+            if (step > 1e-6) break;
+        } else {
+            ++turns;
+            travel += step;
+            for (const auto& r : rows)
+                for (int u = 0; u < 3; ++u)
+                    for (int v = 0; v < 4; ++v) normal[u][v] += r[u] * r[v];
+        }
+        b = a;
+    }
+    if (turns < 5 || normal[2][2] < 0.0003 || travel < 1e-6) return retained;
+    // Eliminate distance first. With yaw alone, height and distance
+    // cannot be distinguished. Fit just the observable shoulder offset.
+    const auto residual = [&](int i, int j) {
+        return normal[i][j] - normal[i][2] * normal[2][j] / normal[2][2];
+    };
+    const double xx = residual(0, 0), yy = residual(1, 1), xy = residual(0, 1);
+    const double x = residual(0, 3), y = residual(1, 3), det = xx * yy - xy * xy;
+    const double floor = 0.01 * normal[2][2];
+    double side = 0, up = 0;
+    const bool full = det > floor * (xx + yy);
+    if (full) {
+        side = (x * yy - y * xy) / det;
+        up = (y * xx - x * xy) / det;
+    } else if (retained.distance > 0) return retained;
+    else if (xx > floor && yy < floor) side = x / xx;
+    else if (yy > floor && xx < floor) up = y / yy;
+    else return {};
+    const double distance = (normal[2][3] - side * normal[2][0] - up * normal[2][1]) / normal[2][2];
+    const double offset = std::hypot(side, up);
+    const double error = travel - side * normal[0][3] - up * normal[1][3] - distance * normal[2][3];
+    // Allow up to 8% RMS sway, but require the offset to explain at least
+    // half the squared error left by a scalar radius.
+    const double centred = travel - normal[2][3] * normal[2][3] / normal[2][2];
+    if (!(distance >= 0.3 && distance < 1e5 && offset > 0.012 * distance && offset < 0.5 * distance &&
+          error <= 0.0064 * travel && error < 0.5 * centred)) return retained;
+    return {float(side), float(up), float(distance), !full};
+}
+
 void step(const FrameCam& a, const FrameCam& b, int64_t dx, int64_t dy, bool aligned) {
     double dF[3], n2 = 0.0;
     for (int i = 0; i < 3; ++i) {
@@ -276,7 +375,7 @@ void on_constants(const FrameCam& c) {
     // marker when the game sends them, else now.
     int64_t x = 0, y = 0, marker_qpc = 0;
     const bool marker = c.has_index && g_settings.use_markers && hooks::frame_ref(c.index, x, y, marker_qpc);
-    if (!marker) g_input.read(x, y);
+    if (!marker) g_input.read_consumed(x, y);
     std::lock_guard<std::mutex> lock(g_mutex);
     // Don't extrapolate the previous shot through a direct camera's cut or projection change.
     // Filtering the new sample out of motion_at would still leave the old velocity available.
@@ -304,6 +403,7 @@ void on_constants(const FrameCam& c) {
         g_next = (g_next + 1) % kFrames;
     }
     g_frames[slot] = c;
+    g_frames[slot].pivot = {};
     if (!c.tag_batch) g_frames[slot].tag_batch = prior_batch;
     if (c.ngx)
         g_frames[slot].shot = g_prev.valid && c.qpc - g_prev.qpc <= qpc_freq() / 10 ? g_prev.shot : c.qpc;
@@ -315,8 +415,19 @@ void on_constants(const FrameCam& c) {
 
     if (!c.orientation_ok) return;
     const bool same_frame = g_prev.valid && (c.has_index && g_prev.has_index ? c.index == g_prev.index : qpc_ms(c.qpc - g_prev.qpc) < 1.0);
-    if (same_frame) return;
+    if (same_frame) {
+        // Secondary views can reuse a token. Never transfer a fitted arm
+        // to a different view, even if the frame index happens to match.
+        bool same = !c.reset && !c.ngx && c.position_ok && c.up_axis == g_prev.up_axis &&
+                    std::fabs(c.vfov - g_prev.vfov) < 0.001f;
+        for (int i = 0; same && i < 3; ++i)
+            same = std::fabs(c.pos[i] - g_prev.pos[i]) <= 0.001f &&
+                   std::fabs(c.fwd[i] - g_prev.fwd[i]) < 0.0002f && std::fabs(c.right[i] - g_prev.right[i]) < 0.0002f;
+        g_frames[slot].pivot = same ? g_prev.pivot : Pivot{};
+        return;
+    }
     if (g_prev.valid) step(g_prev, c, x - g_prev_x, y - g_prev_y, marker == g_prev_marker);
+    g_frames[slot].pivot = g_prev.valid ? fit_offset(g_frames[slot], g_prev) : Pivot{};
     g_prev = g_frames[slot];
     g_prev.valid = true;
     g_prev_x = x;
@@ -451,6 +562,7 @@ struct Sample {
     uint32_t index;
     bool has_index;
     float fwd[3];
+    float right[3], up[3];
     float pitch;
     bool pos_ok;
     float pos[3];
@@ -486,7 +598,11 @@ Rel relative(const Pose& base, const Sample& s, float flip, bool moves, float or
         // Interpolate the position of the subject, not a chord through its orbit. A turn
         // around a stationary subject must have zero residual shift, even at low frame rates.
         float d[3];
-        for (int i = 0; i < 3; ++i) d[i] = (s.pos[i] - base.pos[i]) + orbit * (s.fwd[i] - base.fwd[i]);
+        for (int i = 0; i < 3; ++i) {
+            d[i] = (s.pos[i] - base.pos[i]) + orbit * (s.fwd[i] - base.fwd[i]);
+            if (orbit > 0 && base.pivot.distance > 0)
+                d[i] += base.pivot.side * (s.right[i] - base.right[i]) + base.pivot.up * (s.up[i] - base.up[i]);
+        }
         r.move[0] = dot3(d, rb) * flip;
         r.move[1] = d[base.axis] * base.up_side;
         r.move[2] = dot3(d, hb);
@@ -551,15 +667,34 @@ Pose pose_of(const FrameCam& c) {
     std::memcpy(o.pos, c.pos, sizeof(o.pos));
     o.scale = c.depth_ok ? c.near_dist : 0.0f;
     o.t = c.input_qpc;
+    o.pivot = c.pivot;
+    std::memcpy(o.up, c.up, sizeof(o.up));
+    o.screen_sign = right_sign(o);
     return o;
+}
+
+// A sudden change of shoulder or zoom is not a single camera orbit.
+// A missing estimate is not a cut: fall back to the scalar orbit instead.
+static bool compatible_pivots(const Pose& a, const Pose& b) {
+    const float scale = std::min(a.pivot.distance, b.pivot.distance);
+    return scale > 0 && a.screen_sign == b.screen_sign &&
+           std::fabs(a.pivot.distance - b.pivot.distance) < 0.15f * scale &&
+           std::fabs(a.pivot.side - b.pivot.side) < 0.12f * scale &&
+           std::fabs(a.pivot.up - b.pivot.up) < 0.12f * scale;
 }
 
 bool continuous(const Pose& a, const Pose& b, float orbit) {
     if (!a.ok || !b.ok || a.ngx != b.ngx || a.axis != b.axis || a.up_side != b.up_side || b.t <= a.t) return false;
     if (dot3(a.fwd, b.fwd) < 0.92f || dot3(a.right, b.right) < 0.92f) return false;
+    const bool offset = orbit > 0 && a.pivot.distance > 0 && b.pivot.distance > 0;
+    if (offset && !compatible_pivots(a, b)) return false;
     if (a.pos_ok && b.pos_ok && b.scale > 0.0f) {
         float d[3];
-        for (int i = 0; i < 3; ++i) d[i] = (b.pos[i] - a.pos[i]) + orbit * (b.fwd[i] - a.fwd[i]);
+        for (int i = 0; i < 3; ++i) {
+            d[i] = (b.pos[i] - a.pos[i]) + orbit * (b.fwd[i] - a.fwd[i]);
+            if (offset)
+                d[i] += b.pivot.side * (b.right[i] - a.right[i]) + b.pivot.up * (b.up[i] - a.up[i]);
+        }
         const float limit = std::max(50.0f * b.scale, 0.25f * orbit);
         if (dot3(d, d) > limit * limit) return false;
     }
@@ -576,20 +711,36 @@ Pose lerp_pose(const Pose& a, const Pose& b, float t, float orbit) {
             for (int i = 0; i < 3; ++i) v[i] /= n;
     };
     Pose r = b;
+    const bool offset = orbit > 0 && compatible_pivots(a, b);
+    if (offset) {
+        r.pivot.side = a.pivot.side + (b.pivot.side - a.pivot.side) * t;
+        r.pivot.up = a.pivot.up + (b.pivot.up - a.pivot.up) * t;
+        r.pivot.distance = a.pivot.distance + (b.pivot.distance - a.pivot.distance) * t;
+    } else r.pivot = {};
     for (int i = 0; i < 3; ++i) {
         r.fwd[i] = a.fwd[i] + (b.fwd[i] - a.fwd[i]) * t;
         r.right[i] = a.right[i] + (b.right[i] - a.right[i]) * t;
+        r.up[i] = a.up[i] + (b.up[i] - a.up[i]) * t;
     }
     unit(r.fwd);
     const float along = r.right[0] * r.fwd[0] + r.right[1] * r.fwd[1] + r.right[2] * r.fwd[2];
     for (int i = 0; i < 3; ++i) r.right[i] -= r.fwd[i] * along;
     unit(r.right);
+    if (offset) {
+        const float f = dot3(r.up, r.fwd), h = dot3(r.up, r.right);
+        for (int i = 0; i < 3; ++i) r.up[i] -= f * r.fwd[i] + h * r.right[i];
+        unit(r.up);
+    }
     r.pitch = a.pitch + (b.pitch - a.pitch) * t;
     r.pos_ok = a.pos_ok && b.pos_ok;
     if (r.pos_ok)
         for (int i = 0; i < 3; ++i) {
-            const float line = a.fwd[i] + (b.fwd[i] - a.fwd[i]) * t;
-            r.pos[i] = a.pos[i] + ((b.pos[i] - a.pos[i]) * t + orbit * (line - r.fwd[i]));
+            const auto arm = [i](const Pose& pose) {
+                return pose.fwd[i] * pose.pivot.distance + pose.right[i] * pose.pivot.side + pose.up[i] * pose.pivot.up;
+            };
+            const float curve = offset ? (1 - t) * arm(a) + t * arm(b) - arm(r)
+                : orbit * (a.fwd[i] + (b.fwd[i] - a.fwd[i]) * t - r.fwd[i]);
+            r.pos[i] = a.pos[i] + ((b.pos[i] - a.pos[i]) * t + curve);
         }
     r.t = a.t + int64_t(double(b.t - a.t) * double(t));
     return r;
@@ -599,7 +750,7 @@ void turn_between(const Pose& from, const Pose& to, float& yaw, float& pitch) {
     Sample s{};
     std::memcpy(s.fwd, to.fwd, sizeof(s.fwd));
     s.pitch = to.pitch;
-    const auto r = relative(from, s, right_sign(from), false, 0);
+    const auto r = relative(from, s, from.pivot.distance > 0 ? from.screen_sign : right_sign(from), false, 0);
     yaw = r.yaw;
     pitch = r.pitch;
 }
@@ -623,6 +774,8 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
             e.has_index = f.has_index;
             e.index = f.index;
             std::memcpy(e.fwd, f.fwd, sizeof(e.fwd));
+            std::memcpy(e.right, f.right, sizeof(e.right));
+            std::memcpy(e.up, f.up, sizeof(e.up));
             e.pitch = f.pitch;
             e.pos_ok = f.position_ok;
             std::memcpy(e.pos, f.pos, sizeof(e.pos));
@@ -642,7 +795,7 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
             }
     }
     // The game's "right" vector should point right; the mouse measurement tells if it does not.
-    const float flip = right_sign(base);
+    const float flip = base.pivot.distance > 0 ? base.screen_sign : right_sign(base);
     // Movement needs the size of the game's units (a step or a cut?): its near plane.
     const bool moves = base.pos_ok && base.scale > 0.0f;
     if (options.fit_local && moves && n >= 2) {
@@ -711,7 +864,8 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
     if (in_game || base.ngx) {
         // Even a later camera received while a list is queued must belong to this shot.
         if ((qpc < bt && !(base.ngx && options.before_picture)) || qpc - bt > qpc_freq() / 4 || s[0].t > bt) return false;
-        for (int i = 1; i < n && s[i - 1].t < qpc; ++i) {
+        const int64_t through = std::max(qpc, options.check_through);
+        for (int i = 1; i < n && s[i - 1].t < through; ++i) {
             if (s[i].t <= bt) continue;
             if (!within_gap(i) || cut(i)) return false;
         }

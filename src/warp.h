@@ -1,8 +1,7 @@
 #pragma once
 // Frame Warp: frames are re-projected with NVIDIA's Latewarp (Reflex 2 Frame Warp, NGX feature 15) to the
-// camera rotation the mouse has reached by the time the GPU runs the warp. The camera matrix buffer is
-// rewritten every half millisecond until then. For small corrections the add-on can also supply the
-// two cameras at recording time (see WarpRoute).
+// requested view. Own presentation samples matched mouse turns just before each submission. Other
+// paths can update the matrix until the GPU starts or supply two cameras at recording time (see WarpRoute).
 //
 // Two ways to show the result:
 //  * own presentation (default): every game frame is captured at present time (finished picture, HUD-less
@@ -99,6 +98,7 @@ constexpr int kRoutes = int(WarpRoute::count);
 
 struct TurnStats {
     int count = 0, extra = 0, changed = 0, active = 0, missing = 0;
+    int live_mouse = 0;  // matched mouse turns sampled at submission, without FG
     int moved = 0;
     float peak_move = 0.0f;  // independent travel as a fraction of the orbit radius
     int relative_pictures = 0, sampled_pictures = 0, estimated_pictures = 0;
@@ -108,6 +108,9 @@ struct TurnStats {
 struct FgStats {
     uint32_t pictures = 0, corrected = 0, hud = 0, bridged = 0, groups = 0, matched = 0;
 };
+
+inline constexpr char kRtssWarning[] =
+    "RTSS is not supported with Own presentation — close RTSS / MSI Afterburner OSD or use In the game's frames.";
 
 struct WarpStatus {
     char state[256] = "starting";   // what the warp does this frame, or why it does not
@@ -137,6 +140,7 @@ struct WarpStatus {
     bool relative_depth = false, background_motion = false; // no camera matrices, last active picture
     bool hud_stale = false;         // the Streamline HUD-less tag used was not tagged for this frame
     float pivot = 0.0f;             // the camera turns around a point this far in front of it (0: around itself)
+    float pivot_side = 0.0f, pivot_up = 0.0f;
     float sens_yaw = 0.0f, sens_pitch = 0.0f;  // degrees per count the warp used (signed, see camera.h)
     char sens_source[96] = "";
     // Own presentation.
@@ -146,19 +150,17 @@ struct WarpStatus {
     char overlay[256] = "";         // the presenter's state
     char queue[256] = "";           // the presenter's GPU queue (priority, NVIDIA hints)
     float game_fps = 0.0f, picture_fps = 0.0f, presented_fps = 0.0f;
-    float refresh_hz = 0.0f;        // estimated compositor clock, independent of the manual submission rate
-    float composed_fps = -1.0f, skipped_fps = 0.0f;
+    float refresh_hz = 0.0f;        // monitor refresh rate, independent of the manual submission rate
     float shown_fps = 0.0f;         // distinct pictures the presenter moved on to per second
     TurnStats turns;  // last active second of measured turns
-    int turn_source = 0;            // last warp: 1 mouse, 2 game camera, 3 both, 4 DLSS background motion
+    int turn_source = 0;            // 1 mouse, 2 camera, 3 both, 4 DLSS background, 5 matched mouse at submission
     bool movement_warped = false;   // ...and moves it with the camera's position (else it turns around the pivot)
     float route_share[kRoutes] = {-1.0f};  // last active second by WarpRoute, -1 until measured
     float late_share = 0.0f;        // share of gaps exceeding 1.5 target intervals (last second)
-    float show_delay_ms = 0.0f;     // input of a game frame to the presenter showing it (smoothed)
-    float aim_delay_ms = 0.0f;      // how far back the presenter aims (the rest of the delay is taken back)
+    float show_delay_ms = 0.0f;     // source input reference to first submission target, not display latency
     uint64_t presented = 0;         // successful submissions, including ones superseded before scanout
     // The presenter's GPU work over the last second: from submission until the GPU starts it (median, 90th
-    // percentile) and how long it runs (median), in ms; frames queued ahead of the display.
+    // percentile) and how long it runs (median), in ms. Queue limit is configured, not measured.
     float gpu_wait_ms = 0.0f, gpu_wait_hi_ms = 0.0f, gpu_work_ms = 0.0f;
     int queued_frames = 1;
     bool fg_on = false, fg_steady = false, fg_native_ui = false, fg_active = false;

@@ -24,7 +24,7 @@ static bool compile(const char* src, const char* name, const char* entry, const 
 
 int main() {
     using namespace r2w::shaders;
-    ComPtr<ID3DBlob> depth_copy, depth_convert, fg_hud, fill, coverage, mask, near_mask, character_mask, vs, ps, compose;
+    ComPtr<ID3DBlob> depth_copy, depth_convert, fg_hud, fill, coverage, mask, near_mask, character_mask, character_phase, match_hud, vs, ps, compose;
     bool ok = compile(kDepthCopy, "depth_copy", "main", "cs_5_1", depth_copy);
     ok &= compile(kFgHud, "fg_hud", "main", "cs_5_1", fg_hud);
     ok &= compile(kDepthConvert, "depth_conv", "main", "cs_5_1", depth_convert);
@@ -35,6 +35,8 @@ int main() {
     ok &= compile(kBlit, "blit_ps", "ps_main", "ps_5_1", ps);
     ok &= compile(kNearMask, "near_mask", "main", "cs_5_1", near_mask);
     ok &= compile(kCharacterMask, "character_mask", "main", "cs_5_1", character_mask);
+    ok &= compile(kCharacterMask, "character_phase", "phase", "cs_5_1", character_phase);
+    ok &= compile(kMatchHud, "match_hud", "main", "cs_5_1", match_hud);
     ok &= compile(kBlit, "compose_ps", "ps_compose", "ps_5_1", compose);
     if (!ok) return 1;
 
@@ -51,7 +53,8 @@ int main() {
     ok &= SUCCEEDED(hr);
     if (!ok) return 1;
 
-    ID3DBlob* cs[] = {depth_copy.Get(), depth_convert.Get(), fg_hud.Get(), fill.Get(), coverage.Get(), mask.Get(), near_mask.Get(), character_mask.Get()};
+    ID3DBlob* cs[] = {depth_copy.Get(), depth_convert.Get(), fg_hud.Get(), fill.Get(), coverage.Get(), mask.Get(), near_mask.Get(),
+                      character_mask.Get(), character_phase.Get(), match_hud.Get()};
     for (ID3DBlob* b : cs) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
         d.pRootSignature = cs_rs.Get();

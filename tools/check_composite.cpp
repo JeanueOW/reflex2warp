@@ -255,7 +255,9 @@ static int check_character(ID3D12CommandQueue* queue) {
     for (UINT y = 0; y < h; ++y)
         for (UINT x = 0; x < w; ++x) {
             const UINT k = y * w + x;
-            const bool moving = body(x, y) || detail(x, y);
+            // Same depth and motion as the player but well outside the subject area.
+            const bool bystander = y >= 48 && y < 67 && ((x >= 34 && x < 41) || (x >= 215 && x < 222));
+            const bool moving = body(x, y) || detail(x, y) || bystander;
             const float z = moving || post(x, y) || y < 36 ? 3.5f : y >= 104 ? 8.0f - (y - 104) * 0.14f : 14.0f;
             data[k] = 0.0f;
             data[w * h + k] = 0.1f / z;
@@ -517,6 +519,236 @@ static int check_character(ID3D12CommandQueue* queue) {
     std::puts("6x FG: transient R32G8X24 depth and RG16F motion survived overwrite, six masks match across both paths");
     std::puts("FG tag reuse OK: repeated token, in-flight read, full ring, completed read and FG off");
     std::puts("Depth pivot OK: automatic acquisition, mask pixels, concurrent HUD stats, HUD disabled, five sparse misses, recovery, projection cut");
+    return 0;
+}
+
+// The rendered depth and UI belong to the last picture in a group. The
+// foreground moves on each generated picture, whereas the label can switch
+// directly between endpoints. Inspect the actual two masks, not just RGB.
+static int check_moving_layers(ID3D12CommandQueue* queue) {
+    using namespace r2w;
+    constexpr UINT w = 256, h = 144, pixels = w * h, stride = pixels * 4;
+    constexpr auto fmt = DXGI_FORMAT_R10G10B10A2_UNORM;
+    constexpr auto dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    REQUIRE(ensure_frame(w, h, fmt) && ensure_sets() && ensure_inband_textures());
+    auto back = make_texture(w, h, fmt, D3D12_RESOURCE_FLAG_NONE, dest, L"Moving picture");
+    auto scene = make_texture(w, h, fmt, D3D12_RESOURCE_FLAG_NONE, dest, L"Rendered scene");
+    auto ui = make_texture(w, h, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, D3D12_RESOURCE_FLAG_NONE, dest, L"Moving tag");
+    auto alpha = make_texture(w, h, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, dest, L"Moving alpha");
+    auto depth = make_texture(w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, dest, L"Rendered depth");
+    auto mv = make_texture(w, h, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, dest, L"Rendered motion");
+    auto upload = make_buffer(6 * stride, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+                              D3D12_RESOURCE_STATE_GENERIC_READ, L"Moving layers upload");
+    auto read = make_buffer(4 * stride, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, dest, L"Moving layers readback");
+    REQUIRE(back && scene && ui && alpha && depth && mv && upload && read);
+    g_settings = Settings{};
+    g_settings.hud_dilate = 4;
+    g_settings.pivot_mode = 2;
+    g_settings.pivot_distance = 3.2f;
+    g_fg = {};
+    g_capture.sdr = true;
+    g_hud_untrusted_until = 0;
+    auto& f = g_frame;
+    int checked = 0;
+    unsigned projected = 0, compared = 0;
+    constexpr UINT rates[] = {6, 6, 2, 6, 6, 1, 1, 6, 6, 2, 3, 4, 4, 8};
+    for (UINT group = 0; group < std::size(rates); ++group) {
+        const bool no_scene = group >= 12;
+        const bool lag = group >= 7 && !no_scene;
+        const UINT rate = rates[group];
+        const bool cut = group == 3, invalid = group == 4;
+        const bool single = group == 2 || group == 6;
+        const bool own = group == 1 || group == 3 || group == 6 || group == 8 || group == 11 || group == 13;
+        g_overlay_mode = own;
+        g_settings.present_mode = int(own);
+        g_settings.hud_enable = !no_scene;
+        g_fg.on = rate > 1;
+        if (!g_fg.on) g_fg.cadence = {};
+        g_fg.by_index = true;
+        g_fg.index = 50000 + group;
+        for (UINT pos = 0; pos < rate; ++pos) {
+            g_fg.cadence.next(g_fg.index, rate);
+            g_presents = 20000 + ++checked;
+            const int speed = (group % 2 ? -1 : 1) * (no_scene ? 8 : 6);
+            const int shift = cut || invalid ? 0 : speed * int(rate - pos - 1) / int(rate);
+            const int lift = group >= 10 && !no_scene ? int(rate - pos - 1) : 0;
+            const bool previous = (group == 1 || group == 2) && pos < rate / 2;
+            const int label = group % 2 ? 191 : 158;
+            const int shown = previous ? 349 - label : label;
+            const auto body = [](int x, int y) { return x >= 80 && x < 104 && y >= 45 && y < 106; };
+            const auto weapon = [](int x, int y) { return x >= 49 && x < 58 && y >= 34 && y < 85; };
+            const auto glyph = [](int x, int y, int left) {
+                if (x == 12 && y >= 18 && y < 46) return 96;
+                if (x == 16 && y >= 18 && y < 46) return 1;
+                return y >= 60 && y < 72 && x >= left && x < left + 20 && (x - left) % 5 < 3 ? 255 : 0;
+            };
+            void* data = nullptr;
+            REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &data)));
+            auto* col = static_cast<UINT*>(data);
+            auto* z = reinterpret_cast<float*>(col + 3 * pixels);
+            auto* flow = reinterpret_cast<DirectX::PackedVector::XMHALF2*>(col + 4 * pixels);
+            auto* a = reinterpret_cast<uint8_t*>(col + 5 * pixels);
+            for (int y = 0; y < int(h); ++y) for (int x = 0; x < int(w); ++x) {
+                const UINT k = y * w + x;
+                const bool orbit = x >= 138 && x < 143 && y >= 49 && y < 98;
+                // Orbit parallax moves a raised weapon in the opposite direction
+                // from the background. The silhouette stays visible in the render.
+                const bool blade = weapon(x,y);
+                const float dist = blade ? 2.0f : orbit ? 2.8f : body(x,y) ? 3.2f : 14.0f;
+                z[k] = 0.1f / dist;
+                // A frozen or short vector disagrees with the interpolator.
+                // The invalid row keeps its depth fallback in every group.
+                const float vx = lag ? (group == 8 ? speed * 0.5f : 0.f) : float(speed);
+                const float scenery = no_scene && blade ? 0.f : 36.f * (1 - 3.2f / dist);
+                flow[k] = DirectX::PackedVector::XMHALF2(body(x,y) ? (y > 90 ? 128.f : vx) : scenery, 0);
+                const UINT opacity = glyph(x, y, shown);
+                // A half-transparent stroke straddles a moving red/blue
+                // edge. Only the right side can explain its red channel.
+                const bool moved = pos + 1 < rate && x >= 12;
+                const UINT bg = body(x - shift, y - lift) ? 1023 : blade ? 8 : moved ? 550 : 120;
+                const UINT r = (bg * (255 - opacity) + 1023 * opacity + 127) / 255;
+                const UINT blue = (moved ? 140u : 580u) * (x < 32);
+                const UINT b = (blue * (255 - opacity) + 1023 * opacity + 127) / 255;
+                col[k] = 0xc0000000u | (b << 20) | r;
+                col[pixels + k] = 0xc0000000u | (x < 32 ? 580u << 20 : 0) | (body(x,y) ? 1023 : blade ? 8 : 120);
+                a[k] = uint8_t(glyph(x, y, label));
+                col[2 * pixels + k] = (UINT(a[k]) << 24) | 0xff00u; // intentionally unrelated RGB
+            }
+            upload->Unmap(0, nullptr);
+            if (!pos) {
+                const auto tag = [&](UINT type, ID3D12Resource* tex, UINT state = kAllSrv) {
+                    SlTag t{};
+                    t.has_index = t.until_present = true;
+                    t.index = g_fg.index;
+                    t.type = type;
+                    t.resource = tex;
+                    t.state = state;
+                    g_warp.on_sl_tag(t);
+                };
+                tag(0, depth.Get());
+                tag(1, mv.Get(), invalid ? ~0u : UINT(kAllSrv));
+                if (!no_scene) {
+                    tag(2, scene.Get());
+                    tag(single ? 69 : 23, single ? alpha.Get() : ui.Get());
+                }
+                camera::FrameCam cam{};
+                cam.has_index = cam.depth_ok = cam.motion_ok = cam.orientation_ok = true;
+                cam.fwd[2] = cam.right[0] = cam.up[1] = 1;
+                cam.reset = cut;
+                cam.index = g_fg.index;
+                cam.present = g_presents.load();
+                cam.qpc = qpc_now();
+                cam.near_dist = cam.lin_b = 0.1f;
+                cam.mv_scale[0] = 1.f / w;
+                cam.mv_scale[1] = 1.f / h;
+                for (int i = 0; i < 16; i += 5) cam.clip_to_prev[i] = 1;
+                cam.clip_to_prev[12] = 72.f / w;
+                cam.clip_to_prev[8] = -32.f * cam.clip_to_prev[12];
+                camera::on_constants(cam);
+            }
+            Prep p{};
+            p.w = w;
+            p.h = h;
+            p.bb = back.Get();
+            p.frame = g_presents.load();
+            WarpStatus st{};
+            // Readback and per-pixel checks between these synthetic presents
+            // are outside the simulated FG group.
+            if (g_fg.on && f.color_ok) f.mask_time = f.color_time = qpc_now();
+            REQUIRE(begin_frame(p, st));
+            if (no_scene) REQUIRE(!p.hudless && !p.sl_ui.res);
+            else REQUIRE(p.hud_match == 2 && bool(p.sl_ui.res) == !pos);
+            REQUIRE(p.cam_match == 2 && !p.cam.ngx && p.cam.index == p.present_index);
+            auto* list = p.L;
+            const auto fill = [&](ID3D12Resource* tex, UINT slot) {
+                D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+                from.pResource = upload.Get();
+                from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                from.PlacedFootprint.Offset = slot * stride;
+                from.PlacedFootprint.Footprint = {tex->GetDesc().Format, w, h, 1, tex == alpha.Get() ? w : 4 * w};
+                to.pResource = tex;
+                list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                barrier(list, tex, dest, slot ? kAllSrv : D3D12_RESOURCE_STATE_PRESENT);
+            };
+            fill(back.Get(), 0);
+            auto* tagged = single ? alpha.Get() : ui.Get();
+            if (!pos) {
+                fill(scene.Get(), 1);
+                fill(tagged, single ? 5 : 2);
+                fill(depth.Get(), 3);
+                fill(mv.Get(), 4);
+            }
+            auto& set = f.sets[0];
+            auto* hud = own ? set.ui.Get() : f.ui.Get();
+            auto* mask = own ? set.mask.Get() : f.mask.Get();
+            auto* clean = own ? set.color.Get() : f.gen.Get();
+            record_common(p, hud, mask, own ? set.depth.Get() : f.depth.Get(), dest);
+            if (!p.character_mask || p.character_motion != (!cut && !invalid))
+                std::fprintf(stderr, "group %u/%u depth %d match %d cached %d pivot %.2f mask %d motion %d direct %d\n",
+                             group, pos, int(p.depth_source), p.depth_match, p.fg_depth_cached, p.orbit,
+                             p.character_mask, p.character_motion, p.cam.ngx);
+            REQUIRE(p.character_mask && p.character_motion == (!cut && !invalid));
+            REQUIRE(p.hud_used != no_scene && p.blend_ui != no_scene && make_cam(p, st).blend_ui != no_scene);
+            if (g_fg.on && !no_scene) {
+                REQUIRE(f.streamline_alpha && !f.layer_valid);
+                if (cut) REQUIRE(!f.previous_ok);
+                REQUIRE(record_compose(p, clean, hud, kNpsr));
+            }
+            if (pos + 1 < rate && !cut && !invalid) ++projected;
+            // Group 7 restarts FG after two ordinary renders. There is no
+            // paired FG HUD from the immediately preceding frame.
+            if (!no_scene && pos + 1 < rate && group != 0 && group != 7 && !cut) ++compared;
+            REQUIRE(g_fg.projected_masks == projected && g_fg.hud_comparisons == compared);
+            if (!pos) for (auto* tex : {scene.Get(), tagged, depth.Get(), mv.Get()}) barrier(list, tex, kAllSrv, dest);
+            const auto sample = [&](ID3D12Resource* tex, UINT offset, UINT pitch) {
+                D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+                from.pResource = tex;
+                to.pResource = read.Get();
+                to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                to.PlacedFootprint.Offset = offset;
+                to.PlacedFootprint.Footprint = {tex->GetDesc().Format, w, h, 1, pitch};
+                barrier(list, tex, kAllSrv, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                barrier(list, tex, D3D12_RESOURCE_STATE_COPY_SOURCE, kAllSrv);
+            };
+            sample(mask, 0, w);
+            if (!no_scene) sample(hud, stride, w * 8);
+            REQUIRE(SUCCEEDED(list->Close()));
+            ID3D12CommandList* lists[] = {p.slot->exec};
+            queue->ExecuteCommandLists(1, lists);
+            REQUIRE(signal_present(queue, st));
+            p.slot->fence_value = g_dev.fence_next;
+            REQUIRE(wait_idle() && SUCCEEDED(read->Map(0, nullptr, &data)));
+            const auto* subject = static_cast<const uint8_t*>(data);
+            const auto* layer = reinterpret_cast<const uint16_t*>(subject + stride);
+            for (int y = 0; y < int(h); ++y) for (int x = 0; x < int(w); ++x) {
+                const UINT k = y * w + x;
+                if (!no_scene) {
+                    const float expected = glyph(x, y, shown) / 255.f;
+                    REQUIRE(std::fabs(DirectX::PackedVector::XMConvertHalfToFloat(layer[4*k + 3]) - expected) < 0.001f);
+                    REQUIRE(std::fabs(DirectX::PackedVector::XMConvertHalfToFloat(layer[4*k]) - expected) < 0.003f);
+                    REQUIRE(std::fabs(DirectX::PackedVector::XMConvertHalfToFloat(layer[4*k + 2]) - expected) < 0.003f);
+                }
+                if ((y == 65 || y == 99) && x >= 60 && x < 119) {
+                    const int travel = y == 65 ? shift : 0;
+                    const bool want = x >= 79 + travel && x < 105 + travel;
+                    if (bool(subject[k]) != want) std::fprintf(stderr, "group %u/%u subject %d,%d shift %d\n", group, pos, x, y, travel);
+                    REQUIRE(bool(subject[k]) == want);
+                }
+                if (x == 140 && y == 65 && pos + 1 == rate) REQUIRE(subject[k]);
+                if (y == 65 && x >= 47 && x < 60)
+                    REQUIRE(bool(subject[k]) == (x >= 48 && x < 59));
+                if (group >= 10 && x == 91 && y >= 38 && y <= 55)
+                    REQUIRE(bool(subject[k]) == (y >= 44 + lift));
+            }
+            read->Unmap(0, nullptr);
+        }
+    }
+    g_settings = Settings{};
+    g_fg = {};
+    g_overlay_mode = false;
+    g_tags_depth = g_tags_motion = g_tags_hudless = g_tags_alpha = g_tags_ui = {};
+    std::printf("Moving layers OK: %d pictures, both modes, 2x/3x/4x/6x/8x/off, orbit, near weapon, cut, short/zero/invalid motion, sRGB and R8, exact HUD positions, no scene\n", checked);
     return 0;
 }
 
@@ -1557,6 +1789,389 @@ static int check_slow_fg() {
     return 0;
 }
 
+// Same invariant as reflex2-framewarp-reshade v0.5.0: the rotation
+// centre stays on its original pixel, even for an over-the-shoulder view.
+static int check_off_axis_camera() {
+    using namespace r2w;
+    using namespace DirectX;
+    g_settings = Settings{};
+    g_settings.use_markers = false;
+    g_settings.warp_movement_third_person = true;
+    g_fg = {};
+    const int64_t dt = qpc_freq() / 60, start = qpc_now() - 22 * dt;
+    struct Rig { float side, lift, distance; };
+    float peak = 0;
+    int count = 0;
+    for (auto rig : {Rig{0.27f,-0.35f,2.3f}, Rig{-0.53f,-1.1f,4.3f}, Rig{-0.55f,-0.16f,3.2f}}) {
+        WarpStatus status{};
+        const auto picture = [&](int i, float a, float b, float travel = 0.0f, int axis = 1, bool cut = false) {
+            camera::FrameCam f{};
+            f.has_index = f.orientation_ok = f.position_ok = f.depth_ok = true;
+            f.index = 9000 + i;
+            f.qpc = start + i * dt;
+            f.reset = i == 0 || cut;
+            f.up_axis = 1;
+            f.pitch = b;
+            f.vfov = 0.7f;
+            f.aspect = 1.6f;
+            f.near_dist = 0.1f;
+            f.fwd[0] = std::sin(a) * std::cos(b);
+            f.fwd[1] = std::sin(b);
+            f.fwd[2] = std::cos(a) * std::cos(b);
+            f.right[0] = std::cos(a);
+            f.right[2] = -std::sin(a);
+            f.up[0] = -std::sin(a) * std::sin(b);
+            f.up[1] = std::cos(b);
+            f.up[2] = -std::cos(a) * std::sin(b);
+            for (int k = 0; k < 3; ++k)
+                f.pos[k] = -(f.fwd[k]*rig.distance + f.right[k]*rig.side + f.up[k]*rig.lift);
+            f.pos[0] += travel;
+            if (axis == 2) {
+                f.up_axis = 2;
+                for (float* v : {f.fwd, f.right, f.up, f.pos}) std::swap(v[1], v[2]);
+            }
+            camera::note_input_activity();
+            camera::on_constants(f);
+            Prep p{};
+            p.w = 2560;
+            p.h = 1600;
+            p.by_index = true;
+            p.present_index = f.index;
+            p.depth_source = DepthSource::streamline;
+            p.depth_match = 2;
+            p.cam_match = camera::find(true, f.index, p.cam);
+            p.orbit = chosen_pivot();
+            return picture_camera(p, status);
+        };
+        CamParams a, b;
+        for (int i = 0; i < 16; ++i) {
+            a = b;
+            b = picture(i, 0.052f * (i - 15), 0.13f * std::sin(0.44f * (i - 15)));
+            if (i < 5) REQUIRE(!b.base.pivot.distance);
+        }
+        const auto correct = [&](const CamParams& c) {
+            return std::fabs(c.orbit - rig.distance) < 0.001f &&
+                   std::fabs(c.base.pivot.side - rig.side) < 0.001f && std::fabs(c.base.pivot.up - rig.lift) < 0.001f;
+        };
+        REQUIRE(correct(a) && correct(b));
+        REQUIRE(std::fabs(status.pivot_side - rig.side) < 0.001f && std::fabs(status.pivot_up - rig.lift) < 0.001f);
+        const auto drift = [&](const CamParams& c, View v) {
+            const auto k = view_cameras(c,v);
+            const auto p = XMVector3TransformCoord(XMVectorSet(rig.side,rig.lift,rig.distance,1), XMMatrixInverse(nullptr,k.rendered));
+            const auto before = XMVector3TransformCoord(p,k.rendered*k.proj);
+            const auto after = XMVector3TransformCoord(p,k.target*k.proj);
+            const auto d = XMVectorSubtract(before,after);
+            peak = std::max(peak, std::hypot(XMVectorGetX(d)*1280, XMVectorGetY(d)*800));
+            ++count;
+        };
+        for (int n : {1,2,3,4,6,8}) for (int j = 1; j <= n; ++j) {
+            const auto drawn = j == n ? b : lerp_cam(a,b,float(j)/n);
+            REQUIRE(correct(drawn));
+            for (int k = 0; k < 3; ++k) {
+                const auto& pose = drawn.base;
+                REQUIRE(std::fabs(pose.pos[k] + pose.right[k] * rig.side + pose.up[k] * rig.lift +
+                                  pose.fwd[k] * rig.distance) < 0.0001f);
+            }
+            for (int i = -10; i <= 10; ++i) {
+                View v{i * .006f, i * -.003f, {}, true};
+                add_orbit(drawn,0,0,v.yaw,v.pitch,v.eye);
+                drift(drawn,v);
+                drift(drawn,limit_game_view(drawn,v,true));
+            }
+        }
+        const auto length = [](const float v[3]) { return std::hypot(v[0],v[1],v[2]); };
+        // Use actual game camera samples, with and without independently
+        // moving the background. Do not apply a second copy of the orbit.
+        for (bool move : {false, true}) {
+            auto c = a;
+            View v{};
+            REQUIRE(camera_view_at(c, a.base.t + dt / 2, b.base.t, false, move, v));
+            drift(c, v);
+            add_orbit(c,v.yaw,v.pitch,0,0,v.eye);
+            REQUIRE(length(v.eye) < 0.0001f);
+        }
+        const auto slow = picture(16, 0.0015f, -0.0004f);
+        REQUIRE(correct(slow));
+        const auto still = picture(17, 0, 0);
+        REQUIRE(correct(still));
+        const auto walking = picture(18, 0.04f, 0, 0.12f);
+        camera::Motion motion{};
+        REQUIRE(camera::motion_at(walking.base.t, still.base, false, motion, {false, still.orbit}));
+        REQUIRE(std::fabs(motion.move[0] - 0.12f) < 1e-4f && std::fabs(motion.move[2]) < 1e-4f);
+        REQUIRE(!walking.base.pivot.distance || correct(walking));
+        REQUIRE(!picture(19, 0.04f, 0, 2.1f).base.pivot.distance);
+        REQUIRE(!picture(20, 1.01f, 0, 0, 1, true).base.pivot.distance);
+        REQUIRE(status.pivot_side == 0 && status.pivot_up == 0);
+        REQUIRE(correct(b));  // a queued frame retains its own offset
+        auto changed = b;
+        changed.base.pivot.side = -rig.side;
+        REQUIRE(!camera::continuous(a.base, changed.base, b.orbit));
+        auto unknown = a;
+        unknown.base.pivot = {};
+        REQUIRE(!lerp_cam(unknown, b, 0.5f).base.pivot.distance);
+
+        // Only horizontal observations: estimate just the observable component.
+        for (int i = 0; i < 12; ++i) {
+            if (i == 8) continue;
+            b = picture(i, 0.06f * i, 0, 0, 2);
+            if (i == 9) REQUIRE(b.base.pivot.partial);
+        }
+        REQUIRE(std::fabs(b.base.pivot.side - rig.side) < 0.001f && b.base.pivot.up == 0);
+        REQUIRE(b.base.pivot.partial);
+        REQUIRE(std::fabs(b.orbit - rig.distance) < 0.001f);
+        View turn{0.055f, 0, {}, true};
+        add_orbit(b,0,0,turn.yaw,0,turn.eye);
+        drift(b,turn);
+        REQUIRE(picture(11, 0.06f * 11, 0, 0, 2).base.pivot.distance > 0);
+        REQUIRE(!picture(11, 0.06f * 11, 0, 1.0f, 2).base.pivot.distance);
+        // A slight pitch added to a long horizontal pan makes height
+        // observable, even if the old horizontal fit is still plausible.
+        for (int i = 0; i < 18; ++i)
+            b = picture(i, 0.04f * i, 0.012f * std::max(0, i - 9));
+        REQUIRE(correct(b) && !b.base.pivot.partial);
+        for (int i = 0; i < 12; ++i) b = picture(i, 0.06f * i, 0.035f * (i % 2), 0.2f * i);
+        REQUIRE(!b.base.pivot.distance);
+        // The geometry does not depend on per-pixel protection.
+        g_settings.protect_character = false;
+        g_settings.warp_movement_third_person = false;
+        for (int i = 0; i < 12; ++i) b = picture(i, -0.03f * i, 0.04f * (i % 2), 0, 2);
+        REQUIRE(correct(b));
+        g_settings.pivot_mode = 2;
+        g_settings.pivot_distance = 4.0f;
+        REQUIRE(!picture(12, -0.36f, 0, 0, 2).base.pivot.distance);
+        g_settings.pivot_mode = 0;
+        g_settings.protect_character = g_settings.warp_movement_third_person = true;
+    }
+    std::printf("Third-person off-axis anchor: %d turns, peak drift %.5f px at 2560x1600\n", count, peak);
+    REQUIRE(peak < 0.02f);
+    return 0;
+}
+
+static int check_presenter_mouse() {
+    using namespace r2w;
+    using namespace DirectX;
+    g_settings = Settings{};
+    g_settings.use_markers = false;
+    g_settings.follow_game_camera = g_settings.warp_movement = g_settings.warp_movement_third_person = true;
+    g_settings.latency_reduction = 0;
+    g_fg = {};
+    g_overlay_mode = true;
+    camera::clear_mouse_history();
+    const int64_t period = qpc_freq() / 40, refresh = qpc_freq() / 240, start = qpc_now() - 5 * period;
+    constexpr float pivot = 3.2f;
+    const auto picture = [&](int index, float yaw, float travel, int64_t stamp = 0) {
+        camera::FrameCam f{};
+        f.valid = f.orientation_ok = f.has_index = f.position_ok = f.depth_ok = true;
+        f.index = 7600 + index;
+        f.reset = !index;
+        f.qpc = stamp ? stamp : start + index * period;
+        f.up_axis = 1;
+        f.up[1] = 1;
+        f.right[0] = f.fwd[2] = std::cos(yaw);
+        f.right[2] = -std::sin(yaw);
+        f.fwd[0] = std::sin(yaw);
+        f.pos[0] = travel - pivot * f.fwd[0];
+        f.pos[2] = -pivot * f.fwd[2];
+        f.near_dist = 0.1f;
+        camera::note_input_activity();
+        camera::on_constants(f);
+        f.input_qpc = f.qpc;
+        CamParams c{};
+        c.base = camera::pose_of(f);
+        c.ref_qpc = c.base.t;
+        c.paired_input = c.depth = c.character_mask = true;
+        c.orbit = pivot;
+        c.aspect = 1.6f;
+        c.vfov = 0.70f;
+        c.yaw_per_count = 0.002f;
+        c.pitch_per_count = -0.002f;
+        return c;
+    };
+    picture(0, -0.012f, 0);
+    const auto src = picture(1, 0, 0);
+    auto next = picture(2, 0.012f, 0);
+    REQUIRE(camera::follows_mouse() == 1);
+    const int64_t first = src.base.t + 2 * period;
+    REQUIRE(mouse_timing(src, src.base.t + 1, 0) == MouseTiming::live);
+    REQUIRE(mouse_timing(src, src.base.t - 1, 0) == MouseTiming::stopped);
+    REQUIRE(mouse_timing(src, src.base.t - 1, first) == MouseTiming::stopped);
+    REQUIRE(mouse_timing(next, src.base.t + 1, src.base.t) == MouseTiming::stopped);
+    REQUIRE(mouse_timing(next, src.base.t - 1, first) == MouseTiming::inactive);
+    REQUIRE(mouse_timing(src, 0, 0) == MouseTiming::inactive);
+    REQUIRE(std::fabs(presenter_mouse_view(first, src, true, 0, 1, 0).yaw - 0.002f) < 1e-6f);
+    g_cam_delay = g_show_delay = 2 * period;
+    g_mouse_moved = first;
+    // The live reader is at (0,0) in this test. Offset the source by the
+    // opposite amount so the actual presenter sees successive raw reports.
+    const int reports[] = {2, 4, 6, 3, 0, -3};
+    DirectTurns turns;
+    const auto close = [](float x, float y) { return std::fabs(x - y) < 1e-5f; };
+    for (int i = 0; i < 6; ++i) {
+        auto c = src;
+        c.ref_x = -reports[i];
+        c.ref_y = reports[i];
+        const auto v = presenter_view(first + i * refresh, c);
+        REQUIRE(v.valid && v.live_mouse && !v.fg_mouse && !v.sampled);
+        REQUIRE(close(v.yaw, reports[i] * 0.002f) && close(v.pitch, v.yaw));
+        const auto k = view_cameras(c, v);
+        const auto pos = XMVector3TransformCoord(XMVectorSet(0, 0, pivot, 1), k.target * k.proj);
+        REQUIRE(std::fabs(XMVectorGetX(pos) * 1280) < 0.01f && std::fabs(XMVectorGetY(pos) * 800) < 0.01f);
+        turns.record(v, !i, focal_pixels(c, 1600));
+    }
+    REQUIRE(turns.live_mouse == 6 && turns.changed == 5 && turns.extra == 5);
+    // The next source has caught up to six counts. Replacing the source
+    // must not also move the target or apply the previous counts twice.
+    next.ref_x = 9;
+    REQUIRE(close(0.012f + presenter_view(first + period, next).yaw, -0.006f));
+    auto c = src;
+    c.ref_x = -8;
+    g_cam_delay = 3 * period;  // the smoothed aim predates this picture
+    REQUIRE(close(presenter_view(first, c).yaw, 0.016f));
+    g_cam_delay = 2 * period;
+    c.ref_x = -160;
+    const float start_turn = presenter_view(first, c).yaw;
+    const float mid_turn = presenter_view(first + period / 2, c).yaw;
+    REQUIRE(close(start_turn, 0.32f) && close(mid_turn, 0.32f));
+    REQUIRE(close(presenter_mouse_view(first, src, true, 0, -200, 0).yaw, -src.max_angle));
+    g_settings.latency_reduction = 1;
+    REQUIRE(close(presenter_view(first, c).yaw, 0.32f));
+    g_settings.latency_reduction = 0;
+    REQUIRE(!presenter_mouse_view(src.base.t + qpc_freq(), src, true, 0, 15, 0).valid);
+    camera::record_mouse(src.base.t, 0, 0);
+    camera::record_mouse(next.base.t, 6, 0);
+    camera::record_mouse(first, 16, 0);
+    auto caught = next;
+    caught.ref_x = 6;
+    REQUIRE(close(presenter_mouse_view(first, src, true, 0, 17, 0).yaw, 0));
+    REQUIRE(close(presenter_mouse_view(first, caught, true, 0, 17, 0).yaw, 0));
+    REQUIRE(close(presenter_mouse_view(first, src, true, 0.5f, 17, 0).yaw, 0.012f));
+    REQUIRE(close(presenter_mouse_view(first, caught, true, 0.5f, 17, 0).yaw, 0));
+    REQUIRE(close(presenter_mouse_view(first, src, true, 0.99f, 17, 0).yaw, 0.034f));
+    REQUIRE(close(presenter_mouse_view(first, src, true, 1, 17, 0).yaw, 0.034f));
+    camera::clear_mouse_history();
+    g_mouse_moved = 0;
+    const auto stick = presenter_view(first + period / 2, src);
+    REQUIRE(stick.valid && !stick.live_mouse && close(stick.yaw, 0.006f));
+    // The last mouse count is already in src. A subsequent camera from
+    // the stick must still be followed, even before another mouse report.
+    g_mouse_moved = src.base.t - 1;
+    const auto handoff = presenter_view(first + period / 2, src);
+    REQUIRE(handoff.valid && !handoff.live_mouse && close(handoff.yaw, stick.yaw));
+    g_mouse_moved = first;
+    c.paired_input = false;
+    REQUIRE(!presenter_view(first, c).live_mouse);
+    c = src;
+    c.hold_picture = true;
+    REQUIRE(!presenter_view(first, c).live_mouse && presenter_view(first, c).yaw == 0);
+    picture(3, 0.024f, 0.1f);
+    const auto walk = presenter_mouse_view(next.base.t + period / 2, next, true, 0, next.ref_x, 0);
+    REQUIRE(walk.valid && close(walk.eye[0], 0.05f * std::cos(0.012f)));
+    g_settings.warp_movement_third_person = false;
+    REQUIRE(close(presenter_mouse_view(next.base.t + period / 2, next, true, 0, next.ref_x, 0).eye[0], 0));
+    g_settings.warp_movement_third_person = true;
+    picture(4, 1.0f, 0);
+    REQUIRE(!presenter_mouse_view(start + 4 * period, next, true, 0, 30, 0).valid);
+    camera::record_mouse(start + 3 * period, 20, 0);
+    camera::record_mouse(start + 4 * period, 30, 0);
+    REQUIRE(!presenter_mouse_view(start + 4 * period, next, true, 0, 30, 0).valid);
+    camera::clear_mouse_history();
+    // Reuse an unchanged source reference across refreshes. Vary the
+    // game's sampling grid relative to the display and the capture delay.
+    int updates = 0, changes = 0;
+    float max_error = 0;
+    for (const int fps : {35, 37, 40, 60}) {
+        const int64_t origin = qpc_now() - qpc_freq() * 2;
+        // 100 ms of source age, four counts per refresh. Even half the
+        // delay produces a correction beyond the former edge limit.
+        const int64_t lag = 24 * refresh;
+        const auto counts = [&](int64_t t) { return std::llround(4.0 * double(t - origin) / refresh); };
+        camera::clear_mouse_history();
+        camera::record_mouse(origin, 0, 0);
+        float previous[3] = {-1, -1, -1};
+        int sent = -1, selected = -1;
+        CamParams pictures[72]{};
+        g_cam_delay = g_show_delay = 0;
+        for (int tick = 0; tick < 240; ++tick) {
+            const int64_t at = origin + lag + refresh * tick;
+            const int64_t ready = at - lag - (tick % 5 == 1 ? 2 * qpc_freq() / 1000 : 0);
+            while (origin + qpc_freq() * (sent + 1) / fps <= at) {
+                ++sent;
+                const int64_t t = origin + qpc_freq() * sent / fps;
+                REQUIRE(sent < 72);
+                pictures[sent] = picture(sent, float(counts(t)) * 0.002f, 0, t);
+                pictures[sent].ref_x = counts(t);
+            }
+            const int was = selected;
+            while (selected < sent && pictures[selected + 1].base.t <= ready) ++selected;
+            REQUIRE(selected >= 0);
+            const auto& drawn = pictures[selected];
+            if (was != selected) {
+                note_shown(drawn, at);
+                ++changes;
+            }
+            const int64_t x = counts(at);
+            camera::record_mouse(at, x, 0);
+            for (int level = 0; level <= 2; ++level) {
+                const auto v = presenter_mouse_view(at, drawn, true, level * 0.5f, x, 0);
+                REQUIRE(v.valid && v.live_mouse);
+                const float actual = std::atan2(drawn.base.fwd[0], drawn.base.fwd[2]) + v.yaw;
+                REQUIRE(actual > previous[level]);
+                previous[level] = actual;
+                const int64_t delay = g_show_delay.load() * (2 - level) / 2;
+                const float expected = float(counts(std::max(drawn.ref_qpc, at - delay))) * drawn.yaw_per_count;
+                max_error = std::max(max_error, std::fabs(actual - expected) * focal_pixels(drawn, 1600));
+                ++updates;
+            }
+        }
+    }
+    camera::clear_mouse_history();
+    REQUIRE(changes >= 170 && updates == 2880 && max_error < 0.01f);
+    std::printf("No-FG continuous mouse at 0/50/100%%: %d targets, %d sources at 35/37/40/60 fps, max error %.5f px\n", updates, changes, max_error);
+    // With no history, follow the latest input through a fast turn.
+    picture(0, -0.096f, 0);
+    const auto fast = picture(1, 0, 0);
+    for (int i = 1; i <= 6; ++i) {
+        const int64_t time = fast.base.t + refresh * i;
+        const auto v = presenter_mouse_view(time + refresh, fast, true, 0, 8 * (i + 1), 0);
+        REQUIRE(v.valid && close(v.yaw, (i + 1) * 0.016f));
+        const auto k = view_cameras(fast, v);
+        const auto pos = XMVector3TransformCoord(XMVectorSet(0, 0, pivot, 1), k.target * k.proj);
+        REQUIRE(std::fabs(XMVectorGetX(pos) * 1280) < 0.01f);
+        const auto held = presenter_mouse_view(time + refresh, fast, true, 0, 7, 0);
+        REQUIRE(close(held.yaw, 0.014f));
+    }
+    const auto reverse = presenter_mouse_view(first, fast, true, 0, -2, 0);
+    REQUIRE(close(reverse.yaw, -0.004f));
+    const auto stop = presenter_mouse_view(first, fast, true, 0, 0, 0);
+    REQUIRE(close(stop.yaw, 0));
+    // The first picture that includes the stop can be a refresh early or
+    // late. Neither interpolate back into the turn nor continue its orbit.
+    g_cam_delay = g_show_delay = 2 * period;
+    g_mouse_moved = fast.base.t - refresh;
+    for (int offset : {-1, 0, 1, 4}) {
+        const auto rest = presenter_view(first + offset * refresh, fast);
+        REQUIRE(rest.valid && !rest.live_mouse && close(rest.yaw, 0) && close(rest.pitch, 0));
+        for (float a : rest.eye) REQUIRE(close(a, 0));
+    }
+    g_mouse_moved = fast.base.t - period - 1;
+    const auto resume = presenter_view(first + refresh, fast);
+    REQUIRE(resume.valid && !resume.live_mouse && close(resume.yaw, 0.016f));
+    std::puts("No-FG stop and controller handoff OK");
+    auto grouped = src;
+    grouped.grouped = true;
+    note_shown(grouped, src.base.t + 4 * period, true);
+    REQUIRE(g_show_delay == 4 * period && g_cam_delay == 4 * period);
+    note_shown(src, src.base.t + period, true);
+    REQUIRE(g_show_delay == period && g_cam_delay == period && !g_steady_delay);
+    note_shown(src, src.base.t + 4 * period);
+    REQUIRE(g_show_delay == period + qpc_freq() / 1000);
+    g_cam_delay = g_show_delay = g_mouse_moved = 0;
+    g_overlay_mode = false;
+    g_settings = Settings{};
+    std::puts("No-FG own mouse OK: 40 -> 240 Hz, 5/5 repeat updates, reversal, stop, handoff, travel, pivot, cut and stick");
+    return 0;
+}
+
 static int check_fg_mouse() {
     using namespace r2w;
     g_settings = Settings{};
@@ -1638,6 +2253,15 @@ static int check_fg_mouse() {
             REQUIRE(c.ref_qpc == p.cam.input_qpc && c.ref_qpc == c.base.t && status.reference_from_markers == marker);
         }
         WarpStatus status{};
+        g_fg.on = false;
+        g_overlay_mode = true;
+        REQUIRE(make_cam(p, status).paired_input);
+        p.cam.reset = true;
+        REQUIRE(!make_cam(p, status).paired_input);
+        p.cam.reset = false;
+        g_overlay_mode = false;
+        REQUIRE(!make_cam(p, status).paired_input);
+        g_fg.on = true;
         ++p.present_index;
         REQUIRE(!make_cam(p, status).paired_input);
         --p.present_index;
@@ -2690,20 +3314,17 @@ static int check_edges(ID3D12CommandQueue* queue) {
     Slot& slot = g_dev.slots[0];
     CamParams cam;
     cam.aspect = float(w) / h;
-    constexpr uint32_t red = 0xff0000ff, green = 0xff00ff00, blue = 0xffff0000, magenta = 0xffff00ff;
-    const auto original = [=](UINT i, bool hole) {
-        const UINT x = i % w, y = i / w;
-        if ((x == 2 || x == w - 3 || x == 11) && y % 4 == 1) return blue;
-        if ((y == 2 || y == h - 3 || y == 9) && x % 4 == 2) return magenta;
-        return hole ? red : green;
-    };
+    constexpr uint32_t blue = 0xffff0000, magenta = 0xffff00ff;
+    REQUIRE(Settings{}.edge_blur == 0);
+    unsigned softened = 0;
     unsigned tested = 0;
     for (const auto& turn : {View{}, View{0.01f, 0}, View{0.09f, 0}, View{-0.09f, 0}, View{0, 0.1f}, View{0, -0.1f},
-                             View{-0.09f, 0.1f}, View{0.09f, -0.1f}, View{0.28f, 0.15f}, View{-0.33f, -0.22f}}) {
+                             View{-0.09f, 0.1f}, View{0.09f, -0.1f}, View{0.28f, 0.15f}, View{-0.33f, -0.22f}, View{0.33f, 0}}) {
         const Cameras k = view_cameras(cam, turn);
         const XMMATRIX m = XMMatrixInverse(nullptr, k.target * k.proj) * (k.rendered * k.proj);
         write_matrix_view(slot.matrix_ptr, cam, turn);
         uint32_t expected[pixels];
+        bool affected[pixels]{}, exposed[pixels]{};
         void* mapped = nullptr;
         REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &mapped)));
         auto* data = static_cast<uint32_t*>(mapped);
@@ -2711,11 +3332,18 @@ static int check_edges(ID3D12CommandQueue* queue) {
             const float x = (float(i % w) + 0.5f) * 2 / w - 1, y = 1 - (float(i / w) + 0.5f) * 2 / h;
             XMFLOAT4 v;
             XMStoreFloat4(&v, XMVector4Transform(XMVectorSet(x, y, 0.99999f, 1), m));
-            const bool hole = std::max(std::fabs(v.x), std::fabs(v.y)) > v.w;
-            data[i] = expected[i] = original(i, hole);
-            // Interior content must never be reflected into an exposed edge.
-            if (data[i] == green && std::fabs(v.x) < 0.74f * v.w && std::fabs(v.y) < 0.66f * v.w)
-                data[i] = expected[i] = 0xff00ffff;
+            const UINT px = i % w, py = i / w;
+            const float sx = v.x / v.w, sy = v.y / v.w;
+            const float shift = std::hypot((sx - x) * w, (sy - y) * h) * 0.5f;
+            const float over = std::max((std::fabs(sx) - 1) * w, (std::fabs(sy) - 1) * h) * 0.5f;
+            affected[i] = shift > 0.49f && over > -std::max(3.0f, shift * 0.2f) - 0.01f;
+            exposed[i] = over > 0;
+            // Red ramp detects collapse onto one column. Green checkerboard
+            // makes the directional filter observable. Only excluded taps contain blue.
+            uint32_t color = 0xff000000u | (px * 2) | (((px + py) & 1) * 0xff00u);
+            if ((px == 2 || px == w - 3 || px == 11) && py % 4 == 1) color = blue;
+            if ((py == 2 || py == h - 3 || py == 9) && px % 4 == 2) color = magenta;
+            data[i] = expected[i] = color;
             data[i + pixels] = data[i] == blue ? 0x80000000 : 0;
             data[i + 2 * pixels] = data[i] == magenta ? 255 : 0;
         }
@@ -2763,26 +3391,28 @@ static int check_edges(ID3D12CommandQueue* queue) {
             REQUIRE(g_dev.fence->GetCompletedValue() == slot.fence_value);
             REQUIRE(SUCCEEDED(readback->Map(0, nullptr, &mapped)));
             const auto* got = static_cast<const uint32_t*>(mapped);
-            unsigned holes = 0, left = 0, changed = 0;
+            unsigned lo = 255, hi = 0;
             for (UINT i = 0; i < pixels; ++i) {
-                if (expected[i] == red && strength > 0) {
-                    ++holes;
-                    if (got[i] != green && left < 12) std::printf("unfilled %u,%u got %08x\n", i % w, i / w, got[i]);
-                    left += got[i] != green;
-                } else {
-                    changed += got[i] != expected[i];
+                if (!strength || !affected[i] || expected[i] == blue || expected[i] == magenta) {
+                    REQUIRE(got[i] == expected[i]);
+                    continue;
+                }
+                REQUIRE((got[i] & 0xffff0000u) == 0xff000000u);
+                if (!exposed[i]) continue;
+                ++tested;
+                softened += got[i] != expected[i];
+                if (i / w == h / 2) {
+                    lo = std::min(lo, got[i] & 255u);
+                    hi = std::max(hi, got[i] & 255u);
                 }
             }
             readback->Unmap(0, nullptr);
-            if (left || changed) std::printf("Edge test (%g,%g) strength %g, %u/%u unfilled, %u changed\n",
-                                             turn.yaw, turn.pitch, strength, left, holes, changed);
-            REQUIRE(!changed && !left);
-            tested += holes;
+            if (turn.yaw == 0.33f && strength > 0) REQUIRE(hi > lo + 8);
         }
     }
-    REQUIRE(tested > 1000);
-    g_settings.edge_blur = 1.0f;
-    std::printf("Mirrored edges OK: %u pixels, yaw, pitch, corners, HUD, character, disabled and static\n", tested);
+    REQUIRE(tested > 1000 && softened > tested / 2);
+    g_settings.edge_blur = Settings{}.edge_blur;
+    std::printf("Directional edges OK: %u/%u softened, wide pan, HUD, character, disabled and static\n", softened, tested);
     return 0;
 }
 
@@ -3588,15 +4218,24 @@ static int check_fg_inputs(ID3D12CommandQueue* present) {
         REQUIRE(!recent_fg_input(probe, qpc_now(), g_fg.index - 2, true));
         probe.cam.reset = true;
         REQUIRE(!recent_fg_input(probe, qpc_now(), g_fg.index - 1, false));
-        entry.time = qpc_now();
         for (UINT i = 0; i < 6; ++i) {
+            // Fence waits and debug readbacks are not part of a simulated
+            // six-picture burst. Keep its age on a 240 Hz timeline. Check
+            // that reuse did not renew any timestamp before rebasing it.
+            if (i) REQUIRE(f.fg_input_time == entry.time && f.color_time == entry.time && f.mask_time == entry.time);
+            entry.time = qpc_now() - (i + 1) * qpc_freq() / 240;
+            if (i) f.fg_input_time = f.color_time = f.mask_time = entry.time;
             g_fg.cadence.place = i;
             Prep p{};
             p.frame = 100 + group * 6 + i;
             p.w = w;
             p.h = h;
             p.bb = back.Get();
-            REQUIRE(begin_frame(p, st) && p.hud_source == HudSource::dlssg && p.hudless);
+            REQUIRE(begin_frame(p, st));
+            if (p.hud_source != HudSource::dlssg || !p.hudless)
+                std::fprintf(stderr, "FG input group %u picture %u: source %d, entry age %.1f ms, cached %d, index %u/%u, reset %d\n",
+                             group, i, int(p.hud_source), ms_since(entry.time), f.color_ok, f.color_index, p.present_index, p.cam.reset);
+            REQUIRE(p.hud_source == HudSource::dlssg && p.hudless);
             REQUIRE(bool(p.sl_ui.res) == (i == 0) && p.hud_match == (only_alpha ? 1 : 2));
             if (!i) REQUIRE(entry.read_until > g_dev.fence->GetCompletedValue());
             const UINT red = 160 + 100 * i;
@@ -3623,7 +4262,7 @@ static int check_fg_inputs(ID3D12CommandQueue* present) {
             const auto camera = make_cam(p, st);
             REQUIRE(p.hud_used && f.native_ui && camera.blend_ui == g_capture.sdr && f.layer_valid == g_capture.sdr);
             REQUIRE(f.layer_paired == (g_capture.sdr && !only_alpha));
-            REQUIRE(f.mask_time == entry.time && f.color_time == entry.time);
+            REQUIRE(f.mask_time == entry.time && f.color_time == entry.time && f.fg_input_time == entry.time);
             REQUIRE(record_compose(p, color, hud, kNpsr));
             auto sample = [&](ID3D12Resource* tex, D3D12_RESOURCE_STATES state, UINT offset) {
                 D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
@@ -3760,12 +4399,20 @@ static int check_fg_inputs(ID3D12CommandQueue* present) {
 
 static int check_pacing() {
     using namespace r2w;
+    for (int q = 0; q <= 4; ++q) {
+        REQUIRE(presenter_latency(false, q) == 1);
+        REQUIRE(presenter_latency(true, q) == UINT(std::clamp(q, 1, 3)));
+    }
     for (const int hz : {60, 144, 240}) {
         PresenterPacing p;
         const int64_t display = qpc_freq() / hz;
         int64_t t = qpc_freq();
         REQUIRE(!p.configure(0, display) && p.interval == display);
-        REQUIRE(p.begin(t, 2) == t + display && !p.next);
+        REQUIRE(p.begin(t, 2) == t + display && p.next == t + display);
+        for (int i = 1; i <= hz; ++i) {
+            REQUIRE(!p.configure(0, display) && p.next == t + display * i);
+            p.begin(p.next + display / 10, 1);
+        }
         for (const int rate : {1, 120, 240, 360, 480, 500}) {
             const int64_t step = (qpc_freq() + rate / 2) / rate;
             REQUIRE(p.configure(rate, display) && !p.next && p.interval == step);
@@ -3782,18 +4429,17 @@ static int check_pacing() {
             t += step;
         }
         REQUIRE(p.configure(-1, display) && !p.cap && !p.next && p.interval == display);
-        REQUIRE(!p.configure(0, display * 2) && p.begin(t, 2) == t + 2 * display && !p.next);
+        REQUIRE(p.configure(0, display * 2) && p.begin(t, 2) == t + 2 * display && p.next == t + 2 * display);
     }
-    std::puts("Presenter pacing OK: sync, 1-500 fps, 60/144/240 Hz, queue lead, no drift, stall and reset");
+    std::puts("Presenter pacing OK: auto, 1-500 fps, 60/144/240 Hz, queue lead, no drift, stall and reset");
     return 0;
 }
 
-// Exercise the real presenter on a hidden window. Never Present on the DXGI
-// chain here: in a process with RTSS that is exactly the conflict we avoid.
+// Exercise the real HWND presenter on a hidden window, with no RTSS submits.
 static int check_presentation(ID3D12CommandQueue* queue) {
     using namespace r2w;
     REQUIRE(check_pacing() == 0);
-    REQUIRE(g_settings.present_mode == 1 && update_presentation_mode(true));
+    REQUIRE(g_settings.present_mode == 1 && update_presentation_mode(true, false));
     const auto total = g_warp.status().frames_warped;
     CamParams view{};
     view.vfov = 0.8f;
@@ -3803,18 +4449,17 @@ static int check_presentation(ID3D12CommandQueue* queue) {
     PictureWarp own;
     for (int i = 0; i < 16; ++i) own.submitted(view, write_presenter_matrix(matrix, view, qpc_now()));
     REQUIRE(g_warp.status().frames_warped == total + 1);
-    g_rtss_fallback = true;  // simulate an unavailable composition API on the presenter
     for (int i = 0; i < 120; ++i)
-        REQUIRE(!update_presentation_mode(g_settings.present_mode != 0) && !g_overlay_mode && g_rtss_fallback.load());
+        REQUIRE(!update_presentation_mode(g_settings.present_mode != 0, true) && !g_overlay_mode && g_rtss_fallback.load());
     REQUIRE(g_settings.present_mode == 1 && !update_presentation_mode(false) && !g_rtss_fallback.load());
     PictureWarp band;
     band.submitted(view, write_matrix_view(matrix, view, game_view(qpc_now(), view, GameTarget{}, 0, 0)));
     REQUIRE(g_warp.status().frames_warped == total + 2);
-    REQUIRE(update_presentation_mode(true) && g_overlay_mode);
+    REQUIRE(update_presentation_mode(true, false) && g_overlay_mode);
     REQUIRE(!update_presentation_mode(false));
     REQUIRE(g_warp.status().frames_warped == total + 2);
     std::puts("Warp counter OK: no FG, static view, 16 refreshes counted once, presentation switch and fallback");
-    std::puts("RTSS fallback OK: 120 game frames, preference retained, manual retry");
+    std::puts("RTSS fallback OK: 120 game frames, preference retained, mode switch");
     struct Window {
         HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"STATIC", L"Reflex2Warp check", WS_POPUP,
                                     0, 0, 64, 32, nullptr, nullptr, nullptr, nullptr);
@@ -3829,38 +4474,30 @@ static int check_presentation(ID3D12CommandQueue* queue) {
     c.height = 32;
     c.format = DXGI_FORMAT_R10G10B10A2_UNORM;
     char why[320]{};
-    if (!o.ensure(c, why, sizeof(why))) {
-        std::printf("Presentation skipped: %s\n", why);
+    if (Overlay::rtss_loaded()) {
+        std::puts("RTSS loaded, skipping HWND driver exercise");
         return 0;
     }
-    REQUIRE(o.matches(c) && o.swapchain() && !o.composed() && o.current_back_buffer());
-    const bool rtss = Overlay::rtss_loaded();
-    if (rtss) REQUIRE(o.present(0) == S_FALSE && o.present(0, false) == S_FALSE);
-    c.composition = true;
-    REQUIRE(!o.matches(c));
-    if (!o.ensure(c, why, sizeof(why))) {
-        std::printf("Windows composition unavailable: %s\n", why);
-        REQUIRE(!o.matches(c) && !o.swapchain() && !o.composed());
-        return 0;
-    }
+    REQUIRE(o.ensure(c, why, sizeof(why)));
+    REQUIRE(o.matches(c) && o.swapchain() && o.current_back_buffer() && !o.track());
     Slot& slot = g_dev.slots[0];
     for (int i = 0; i < 18; ++i) {
-        c.latency = 1 + i % 3;
-        REQUIRE(o.matches(c));  // target times can change without rebuilding
+        if (i == 3) {
+            c.height += 8;
+            REQUIRE(!o.matches(c) && o.ensure(c, why, sizeof(why)));
+        }
         if (i == 6 || i == 12) {
             c.width += 8;
             c.format = i == 6 ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
             if (i == 12) c.color_space = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
             REQUIRE(!o.matches(c) && o.ensure(c, why, sizeof(why)));
         }
-        REQUIRE(o.matches(c) && !o.swapchain() && o.composed());
-        const bool sync = i % 6 < 2 || i % 6 == 5;
-        const HRESULT tick = o.wait_composition(sync);
-        if (tick == DXGI_STATUS_OCCLUDED) {
-            std::printf("Windows composition paused after %d frames (no display tick or free texture)\n", i);
-            return 0;
-        }
-        REQUIRE(tick == S_OK);
+        REQUIRE(o.matches(c) && o.swapchain());
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        HWND hwnd = nullptr;
+        REQUIRE(SUCCEEDED(o.swapchain()->GetHwnd(&hwnd)) && hwnd && hwnd != c.game);
+        REQUIRE(SUCCEEDED(o.swapchain()->GetDesc1(&desc)) && desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD);
+        REQUIRE(!(desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT));
         auto* back = o.current_back_buffer();
         REQUIRE(back && back->GetDesc().Width == c.width && back->GetDesc().Height == c.height && back->GetDesc().Format == o.format());
         REQUIRE(SUCCEEDED(slot.allocator->Reset()) && SUCCEEDED(slot.list->Reset(slot.allocator.Get(), nullptr)));
@@ -3874,16 +4511,16 @@ static int check_presentation(ID3D12CommandQueue* queue) {
         REQUIRE(SUCCEEDED(list->Close()));
         ID3D12CommandList* lists[] = {slot.exec};
         queue->ExecuteCommandLists(1, lists);
-        REQUIRE(o.present(qpc_now() + (c.latency - 1) * qpc_freq() / (sync ? 240 : 480), sync) == S_OK);
+        const HRESULT hr = o.present();
+        REQUIRE(hr == S_OK || hr == DXGI_STATUS_OCCLUDED || hr == S_FALSE);
         slot.fence_value = ++g_dev.fence_next;
         REQUIRE(SUCCEEDED(queue->Signal(g_dev.fence.Get(), slot.fence_value)));
         wait_idle();
         REQUIRE(g_dev.fence->GetCompletedValue() == slot.fence_value && g_dev.dev->GetDeviceRemovedReason() == S_OK);
     }
     o.destroy();
-    REQUIRE(!o.composed() && !o.swapchain() && !o.current_back_buffer());
-    std::printf("Presentation OK: DXGI to Windows composition, 10/8/16-bit, resize, latency 1-3, RTSS present guard %s\n",
-                rtss ? "tested" : "not loaded");
+    REQUIRE(!o.swapchain() && !o.current_back_buffer());
+    std::puts("Presentation OK: HWND flip discard, 10/8/16-bit, resize, no waitable swap chain");
     return 0;
 }
 
@@ -4223,12 +4860,15 @@ static int check_ue4_timeline() {
     return 0;
 }
 
+int check_input();
+
 int main() {
     using namespace r2w;
     REQUIRE(check_ngx_order() == 0);
     REQUIRE(check_module_folders() == 0);
     REQUIRE(check_far_hooks() == 0);
     REQUIRE(check_helper_launch() == 0);
+    REQUIRE(check_input() == 0);
     ComPtr<ID3D12Debug> debug;
     if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
     ComPtr<ID3D12Device> device;
@@ -4249,6 +4889,7 @@ int main() {
     REQUIRE(check_fg_depth_queues(queue.Get()) == 0);
     REQUIRE(check_fg_inputs(queue.Get()) == 0);
     REQUIRE(check_character(queue.Get()) == 0);
+    REQUIRE(check_moving_layers(queue.Get()) == 0);
     REQUIRE(check_transient_hud(queue.Get()) == 0);
     REQUIRE(check_transient_hud(queue.Get(), true) == 0);
     constexpr UINT w = 32, h = 16;
@@ -4480,7 +5121,9 @@ int main() {
     REQUIRE(check_ue4_timeline() == 0);
     REQUIRE(check_sl_constants(legacy_depth.Get(), legacy_scene.Get()) == 0);
     REQUIRE(check_slow_fg() == 0);
+    REQUIRE(check_presenter_mouse() == 0);
     REQUIRE(check_fg_mouse() == 0);
+    REQUIRE(check_off_axis_camera() == 0);
     if (messages) {
         bool ok = true;
         for (UINT64 i = 0; i < messages->GetNumStoredMessages(); ++i) {

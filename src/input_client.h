@@ -1,5 +1,5 @@
 #pragma once
-// The add-on's side of the mouse helper (see input_shared.h).
+// In-process mouse input with a shared-memory fallback (see input_shared.h).
 #include "common.h"
 #include "input_shared.h"
 #include <atomic>
@@ -17,23 +17,23 @@ DWORD launch_process(const std::wstring& exe, std::wstring cmdline, const std::w
 
 class InputClient {
 public:
-    // Starts the Raw Input reader, reflex2warp_input.exe next to the add-on.
+    // Called after hooks::init, outside the loader lock.
     bool start();
+    void suspend();  // release the window and restore registration before device teardown
     void stop();
     // Only the present thread checks the process. The overlay reads the published result.
     void poll();
-    bool alive() const { return status_.load() == kRunning; }
-    // Running sums of raw mouse counts (right/down positive).
-    void read(int64_t& x, int64_t& y) const {
-        if (!shared_) { x = y = 0; return; }
-        x = shared_->acc_x;
-        y = shared_->acc_y;
-    }
-    int64_t events() const { return shared_ ? shared_->events : 0; }
-    int64_t last_event_qpc() const { return shared_ ? shared_->last_qpc : 0; }
-    const char* status() const { return status_.load(); }
+    bool in_process_active() const;
+    bool alive() const { return in_process_active() || status_.load() == kRunning; }
+    // Latest arrival for Latewarp, last successful RID_INPUT reads for the rendered camera.
+    void read(int64_t& x, int64_t& y) const;
+    void read_consumed(int64_t& x, int64_t& y) const;
+    int64_t events() const;
+    int64_t last_event_qpc() const;
+    const char* status() const { return in_process_active() ? "running (in-process Raw Input)" : status_.load(); }
 
 private:
+    bool start_helper();
     HANDLE mapping_ = nullptr;
     InputShared* shared_ = nullptr;
     HANDLE process_ = nullptr;

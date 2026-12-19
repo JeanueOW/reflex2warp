@@ -1,10 +1,7 @@
 #pragma once
 // Memory shared between the add-on (inside the game) and reflex2warp_input.exe.
 //
-// Raw-input registration is per process: if the add-on registered a raw-input mouse window inside the
-// game, the game's own registration would be replaced and the game would stop seeing the mouse. So a
-// tiny helper process registers instead (RIDEV_INPUTSINK, never in the foreground) and adds every
-// relative mouse motion to two counters here, at the moment Windows delivers it.
+// Fallback when the game has no compatible per-message mouse registration.
 #include <cstdint>
 
 namespace r2w {

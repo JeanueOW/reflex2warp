@@ -1377,7 +1377,7 @@ void on_marker(uint32_t type, uint64_t frame) {
         // (INPUT_SAMPLE comes after SIMULATION_START of the same frame and replaces it)
         g_input_markers = true;
         int64_t x, y;
-        g_input.read(x, y);
+        g_input.read_consumed(x, y);
         FrameRef& r = g_refs[frame % 64];
         r.frame.store(0, std::memory_order_relaxed);
         r.x.store(x, std::memory_order_relaxed);
