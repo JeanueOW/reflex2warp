@@ -102,7 +102,8 @@ void ignore_markers_on_this_thread();
 
 // The mouse counts (and when they were read) at the input marker of the frame with this index (the
 // Streamline frame token), if it is among the recent ones.
-bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc);
+bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc,
+               int64_t* lx = nullptr, int64_t* ly = nullptr);
 
 // The index of the frame being presented (its PRESENT_START marker, the same number as its Streamline
 // frame token). Frame generation can distribute presents across several worker threads.

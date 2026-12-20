@@ -1,5 +1,6 @@
 // Test the real packet and registration handlers with synthetic reports.
 // Do not install input hooks or change the user's mouse registration.
+#define R2W_TEST_READER
 #include "../src/input_client.cpp"
 
 #define REQUIRE(x) do { if (!(x)) { std::fprintf(stderr, "Mouse test failed at line %d: %s\n", __LINE__, #x); return 1; } } while (0)
@@ -94,11 +95,47 @@ int check_input() {
     REQUIRE(read(seventh, RID_INPUT, &out) == bytes);
     g_input.read_consumed(x, y);
     REQUIRE(x == 0 && y == 0);
+    // At 10 counts/ms a 50% share of 20 ms advances the camera by 100 counts.
+    {
+        g_ahead.share = 0.5f;
+        g_ahead.follows = g_ahead.trust_x = true;
+        g_ahead.yaw = 0.001f;
+        const auto ms = qpc_freq() / 1000;
+        g_ahead.reach = 20 * ms;
+        const auto now = qpc_now();
+        g_ahead.able = now;
+        m.lLastX = 10;
+        m.lLastY = 0;
+        HRAWINPUT last{};
+        for (int i = 6; i >= 0; --i) last = send(now - i * ms);
+        REQUIRE(read(last, RID_INPUT, &out) == bytes && out.data.mouse.lLastX == 110);
+        g_input.read_consumed(x, y);
+        REQUIRE(x == 170 && y == 0);
+        const auto first = out;
+        REQUIRE(read(last, RID_INPUT, &out) == bytes && !std::memcmp(&first, &out, bytes));
+        send(now + ms);
+        REQUIRE(g_ahead.x == 100);
+        REQUIRE(lead_target(now + 10 * ms).x == 0);
+        // Advance the reports' clock without sleeping in the test.
+        for (auto& report : mouse.arrivals) if (report.t) report.t -= 10 * ms;
+        const auto settle = reinterpret_cast<HRAWINPUT>(settle_packet(now, RIM_INPUT));
+        REQUIRE(read(settle, RID_INPUT, &out) == bytes && out.data.mouse.lLastX == -100);
+        g_input.read_consumed(x, y);
+        REQUIRE(!g_ahead.x && x == 80 && y == 0 && mouse.acc_x == x);
+        g_ahead.share = 0;
+        REQUIRE(read(send(now), RID_INPUT, &out) == bytes && out.data.mouse.lLastX == 10);
+        // The GPU gate check shares this client and expects the original zero origin.
+        m.lLastX = -90;
+        REQUIRE(read(send(now), RID_INPUT, &out) == bytes && mouse.acc_x == 0);
+        g_ahead.follows = g_ahead.trust_x = false;
+        g_ahead.reach = g_ahead.able = 0;
+        g_ahead.yaw = 0;
+    }
     restore_mouse();
     REQUIRE(!g_input.in_process_active() && !captured[0].hwndTarget && captured[0].dwFlags == RIDEV_NOLEGACY);
     mouse.enabled = false;
     mouse.window = nullptr;
     register_devices = nullptr;
-    std::puts("Raw Input OK: registration, buttons, wheel, absolute motion, size, header, short buffer, duplicate, reordered and skipped reads, timeout, re-registration");
+    std::puts("Raw Input OK: registration, buttons, wheel, absolute motion, size, header, short buffer, duplicate, reordered and skipped reads, timeout, re-registration, Draw Ahead and settle");
     return 0;
 }

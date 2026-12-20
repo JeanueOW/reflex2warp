@@ -15,6 +15,16 @@ std::string hook_owner(const void* function);
 // input_client.cpp). The new process's DLL search prefers System32. Returns ERROR_SUCCESS or the Windows error.
 DWORD launch_process(const std::wstring& exe, std::wstring cmdline, const std::wstring& folder, PROCESS_INFORMATION& pi);
 
+struct DrawAhead {
+    std::atomic<float> share{0}, yaw{0}, pitch{0}, angle{0};
+    std::atomic<bool> vertical{false}, follows{false}, calibrating{false}, trust_x{false}, trust_y{false};
+    std::atomic<int64_t> reach{0}, lag{0}, able{0}, x{0}, y{0}, settles{0};
+    double ahead() const { return double(share.load()) * reach.load() - lag.load(); }
+    int pause(int64_t now) const;
+    static const char* reason(int i);
+};
+extern DrawAhead g_ahead;
+
 class InputClient {
 public:
     // Called after hooks::init, outside the loader lock.
@@ -27,7 +37,8 @@ public:
     bool alive() const { return in_process_active() || status_.load() == kRunning; }
     // Latest arrival for Latewarp, last successful RID_INPUT reads for the rendered camera.
     void read(int64_t& x, int64_t& y) const;
-    void read_consumed(int64_t& x, int64_t& y) const;
+    void read_consumed(int64_t& x, int64_t& y, int64_t* lx = nullptr, int64_t* ly = nullptr) const;
+    void lead(int64_t& x, int64_t& y) const { x = g_ahead.x; y = g_ahead.y; }
     int64_t events() const;
     int64_t last_event_qpc() const;
     const char* status() const { return in_process_active() ? "running (in-process Raw Input)" : status_.load(); }

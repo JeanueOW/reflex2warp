@@ -13,6 +13,9 @@ struct Settings {
     // How warped frames are shown.
     int present_mode = 1;      // 1: own presentation in an overlay; 0: in the game's frames
     int present_fps_cap = 0;   // 0: display refresh; positive: manual submissions per second, even above refresh
+    float draw_ahead = 0.70f;
+    bool draw_vertical = false;
+    int ahead_more = 0x21, ahead_less = 0x22;  // Page Up / Page Down
     // Without FG, own presentation buffers matched mouse turns by at most 8.3 ms at 0.
     // At 1, use live counts and allow corrections up to max_angle.
     float latency_reduction = 0.0f;

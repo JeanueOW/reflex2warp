@@ -280,6 +280,19 @@ void draw_overlay(reshade::api::effect_runtime*) {
                 ImGui::TextWrapped("0%% fills in camera motion between game frames. Higher values aim closer to the latest input "
                                    "and may stretch edges and the HUD. Direct DLSS limits prediction to reduce sudden jumps.");
         }
+        if (ImGui::SliderFloat("Draw ahead", &s.draw_ahead, 0, 2, "%.2f", 0)) {
+            s.draw_ahead = std::round(std::clamp(s.draw_ahead, 0.0f, 2.0f) * 100) / 100;
+            g_ahead.share = s.draw_ahead;
+            changed(true);
+        }
+        changed(ImGui::Checkbox("Draw ahead vertically too", &s.draw_vertical));
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game may discard motion at vertical limits. Returning it can bounce the view back.");
+        if (const int paused = g_ahead.pause(qpc_now()))
+            ImGui::TextWrapped("Draw ahead: paused (%s)", DrawAhead::reason(paused));
+        else
+            ImGui::TextWrapped("Draw ahead: %.2f, leading %.1f deg (%.2f x %.1f ms - %.1f ms = %.1f ms ahead)",
+                s.draw_ahead, std::hypot(double(g_ahead.x) * g_ahead.yaw, double(g_ahead.y) * g_ahead.pitch) * 57.29578,
+                s.draw_ahead, qpc_ms(g_ahead.reach), qpc_ms(g_ahead.lag), qpc_ms(int64_t(g_ahead.ahead())));
     }
 
     draw_third_person_settings(s);

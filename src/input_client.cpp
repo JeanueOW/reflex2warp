@@ -1,6 +1,9 @@
 #include "input_client.h"
 #include "hooks.h"
 #include <mutex>
+#include <algorithm>
+#include <cmath>
+#include <intrin.h>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -10,6 +13,26 @@
 namespace r2w {
 
 InputClient g_input;
+DrawAhead g_ahead;
+
+int DrawAhead::pause(int64_t now) const {
+    if (!(share > 0)) return 1;
+    if (!g_input.in_process_active()) return 2;
+    if (calibrating) return 3;
+    if (!able || now - able > qpc_freq() / 4) return 4;
+    if (!follows) return 5;
+    if (!trust_x && !(vertical && trust_y && std::isfinite(angle.load()))) return 6;
+    // The original caps reach at 100 ms. At 26-46 fps input to warp can take 65-110 ms.
+    if (reach < qpc_freq() / 1000 || reach > qpc_freq() / 5) return 7;
+    return ahead() > 0 ? 0 : 8;
+}
+
+const char* DrawAhead::reason(int i) {
+    static const char* names[] = {"active", "off", "mouse not read in-process (helper or buffered Raw Input)",
+        "calibrating", "warp idle", "camera does not follow the mouse", "sensitivity not measured yet",
+        "reach unknown or out of range", "latency setting aims at older input"};
+    return names[i];
+}
 
 namespace {
 
@@ -142,8 +165,15 @@ struct MousePacket {
     uintptr_t token = 0;
     int64_t qpc = 0;
     int64_t sum_x = 0, sum_y = 0;
+    bool decided = false;
 };
+struct Arrival { int64_t t, x, y; };
 struct MouseReader {
+    Arrival arrivals[4096]{};
+    uint64_t newest = 0;
+    RAWINPUTHEADER last_header{};
+    uintptr_t pending = 0;
+    int64_t posted = 0;
     std::atomic<bool> active{false};
     std::atomic<int64_t> acc_x{0}, acc_y{0}, game_consumed_x{0}, game_consumed_y{0}, last_qpc{0}, events{0};
     std::atomic<int64_t> last_consumed_qpc{0};
@@ -181,6 +211,12 @@ struct MouseReader {
             offset_x = x - (shared ? shared->acc_x : 0);
             offset_y = y - (shared ? shared->acc_y : 0);
         }
+        if (!local) {
+            const auto xlead = g_ahead.x.exchange(0), ylead = g_ahead.y.exchange(0);
+            if (xlead || ylead) logf(Log::warning, "Draw ahead: mouse released with unreturned counts %lld, %lld", xlead, ylead);
+        }
+        pending = newest = 0;
+        arrivals[0] = {0, x, y};
         active = local;
     }
 } mouse;
@@ -189,11 +225,69 @@ decltype(&RegisterRawInputDevices) register_devices = nullptr;
 decltype(&GetRawInputData) get_data = nullptr;
 decltype(&GetRawInputBuffer) get_buffer = nullptr;
 
+// From chasmlol/reflex2-framewarp-reshade (MIT), framewarp.cpp:2277-2339.
+// At the game's read the pump already has the queued reports. Predict only beyond them.
+struct Lead { int64_t x = 0, y = 0; };
+Lead lead_target(int64_t now) {
+    auto& a = g_ahead;
+    const auto n = mouse.newest;
+    if (!n || a.pause(now)) return {};
+    const auto& ring = mouse.arrivals;
+    const auto& last = ring[n % 4096];
+    const int64_t window = qpc_freq() / 200;
+    const auto gap = last.t - std::min(last.t, ring[(n - 1) % 4096].t);
+    const auto hold = gap < qpc_freq() / 40 ? std::max(window, gap + gap / 2) : window;
+    if (now - last.t > hold) return {};
+    auto from = n;
+    while (from && n - from < 2048 && ring[from % 4096].t + window - qpc_freq() / 2000 > last.t) --from;
+    auto span = last.t - std::min(last.t, ring[from % 4096].t);
+    if (from == n || !span || span > 4 * window) {
+        from = n - 1;
+        span = window;
+    }
+    const auto& then = ring[from % 4096];
+    const double ahead = a.ahead();
+    if (!(ahead > 0)) return {};
+    auto predict = [&](int64_t counts, double scale, double angle) -> int64_t {
+        if (!std::isfinite(scale) || std::abs(scale) < 1e-9) return 0;
+        double turn = std::clamp(double(counts) / span * ahead * scale, -0.35, 0.35);
+        turn = std::clamp(angle + turn, -1.4, 1.4) - angle;
+        return std::abs(turn) < 1e-6 ? 0 : std::llround(turn / scale);
+    };
+    Lead result;
+    if (a.trust_x) result.x = predict(last.x - then.x, a.yaw, 0);
+    // Most turning is horizontal. A game can discard excess pitch at an unknown
+    // limit, so returning it would bounce away from the limit. Vertical is opt-in.
+    const double angle = a.angle;
+    if (a.vertical && a.trust_y && std::abs(angle) <= 1.4)
+        result.y = predict(last.y - then.y, a.pitch, angle);
+    return result;
+}
+
+// ReShade probes WM_INPUT before dispatch, even in menus that ignore it.
+// From chasmlol/reflex2-framewarp-reshade (MIT), framewarp.cpp:3425-3452.
+bool game_reader(void* caller) {
+#ifdef R2W_TEST_READER
+    return true;
+#else
+    thread_local void* previous = nullptr;
+    thread_local bool game = false;
+    if (previous != caller) {
+        MEMORY_BASIC_INFORMATION info{};
+        VirtualQuery(caller, &info, sizeof(info));
+        auto mod = static_cast<HMODULE>(info.AllocationBase);
+        game = mod != self_module() && (info.Type != MEM_IMAGE || !module_export(mod, "ReShadeRegisterAddon"));
+        previous = caller;
+    }
+    return game;
+#endif
+}
+
 UINT WINAPI on_get_raw_input_data(HRAWINPUT handle, UINT command, LPVOID data, PUINT size, UINT header) {
     const uintptr_t token = reinterpret_cast<uintptr_t>(handle);
     if ((token & kTagMask) != kTag) return get_data(handle, command, data, size, header);
     std::lock_guard<std::mutex> lock(mouse.mutex);
-    const auto& packet = mouse.packets[token % kPackets];
+    auto& packet = mouse.packets[token % kPackets];
     if (packet.token != token || !size || header != sizeof(RAWINPUTHEADER) || (command != RID_HEADER && command != RID_INPUT)) {
         SetLastError(ERROR_INVALID_HANDLE);
         return UINT(-1);
@@ -207,6 +301,17 @@ UINT WINAPI on_get_raw_input_data(HRAWINPUT handle, UINT command, LPVOID data, P
         *size = bytes;
         SetLastError(ERROR_INSUFFICIENT_BUFFER);
         return UINT(-1);
+    }
+    if (command == RID_INPUT && !packet.decided && mouse.active && (token & ~kTagMask) >= mouse.first &&
+        game_reader(_ReturnAddress())) {
+        packet.decided = true;
+        if (mouse.pending == token) mouse.pending = 0;
+        auto& m = packet.raw.data.mouse;
+        if (!(m.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+            const Lead target = lead_target(qpc_now());
+            m.lLastX += LONG(target.x - g_ahead.x.exchange(target.x));
+            m.lLastY += LONG(target.y - g_ahead.y.exchange(target.y));
+        }
     }
     std::memcpy(data, &packet.raw, bytes);
     const uintptr_t packet_seq = token & ~kTagMask;
@@ -276,6 +381,8 @@ uintptr_t store_packet(const RAWINPUT& raw, int64_t now) {
     if (!(m.usFlags & MOUSE_MOVE_ABSOLUTE)) {
         mouse.acc_x += m.lLastX;
         mouse.acc_y += m.lLastY;
+        mouse.arrivals[++mouse.newest % 4096] = {now, mouse.acc_x.load(), mouse.acc_y.load()};
+        mouse.last_header = raw.header;
     }
     mouse.packets[token % kPackets] = {raw, token, now, mouse.acc_x.load(), mouse.acc_y.load()};
     mouse.last_qpc = now;
@@ -283,17 +390,32 @@ uintptr_t store_packet(const RAWINPUT& raw, int64_t now) {
     return token;
 }
 
-void forward_mouse(UINT msg, WPARAM wp, LPARAM lp) {
+uintptr_t settle_packet(int64_t now, WPARAM wp) {
+    RAWINPUT raw{};
+    raw.header = mouse.last_header;
+    raw.header.wParam = wp;
+    const uintptr_t token = kTag | ++mouse.seq;
+    mouse.packets[token % kPackets] = {raw, token, now, mouse.acc_x.load(), mouse.acc_y.load()};
+    return token;
+}
+
+void forward_mouse(UINT msg, WPARAM wp, LPARAM lp, bool settle = false) {
     RAWINPUT raw{};
     UINT bytes = sizeof(raw);
     const int64_t now = qpc_now();
-    if (msg == WM_INPUT) {
+    if (!settle && msg == WM_INPUT) {
         const UINT read = get_data(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, &raw, &bytes, sizeof(RAWINPUTHEADER));
         if (read == UINT(-1) || read < sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) || raw.header.dwSize != read ||
             raw.header.dwType != RIM_TYPEMOUSE) return;
     }
     std::lock_guard<std::mutex> lock(mouse.mutex);
     if (!mouse.active) return;
+    if (settle) {
+        if (!mouse.newest || now - mouse.last_qpc < qpc_freq() / 1000 ||
+            (mouse.pending && now - mouse.posted < qpc_freq() / 10)) return;
+        const auto goal = lead_target(now);
+        if (goal.x == g_ahead.x && goal.y == g_ahead.y) return;
+    }
     HWND target = mouse.game.hwndTarget;
     if (!target) {
         GUITHREADINFO info{sizeof(info)};
@@ -313,6 +435,15 @@ void forward_mouse(UINT msg, WPARAM wp, LPARAM lp) {
     GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
     if (foreground != pid && !(mouse.game.dwFlags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return;
     wp = foreground == pid ? RIM_INPUT : RIM_INPUTSINK;
+    if (settle) {
+        const auto token = settle_packet(now, wp);
+        if (PostMessageW(target, WM_INPUT, wp, LPARAM(token))) {
+            mouse.pending = token;
+            mouse.posted = now;
+            ++g_ahead.settles;
+        }
+        return;
+    }
     raw.header.wParam = wp;
     const uintptr_t token = store_packet(raw, now);
     if (!PostMessageW(target, WM_INPUT, wp, static_cast<LPARAM>(token))) {
@@ -337,7 +468,17 @@ DWORD WINAPI mouse_thread(void* ready) {
     SetEvent(static_cast<HANDLE>(ready));
     if (mouse.window) {
         MSG msg{};
-        while (MsgWaitForMultipleObjectsEx(1, &mouse.quit, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 + 1) {
+        HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        HANDLE waits[] = {mouse.quit, timer};
+        for (;;) {
+            const bool tick = mouse.active && (g_ahead.x || g_ahead.y || (g_ahead.share > 0 && ms_since(mouse.last_qpc) < 50));
+            LARGE_INTEGER due{};
+            due.QuadPart = -10000;
+            const bool armed = tick && timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+            const DWORD wake = MsgWaitForMultipleObjectsEx(armed ? 2 : 1, waits, tick && !armed ? 1 : INFINITE,
+                                                          QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if (wake == WAIT_OBJECT_0 || wake == WAIT_FAILED) break;
+            if (wake == WAIT_TIMEOUT || (armed && wake == WAIT_OBJECT_0 + 1)) forward_mouse(WM_INPUT, 0, 0, true);
             while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) {
                     SetEvent(mouse.quit);
@@ -346,6 +487,7 @@ DWORD WINAPI mouse_thread(void* ready) {
                 DispatchMessageW(&msg);
             }
         }
+        if (timer) CloseHandle(timer);
         DestroyWindow(mouse.window);
     }
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
@@ -415,12 +557,18 @@ void InputClient::read(int64_t& x, int64_t& y) const {
     }
 }
 
-void InputClient::read_consumed(int64_t& x, int64_t& y) const {
+void InputClient::read_consumed(int64_t& x, int64_t& y, int64_t* lx, int64_t* ly) const {
     // Ignore a stale game baseline while reports arrive without any new reads.
     if (in_process_active() && qpc_ms(mouse.last_qpc.load() - mouse.last_consumed_qpc.load()) <= 150.0) {
         x = mouse.game_consumed_x;
         y = mouse.game_consumed_y;
     } else read(x, y);
+    int64_t dx, dy;
+    lead(dx, dy);
+    x += dx;
+    y += dy;
+    if (lx) *lx = dx;
+    if (ly) *ly = dy;
 }
 
 int64_t InputClient::events() const {

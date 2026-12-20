@@ -1353,7 +1353,7 @@ PfnSetMarker g_marker_orig = nullptr;
 
 struct FrameRef {
     std::atomic<uint64_t> frame{0};
-    std::atomic<int64_t> x{0}, y{0}, qpc{0};
+    std::atomic<int64_t> x{0}, y{0}, qpc{0}, lx{0}, ly{0};
 };
 FrameRef g_refs[64];
 std::mutex g_present_mutex;
@@ -1377,9 +1377,12 @@ void on_marker(uint32_t type, uint64_t frame) {
         // (INPUT_SAMPLE comes after SIMULATION_START of the same frame and replaces it)
         g_input_markers = true;
         int64_t x, y;
-        g_input.read_consumed(x, y);
+        int64_t lx, ly;
+        g_input.read_consumed(x, y, &lx, &ly);
         FrameRef& r = g_refs[frame % 64];
         r.frame.store(0, std::memory_order_relaxed);
+        r.lx = lx;
+        r.ly = ly;
         r.x.store(x, std::memory_order_relaxed);
         r.y.store(y, std::memory_order_relaxed);
         r.qpc.store(qpc_now(), std::memory_order_relaxed);
@@ -1505,12 +1508,15 @@ void set_own_handle(const NVSDK_NGX_Handle* handle) { g_own_handle = handle; }
 
 void ignore_markers_on_this_thread() { t_ignore_markers = true; }
 
-bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc) {
+bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc,
+               int64_t* lx, int64_t* ly) {
     for (const FrameRef& r : g_refs) {
         const uint64_t f = r.frame.load(std::memory_order_acquire);
         if (!f || uint32_t(f) != index) continue;
         const int64_t t = r.qpc.load(std::memory_order_relaxed);
         if (ms_since(t) > 500.0) return false;
+        if (lx) *lx = r.lx;
+        if (ly) *ly = r.ly;
         acc_x = r.x.load(std::memory_order_relaxed);
         acc_y = r.y.load(std::memory_order_relaxed);
         qpc = t;

@@ -66,6 +66,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 |---|---|
 | Presentation | **Own presentation**（默认）按显示器刷新率或手动设定的频率更新视角。**In the game's frames** 对游戏和帧生成提供的每张画面最多 warp 一次，保持原有的输出帧率。 |
 | Latency reduction | 只在关闭帧生成时生效。独立呈现下，匹配到当前画面的鼠标转向在 0% 时就会使用最新输入，调高可增大修正幅度。游戏帧内模式下，0% 最多追一个游戏帧的新输入，100% 追到最新输入。 |
+| Draw ahead | 默认 0.70。Page Up / Page Down 每次增减 0.10。停手时如果镜头转过头，请调低。 |
 | **Third-person games → Reduce character ghosting** | 默认勾选。利用游戏深度和第三人称环绕距离，减轻转动镜头或横移时的人物滑动和重影。手动开启的第一人称武器遮罩优先生效。 |
 | **Third-person games → Smooth background motion as you move** | 默认关闭。第三人称游戏需要勾选此项，走路、跑步和横移时背景才会平滑移动。关闭时只修正镜头转动。 |
 | Advanced → Presentation → Warp submissions per second | 仅独立呈现生效。默认 0 跟随显示器，手动可设 1–500。在 240 Hz 屏幕上可试 360 或 480。提交频率越高，GPU 开销越大。 |
@@ -90,6 +91,12 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | Show (Debug) | 洋红色标出 HUD，绿色标出人物或武器遮罩。选好后关掉 ReShade 菜单查看。 |
 
 `Reflex2Warp.ini` 里还有 `PresentMode`（1 独立呈现 / 0 游戏帧内）、`PresentFpsCap`（0 跟随显示器，面板范围 1–500）、`PresentLowLatencyQueue`、`PresentQueuedFrames`（1–3）、`LatencyReduction`（0–1）、`FollowGameCamera`、`WarpMovement`（1/0）、`WarpMovementThirdPerson`（1/0）、`ProtectCharacter`（1/0，默认 1）、`FrameGenerationSupport`（1/0）、`EdgeBlur`（0–2）、`NearExclusion`、`SensitivityAuto`、`TraceKey`（默认 121 = F10）。
+
+### Draw ahead
+
+转动镜头时，插件用最近约 5 毫秒的鼠标报告估算速度。预测时间等于输入到 Warp 的耗时乘以设定比例，再减去 Latency reduction 带来的采样延迟。游戏绘制的视角越接近最终视角，Warp 需要修正的角度就越小，画面边缘露出的部分也越少。设为 0 可关闭。
+
+插件修改游戏读取的相对鼠标报告，因此游戏自己的镜头和瞄准方向都会提前。停手后，插件会精确扣回多加的计数。任何通过插件进程内 Raw Input 路径读取鼠标的引擎都能使用此功能。辅助进程和缓冲式 Raw Input 不支持预测，手柄也不参与预测。**Draw ahead vertically too** 默认关闭，因为游戏可能丢弃超过俯仰上限或下限的移动量，扣回时镜头就会回弹。
 
 ### 如何看提交频率和相机来源
 

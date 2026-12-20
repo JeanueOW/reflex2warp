@@ -110,6 +110,7 @@ std::atomic<int> g_sens_yaw_n{0}, g_sens_pitch_n{0};
 
 struct MouseSample {
     int64_t qpc = 0, x = 0, y = 0;
+    int64_t lx = 0, ly = 0;
     MouseTravel travel;  // cumulative absolute counts, independent of ring wrap
     void advance(int64_t nx, int64_t ny) {
         travel.x += std::fabs(double(nx) - double(x));
@@ -373,9 +374,9 @@ void release_ue4() {
 void on_constants(const FrameCam& c) {
     // The mouse position this frame was rendered with: read at its Reflex simulation-start (or input-sample)
     // marker when the game sends them, else now.
-    int64_t x = 0, y = 0, marker_qpc = 0;
-    const bool marker = c.has_index && g_settings.use_markers && hooks::frame_ref(c.index, x, y, marker_qpc);
-    if (!marker) g_input.read_consumed(x, y);
+    int64_t x = 0, y = 0, marker_qpc = 0, lx = 0, ly = 0;
+    const bool marker = c.has_index && g_settings.use_markers && hooks::frame_ref(c.index, x, y, marker_qpc, &lx, &ly);
+    if (!marker) g_input.read_consumed(x, y, &lx, &ly);
     std::lock_guard<std::mutex> lock(g_mutex);
     // Don't extrapolate the previous shot through a direct camera's cut or projection change.
     // Filtering the new sample out of motion_at would still leave the old velocity available.
@@ -409,6 +410,8 @@ void on_constants(const FrameCam& c) {
         g_frames[slot].shot = g_prev.valid && c.qpc - g_prev.qpc <= qpc_freq() / 10 ? g_prev.shot : c.qpc;
     g_frames[slot].valid = true;
     g_frames[slot].input_qpc = marker ? marker_qpc : c.qpc;
+    g_frames[slot].input_lead_x = lx;
+    g_frames[slot].input_lead_y = ly;
     g_frames[slot].input_x = x;
     g_frames[slot].input_y = y;
     g_frames[slot].input_marker = marker;
@@ -993,7 +996,7 @@ void clear_mouse_history() {
     g_mouse_next = g_mouse_n = 0;
 }
 
-void record_mouse(int64_t qpc, int64_t x, int64_t y) {
+void record_mouse(int64_t qpc, int64_t x, int64_t y, int64_t lx, int64_t ly) {
     std::lock_guard<std::mutex> lock(g_mouse_mutex);
     MouseSample s{qpc, x, y};
     if (g_mouse_n) {
@@ -1002,6 +1005,8 @@ void record_mouse(int64_t qpc, int64_t x, int64_t y) {
         s.qpc = qpc;
         s.advance(x, y);
     }
+    s.lx = lx;
+    s.ly = ly;
     g_mouse[g_mouse_next] = s;
     g_mouse_next = (g_mouse_next + 1) % kMouse;
     g_mouse_n = std::min(g_mouse_n + 1, kMouse);
@@ -1038,6 +1043,17 @@ static bool mouse_at_locked(int64_t qpc, MouseSample& out, bool* sampled = nullp
     out.qpc = qpc;
     out.advance(a.x + std::llround((double(b.x) - double(a.x)) * t),
                 a.y + std::llround((double(b.y) - double(a.y)) * t));
+    return true;
+}
+
+// Lead changes in steps at game reads. Keep the previous sample's offset
+// while interpolating physical motion. Targets and travel stay physical.
+bool game_mouse_at(int64_t qpc, int64_t& x, int64_t& y) {
+    std::lock_guard<std::mutex> lock(g_mouse_mutex);
+    MouseSample s;
+    if (!mouse_at_locked(qpc, s)) return false;
+    x = s.x + s.lx;
+    y = s.y + s.ly;
     return true;
 }
 

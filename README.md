@@ -71,6 +71,7 @@ The add-on prefers camera and projection matrices from Streamline or DLSS. In co
 |---|---|
 | **Presentation** | **Own presentation** (default) updates the view at the display's refresh rate or a manual submission rate. **In the game's frames** warps each picture in place at most once, at the rate the game and Frame Generation supply pictures. |
 | **Latency reduction** | Applies when Frame Generation is off. In Own presentation, matched mouse turns use the latest input at 0%. Higher settings allow larger corrections. In the game's frames, 0% follows newer input for up to one game frame and 100% aims at the newest input. |
+| **Draw ahead** | **0.70** by default. Page Up / Page Down adjust by 0.10. Lower it if the view overshoots when you stop. |
 | **Third-person games → Reduce character ghosting** | On by default. Uses game depth and a third-person pivot to keep the character steady during turns and movement. A manual first-person weapon mask takes precedence. |
 | **Third-person games → Smooth background motion as you move** | Off by default. Enable this to smooth the scenery while walking, running or strafing in third person. With it off, Frame Warp only follows camera turns in third person. |
 | Advanced → Presentation → Warp submissions per second | 0 follows the display (default). Set 1–500 to request a manual rate in own presentation. On a 240 Hz display you can try 360 or 480. Higher rates use more GPU time. |
@@ -96,6 +97,12 @@ The add-on prefers camera and projection matrices from Streamline or DLSS. In co
 | Advanced → Debug → Show | Shows HUD coverage in magenta or the character or weapon mask in green. Close the ReShade menu to see the overlay. |
 
 `Reflex2Warp.ini` also has `PresentMode` (1 own presentation, 0 in the game's frames), `PresentFpsCap` (0 follows the display, 1–500 in the panel), `PresentLowLatencyQueue`, `PresentQueuedFrames` (1–3), `LatencyReduction` (0–1), `FollowGameCamera`, `WarpMovement` (1/0), `WarpMovementThirdPerson` (1/0), `ProtectCharacter` (1/0, default 1), `FrameGenerationSupport` (1/0), `EdgeBlur` (0–2), `NearExclusion`, `SensitivityAuto` and `TraceKey` (default 121 = F10).
+
+### Draw ahead
+
+During a turn, the add-on estimates mouse speed from the last 5 ms of reports. It predicts a fraction of the time from input to warp, minus the delay selected by Latency reduction. Drawing closer to the final view leaves less for the warp to correct and exposes less of the edges. Set the share to 0 to disable it.
+
+The game's own camera and aim run ahead because the add-on changes the relative mouse reports the game reads. When you stop, it returns exactly the extra counts. This works across engines using the add-on's in-process Raw Input path. Buffered Raw Input and the helper fallback are unsupported. Controllers are never predicted. **Draw ahead vertically too** defaults to off because games can discard movement at pitch limits, causing a bounce when the extra counts are returned.
 
 ### Reading Warp and camera status
 

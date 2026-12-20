@@ -35,6 +35,7 @@ struct FrameCam {
     float pitch = 0.0f;                // radians above the world's horizontal plane
     int up_axis = 1;                   // the world's up axis (1: y, 2: z)
     int64_t input_qpc = 0;             // when the frame read its input (its Reflex marker), else when its constants arrived
+    int64_t input_lead_x = 0, input_lead_y = 0;
     int64_t input_x = 0, input_y = 0;  // same snapshot as input_qpc, never from a later repeat of the marker
     bool input_marker = false;
     Pivot pivot;  // captured with this picture, including repeats of its frame token
@@ -168,8 +169,9 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
 // Mouse history: raw counts with the time they were read (the late-latch thread records them), so the
 // presenter can aim at where the mouse was a moment ago.
 void clear_mouse_history();
-void record_mouse(int64_t qpc, int64_t x, int64_t y);
+void record_mouse(int64_t qpc, int64_t x, int64_t y, int64_t lx = 0, int64_t ly = 0);
 // A time past the newest sample still returns its counts, with *sampled false.
+bool game_mouse_at(int64_t qpc, int64_t& x, int64_t& y);
 bool mouse_at(int64_t qpc, int64_t& x, int64_t& y, bool* sampled = nullptr);
 
 // Absolute travel since the picture, including reversals. Use live counts at

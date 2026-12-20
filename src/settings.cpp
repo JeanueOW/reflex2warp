@@ -3,6 +3,8 @@
 #include "rs.h"
 
 #include <cstdio>
+#include <cmath>
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 
@@ -21,6 +23,10 @@ void each(Settings& s, F&& f) {
     f("TraceKey", s.trace_key);
     f("PresentMode", s.present_mode);
     f("PresentFpsCap", s.present_fps_cap);
+    f("DrawAhead", s.draw_ahead);
+    f("DrawAheadVertical", s.draw_vertical);
+    f("DrawAheadMoreKey", s.ahead_more);
+    f("DrawAheadLessKey", s.ahead_less);
     f("LatencyReduction", s.latency_reduction);
     f("OutOfBandQueue", s.out_of_band_queue);
     f("PresentLowLatencyQueue", s.present_low_latency_queue);
@@ -76,7 +82,7 @@ void format(char* out, size_t n, float v) { std::snprintf(out, n, "%.6g", double
 
 }  // namespace
 
-void load_settings() {
+static void read_settings() {
     std::wstring path = ini_path();
     // Earlier versions saved it in the folder the Windows loader lists for the add-on, which a mod loader may have
     // pointed elsewhere (REFramework's "_storage_"): read that one and save it next to the add-on.
@@ -103,6 +109,12 @@ void load_settings() {
         auto v = value;
         if (reshade::get_config_value(nullptr, kSection, key, v)) value = v;
     });
+}
+
+void load_settings() {
+    read_settings();
+    auto& share = g_settings.draw_ahead;
+    share = std::isfinite(share) ? std::round(std::clamp(share, 0.0f, 2.0f) * 100) / 100 : 0;
 }
 
 void save_settings() {
