@@ -285,11 +285,12 @@ struct GameTarget {
     struct {
         int64_t x = 0, y = 0, qpc = 0;
         float yaw = 0, pitch = 0;  // from this picture's camera to the real one
+        int64_t lead_x = 0, lead_y = 0;  // Draw Ahead's part of x and y
     } real;
 };
 
 struct CamParams {
-    int64_t ref_lead_x = 0, ref_lead_y = 0;
+    int64_t ref_lead_x = 0, ref_lead_y = 0;  // Draw Ahead's part of ref_x and ref_y
     bool generated = false;
     int64_t ref_x = 0, ref_y = 0;   // mouse counts the frame was rendered with
     int64_t ref_qpc = 0;            // when they were read (0: unknown)
@@ -1488,8 +1489,9 @@ int64_t aim_delay() {
 // From chasmlol/reflex2-framewarp-reshade (MIT), framewarp.cpp:4873-4879,6335-6341.
 struct AheadStats {
     int64_t start = 0;
-    int frames = 0, led = 0, paused[9]{};
-    double x = 0, y = 0, peak_x = 0, peak_y = 0, warp = 0, without = 0;
+    int frames = 0, led = 0, moving = 0, paused[9]{};
+    double x = 0, y = 0, peak_x = 0, peak_y = 0;
+    double off = 0, past = 0, peak_past = 0;
 };
 std::mutex g_ahead_mutex;
 AheadStats g_ahead_stats;
@@ -1524,19 +1526,27 @@ void ahead_frame(const CamParams& c, const View& v, int64_t at, int64_t lag) {
         s.y += std::abs(y);
         s.peak_x = std::max(s.peak_x, std::abs(x));
         s.peak_y = std::max(s.peak_y, std::abs(y));
-        s.warp += std::hypot(v.yaw, v.pitch);
-        s.without += std::hypot(v.yaw + x, v.pitch + y);
+    }
+    // A view past everywhere the mouse has been since the picture's input will spring back.
+    int64_t low, high, newest;
+    if (c.ref_qpc && c.yaw_per_count && camera::mouse_range(c.ref_qpc, at, low, high, newest) && low < high) {
+        const double view = double(c.ref_x) + double(v.yaw) / c.yaw_per_count, scale = std::abs(double(c.yaw_per_count));
+        const double past = std::max({0.0, view - double(high), double(low) - view}) * scale;
+        ++s.moving;
+        s.off += std::abs(view - double(newest)) * scale;
+        s.past += past;
+        s.peak_past = std::max(s.peak_past, past);
     }
     if (at - s.start < 3 * qpc_freq()) return;
-    const double mean = deg / std::max(1, s.led);
+    const double mean = deg / std::max(1, s.led), each = deg / std::max(1, s.moving);
     char vertical[80]{};
     if (a.vertical) std::snprintf(vertical, sizeof(vertical), ", pitch %.3f/%.3f", s.y * mean, s.peak_y * deg);
     const auto& p = s.paused;
     logf(Log::info, "Draw ahead %.2f: reach %.2f ms, aim lag %.2f ms, ahead %.2f ms, %d/%d game frames led, "
-         "mean/max yaw %.3f/%.3f%s deg, mean warp %.3f deg (without %.3f), settles %lld, "
+         "mean/max yaw %.3f/%.3f%s deg, %d turning: view off the mouse by %.3f deg, past its path by %.3f/%.3f deg, settles %lld, "
          "paused off %d input %d calibration %d idle %d camera %d sensitivity %d reach %d latency %d",
          double(a.share), qpc_ms(a.reach), qpc_ms(a.lag), qpc_ms(int64_t(a.ahead())), s.led, s.frames,
-         s.x * mean, s.peak_x * deg, vertical, s.warp * mean, s.without * mean, a.settles.exchange(0),
+         s.x * mean, s.peak_x * deg, vertical, s.moving, s.off * each, s.past * each, s.peak_past * deg, a.settles.exchange(0),
          p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8]);
     s = {};
     s.start = at;
@@ -2018,6 +2028,17 @@ bool fg_uses_mouse(int64_t now, const GameTarget& target, int64_t x, int64_t y) 
         (mouse_in_use(now) || std::abs(double(x) - double(r.x)) + std::abs(double(y) - double(r.y)) >= 3));
 }
 
+// The largest turn of a picture with this camera, to either side of a view with half-angle tangent `tangent`. With FG,
+// or a camera whose input is uncertain, edge_budget sets it, else limit_frame_turn or only the largest correction.
+float turn_range(const CamParams& c, float tangent, bool fg, bool own) {
+    float edge = edge_budget(c, fg);
+    if (!fg && !c.direct && !c.relative_depth) {
+        if (own) return c.max_angle;
+        edge = kFrameEdge / std::max(1.0f - std::clamp(g_settings.latency_reduction, 0.0f, 1.0f), 1e-3f);
+    }
+    return std::min(c.max_angle, edge_angle(tangent, edge));
+}
+
 // No camera history, game calls or queue operations on the GPU's critical path.
 View fg_mouse_view(int64_t now, const CamParams& c, const GameTarget& target, int64_t x, int64_t y) {
     const bool follow = target.follow && c.base.ok;
@@ -2028,25 +2049,28 @@ View fg_mouse_view(int64_t now, const CamParams& c, const GameTarget& target, in
     if (aim <= floor || !camera::mouse_window(floor, aim, aim == now, x, y, travel)) return View{0, 0, {}, true, false};
     const auto& r = target.real;
     const float ty = std::tan(c.vfov * 0.5f);
-    const float budget = edge_budget(c, true);
-    const float yaw = std::min(c.max_angle, edge_angle(ty * c.aspect, budget));
-    const float pitch = std::min(c.max_angle, edge_angle(ty, budget));
+    const float yaw = turn_range(c, ty * c.aspect, true, false), pitch = turn_range(c, ty, true, false);
     if (!(yaw > 0 && pitch > 0)) return {};
     // Net displacement selects the target. Scale it by the distance travelled
     // since this picture, including both legs of a reversal. Clipping each
     // report separately can make the output oscillate as the source advances.
     // Without samples spanning the picture's input time, only the net angle
     // is known. Don't infer a reversal from two different camera references.
+    // Draw Ahead already drew part of that distance. Leave it out: counted
+    // twice, the correction shrinks and cannot take back a lead that was too long.
     const bool split = follow && c.ref_qpc && travel.has_start && aim > r.qpc;
-    const auto turn = [split](float to_real, int64_t value, int64_t reference, float per_count, double distance, float cap) {
+    const auto turn = [split](float to_real, int64_t value, int64_t reference, float per_count, double distance, float cap,
+                              int64_t lead, int64_t real_lead) {
         const float tail = float(double(value) - double(reference)) * per_count;
         const float angle = to_real + tail;
-        const float extent = split ? std::fabs(to_real) + std::fabs(tail) : std::fabs(angle);
-        const float path = std::max(extent, float(distance) * std::fabs(per_count));
+        const float drawn = float(lead) * per_count, real = float(real_lead) * per_count;
+        const float extent = split ? std::fabs(to_real - real + drawn) + std::fabs(tail + real) : std::fabs(angle);
+        const float path = std::max(std::fabs(angle), std::max(extent, float(distance) * std::fabs(per_count)) - std::fabs(drawn));
         return path > cap ? angle * (cap / path) : angle;
     };
-    View v{turn(follow ? r.yaw : 0, x, follow ? r.x : c.ref_x, c.yaw_per_count, travel.x, yaw),
-           turn(follow ? r.pitch : 0, y, follow ? r.y : c.ref_y, c.pitch_per_count, travel.y, pitch), {}, true, false};
+    View v{turn(follow ? r.yaw : 0, x, follow ? r.x : c.ref_x, c.yaw_per_count, travel.x, yaw, c.ref_lead_x, r.lead_x),
+           turn(follow ? r.pitch : 0, y, follow ? r.y : c.ref_y, c.pitch_per_count, travel.y, pitch, c.ref_lead_y, r.lead_y),
+           {}, true, false};
     if (!std::isfinite(v.yaw) || !std::isfinite(v.pitch)) return {};
     v.fg_mouse = true;
     add_orbit(c, 0, 0, v.yaw, v.pitch, v.eye);
@@ -4528,6 +4552,9 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
             g_frame.protection.report();
         }
     }
+    const float half = std::tan(c.vfov * 0.5f);
+    g_ahead.undo_yaw = turn_range(c, half * c.aspect, g_fg.on, g_overlay_mode);
+    g_ahead.undo_pitch = turn_range(c, half, g_fg.on, g_overlay_mode);
     st.vfov_deg = c.vfov / d2r;
     st.pitch_deg = c.pitch0 / d2r;
     st.aspect = c.aspect;
@@ -4668,7 +4695,7 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target) {
     if (!p.generated) {
         if (g_settings.follow_game_camera && !c.base.ok && (c.direct || p.cam.has_index)) return skip(misses.pose);
         if (target.follow && c.paired_input && !c.direct && c.ref_qpc == c.base.t)
-            target.real = {c.ref_x, c.ref_y, c.ref_qpc};
+            target.real = {c.ref_x, c.ref_y, c.ref_qpc, 0, 0, c.ref_lead_x, c.ref_lead_y};
         target.grouped = true;
         return true;
     }
@@ -4687,7 +4714,7 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target) {
                           b.base.index == a.base.index + 1;
     if (before <= 0 || span < cadence.size || span > camera::sample_gap_limit(adjacent)) return skip(misses.interval);
     if (target.follow && b.paired_input && !c.direct && b.ref_qpc && b.ref_qpc == b.base.t) {
-        target.real = {b.ref_x, b.ref_y, b.ref_qpc};
+        target.real = {b.ref_x, b.ref_y, b.ref_qpc, 0, 0, b.ref_lead_x, b.ref_lead_y};
         camera::turn_between(c.base, b.base, target.real.yaw, target.real.pitch);
     }
     target.grouped = true;

@@ -559,8 +559,23 @@ float right_sign(const Pose& base) {
     return !base.ngx && g_sens_yaw_n.load() >= 5 && g_sens_yaw.load() < 0.0f ? -1.0f : 1.0f;
 }
 
+// The largest turn (radians) the mouse counts between two frames explain. Within one frame a quick swing at a low frame
+// rate, or Draw Ahead changing sides, turns the camera farther than kCut. That is no cut. A camera that eases after the
+// mouse can still make up some of the swing before.
+float asked_turn(int64_t dx, int64_t dy) {
+    if (g_follow.load() != 1) return 0.0f;
+    float yaw, pitch;
+    sensitivity(yaw, pitch);
+    return std::min(1.25f * std::hypot(float(dx) * yaw, float(dy) * pitch) / float(kDegrees), 1.0f);
+}
+
+// The angle between the directions of two consecutive frames that is not a cut yet, as its cosine.
+float cut_cosine(const Pose& a, const Pose& b) {
+    return a.ngx ? 0.92f : std::min(0.92f, std::cos(asked_turn(b.x - a.x, b.y - a.y)));
+}
+
 struct Sample {
-    int64_t t;
+    int64_t t, x, y;
     uint64_t present;
     uint32_t index;
     bool has_index;
@@ -670,6 +685,8 @@ Pose pose_of(const FrameCam& c) {
     std::memcpy(o.pos, c.pos, sizeof(o.pos));
     o.scale = c.depth_ok ? c.near_dist : 0.0f;
     o.t = c.input_qpc;
+    o.x = c.input_x;
+    o.y = c.input_y;
     o.pivot = c.pivot;
     std::memcpy(o.up, c.up, sizeof(o.up));
     o.screen_sign = right_sign(o);
@@ -688,7 +705,8 @@ static bool compatible_pivots(const Pose& a, const Pose& b) {
 
 bool continuous(const Pose& a, const Pose& b, float orbit) {
     if (!a.ok || !b.ok || a.ngx != b.ngx || a.axis != b.axis || a.up_side != b.up_side || b.t <= a.t) return false;
-    if (dot3(a.fwd, b.fwd) < 0.92f || dot3(a.right, b.right) < 0.92f) return false;
+    const float least = cut_cosine(a, b);
+    if (dot3(a.fwd, b.fwd) < least || dot3(a.right, b.right) < least) return false;
     const bool offset = orbit > 0 && a.pivot.distance > 0 && b.pivot.distance > 0;
     if (offset && !compatible_pivots(a, b)) return false;
     if (a.pos_ok && b.pos_ok && b.scale > 0.0f) {
@@ -706,8 +724,7 @@ bool continuous(const Pose& a, const Pose& b, float orbit) {
 
 Pose lerp_pose(const Pose& a, const Pose& b, float t, float orbit) {
     if (!a.ok || !b.ok || a.ngx != b.ngx || a.axis != b.axis || a.up_side != b.up_side) return b;
-    const float dot = a.fwd[0] * b.fwd[0] + a.fwd[1] * b.fwd[1] + a.fwd[2] * b.fwd[2];
-    if (dot < 0.92f) return b;  // a cut: not interpolated
+    if (dot3(a.fwd, b.fwd) < cut_cosine(a, b)) return b;  // a cut: not interpolated
     const auto unit = [](float v[3]) {
         const float n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         if (n > 1e-6f)
@@ -746,6 +763,8 @@ Pose lerp_pose(const Pose& a, const Pose& b, float t, float orbit) {
             r.pos[i] = a.pos[i] + ((b.pos[i] - a.pos[i]) * t + curve);
         }
     r.t = a.t + int64_t(double(b.t - a.t) * double(t));
+    r.x = a.x + std::llround(double(b.x - a.x) * double(t));
+    r.y = a.y + std::llround(double(b.y - a.y) * double(t));
     return r;
 }
 
@@ -773,6 +792,8 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
             if (!f.valid || !f.orientation_ok || !f.input_qpc || f.ngx != base.ngx || f.up_axis != base.axis) continue;
             Sample& e = s[n++];
             e.t = f.input_qpc;
+            e.x = f.input_x;
+            e.y = f.input_y;
             e.present = f.present;
             e.has_index = f.has_index;
             e.index = f.index;
@@ -833,7 +854,8 @@ bool motion_at(int64_t qpc, const Pose& base, bool continue_turn, Motion& out, M
         if (base.ngx && s[i].present != s[i - 1].present + base.present_step) return true;
         const Rel& a = r[i - 1];
         const Rel& b = r[i];
-        if (std::fabs(b.yaw - a.yaw) > kCut || std::fabs(b.pitch - a.pitch) > kCut) return true;
+        const float turn = std::max(std::fabs(b.yaw - a.yaw), std::fabs(b.pitch - a.pitch));
+        if (turn > kCut && (base.ngx || turn > asked_turn(s[i].x - s[i - 1].x, s[i].y - s[i - 1].y))) return true;
         if (!moves) return false;
         const float dx = b.move[0] - a.move[0], dy = b.move[1] - a.move[1], dz = b.move[2] - a.move[2];
         if (dx * dx + dy * dy + dz * dz <= jump * jump) return false;
@@ -1085,6 +1107,23 @@ bool mouse_window(int64_t start, int64_t end, bool live, int64_t& x, int64_t& y,
         travel.has_start = true;
         travel.x = b.travel.x - a.travel.x;
         travel.y = b.travel.y - a.travel.y;
+    }
+    return true;
+}
+
+bool mouse_range(int64_t start, int64_t end, int64_t& low, int64_t& high, int64_t& x) {
+    std::lock_guard<std::mutex> lock(g_mouse_mutex);
+    MouseSample a, b;
+    if (start >= end || !mouse_at_locked(start, a) || !mouse_at_locked(end, b)) return false;
+    x = b.x;
+    low = std::min(a.x, b.x);
+    high = std::max(a.x, b.x);
+    for (int i = 1; i <= g_mouse_n; ++i) {
+        const MouseSample& s = g_mouse[(g_mouse_next + kMouse - i) % kMouse];
+        if (s.qpc <= start) break;
+        if (s.qpc >= end) continue;
+        low = std::min(low, s.x);
+        high = std::max(high, s.x);
     }
     return true;
 }

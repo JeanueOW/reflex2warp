@@ -110,6 +110,7 @@ struct Pose {
     float pos[3] = {};
     float scale = 0.0f;  // its near-plane distance in game units (0: unknown; the camera's movement is then left out)
     int64_t t = 0;       // the frame's input time (FrameCam::input_qpc)
+    int64_t x = 0, y = 0;  // the mouse counts it read by then
     Pivot pivot;
     float up[3] = {};
     float screen_sign = 1.0f;  // sign of the game's right vector on screen
@@ -122,11 +123,12 @@ inline int64_t sample_gap_limit(bool adjacent_fg_frames) {
     return qpc_freq() / (adjacent_fg_frames ? 6 : 10);
 }
 
-// Whether two consecutive game cameras can describe the same continuous motion.
+// Whether two consecutive game cameras can describe the same continuous motion. A turn of about 23 degrees or more is
+// a cut, unless the mouse asked for it.
 bool continuous(const Pose& a, const Pose& b, float orbit = 0.0f);
 
 // A pose part of the way (`t`, 0..1) from `a` to `b`: the camera of a picture DLSS Frame Generation made between two
-// of the game's frames. `b` itself across a cut (a turn of about 23 degrees or more) or when `a` is unusable.
+// of the game's frames. `b` itself across a cut or when `a` is unusable.
 Pose lerp_pose(const Pose& a, const Pose& b, float t, float orbit = 0.0f);
 
 // From an interpolated FG picture to the real frame at the end of its group.
@@ -181,5 +183,7 @@ struct MouseTravel {
     bool has_start = false;
 };
 bool mouse_window(int64_t start, int64_t end, bool live, int64_t& x, int64_t& y, MouseTravel& travel);
+// The horizontal counts at the end, and the lowest and highest since the start.
+bool mouse_range(int64_t start, int64_t end, int64_t& low, int64_t& high, int64_t& x);
 
 }  // namespace r2w::camera

@@ -118,6 +118,7 @@ int check_input() {
         REQUIRE(lead_target(now + 10 * ms).x == 0);
         // Advance the reports' clock without sleeping in the test.
         for (auto& report : mouse.arrivals) if (report.t) report.t -= 10 * ms;
+        mouse.hand.t -= 10 * ms;
         const auto settle = reinterpret_cast<HRAWINPUT>(settle_packet(now, RIM_INPUT));
         REQUIRE(read(settle, RID_INPUT, &out) == bytes && out.data.mouse.lLastX == -100);
         g_input.read_consumed(x, y);

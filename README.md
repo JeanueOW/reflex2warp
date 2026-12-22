@@ -71,7 +71,7 @@ The add-on prefers camera and projection matrices from Streamline or DLSS. In co
 |---|---|
 | **Presentation** | **Own presentation** (default) updates the view at the display's refresh rate or a manual submission rate. **In the game's frames** warps each picture in place at most once, at the rate the game and Frame Generation supply pictures. |
 | **Latency reduction** | Applies when Frame Generation is off. In Own presentation, matched mouse turns use the latest input at 0%. Higher settings allow larger corrections. In the game's frames, 0% follows newer input for up to one game frame and 100% aims at the newest input. |
-| **Draw ahead** | **0.70** by default. Page Up / Page Down adjust by 0.10. Lower it if the view overshoots when you stop. |
+| **Draw ahead** | **0.70** by default. Page Up / Page Down adjust by 0.10. Lower it if the view still springs back when you stop or turn round. |
 | **Third-person games → Reduce character ghosting** | On by default. Uses game depth and a third-person pivot to keep the character steady during turns and movement. A manual first-person weapon mask takes precedence. |
 | **Third-person games → Smooth background motion as you move** | Off by default. Enable this to smooth the scenery while walking, running or strafing in third person. With it off, Frame Warp only follows camera turns in third person. |
 | Advanced → Presentation → Warp submissions per second | 0 follows the display (default). Set 1–500 to request a manual rate in own presentation. On a 240 Hz display you can try 360 or 480. Higher rates use more GPU time. |
@@ -100,7 +100,9 @@ The add-on prefers camera and projection matrices from Streamline or DLSS. In co
 
 ### Draw ahead
 
-During a turn, the add-on estimates mouse speed from the last 5 ms of reports. It predicts a fraction of the time from input to warp, minus the delay selected by Latency reduction. Drawing closer to the final view leaves less for the warp to correct and exposes less of the edges. Set the share to 0 to disable it.
+During a turn, the add-on estimates how fast the mouse moves and brakes from about the last 12 ms of reports. It predicts a fraction of the time from input to warp, minus the delay selected by Latency reduction. Drawing closer to the final view leaves less for the warp to correct and exposes less of the edges. Set the share to 0 to disable it.
+
+The game's frames on their way to the screen cannot be taken back when your hand stops or turns round. The lead therefore never exceeds the distance in which your hand could stop, judged by its hardest recent braking, plus the small angle the warp can return. Fast swings lead by less than steady turns.
 
 The game's own camera and aim run ahead because the add-on changes the relative mouse reports the game reads. When you stop, it returns exactly the extra counts. This works across engines using the add-on's in-process Raw Input path. Buffered Raw Input and the helper fallback are unsupported. Controllers are never predicted. **Draw ahead vertically too** defaults to off because games can discard movement at pitch limits, causing a bounce when the extra counts are returned.
 

@@ -290,7 +290,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
         if (const int paused = g_ahead.pause(qpc_now()))
             ImGui::TextWrapped("Draw ahead: paused (%s)", DrawAhead::reason(paused));
         else
-            ImGui::TextWrapped("Draw ahead: %.2f, leading %.1f deg (%.2f x %.1f ms - %.1f ms = %.1f ms ahead)",
+            ImGui::TextWrapped("Draw ahead: %.2f, leading %.1f deg (%.2f x %.1f ms - %.1f ms = up to %.1f ms ahead)",
                 s.draw_ahead, std::hypot(double(g_ahead.x) * g_ahead.yaw, double(g_ahead.y) * g_ahead.pitch) * 57.29578,
                 s.draw_ahead, qpc_ms(g_ahead.reach), qpc_ms(g_ahead.lag), qpc_ms(int64_t(g_ahead.ahead())));
     }

@@ -51,16 +51,19 @@ target_compile_options(reflex2warp_input PRIVATE /W3 /permissive- /utf-8)
 # Developer checks stay out of the game directory, even with a custom output path.
 add_executable(check_shaders EXCLUDE_FROM_ALL tools/check_shaders.cpp)
 add_executable(check_frame_generation EXCLUDE_FROM_ALL tools/check_frame_generation.cpp)
+add_executable(check_draw_ahead EXCLUDE_FROM_ALL tools/check_draw_ahead.cpp)
+target_compile_options(check_draw_ahead PRIVATE /W3 /permissive- /utf-8)
 add_executable(check_composite EXCLUDE_FROM_ALL tools/check_composite.cpp
     src/camera.cpp src/hooks.cpp src/ue4_view.cpp tools/check_input.cpp src/overlay.cpp src/settings.cpp)
 target_include_directories(check_composite PRIVATE third_party/reshade/include third_party/imgui ${NGX_INCLUDE} ${MINHOOK_DIR}/src)
 target_compile_definitions(check_composite PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN UNICODE _UNICODE)
 target_compile_options(check_composite PRIVATE /W3 /permissive- /utf-8 /Zc:__cplusplus)
 target_link_libraries(check_composite PRIVATE minhook d3d12 mincore)
-set_target_properties(check_shaders check_frame_generation check_composite PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/check")
+set_target_properties(check_shaders check_frame_generation check_draw_ahead check_composite PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/check")
 add_custom_target(check
     COMMAND check_frame_generation
+    COMMAND check_draw_ahead
     COMMAND check_shaders
     COMMAND check_composite
-    DEPENDS check_frame_generation check_shaders check_composite
+    DEPENDS check_frame_generation check_draw_ahead check_shaders check_composite
     VERBATIM)

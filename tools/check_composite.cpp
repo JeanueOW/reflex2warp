@@ -1042,6 +1042,32 @@ static int check_game_view() {
     g_fg.prev_ok = true;
     g_fg.current.base.pos[0] = 100;
     REQUIRE(!game_target(p, b, target));
+    {
+        // A quick swing turns the camera 35 degrees within one slow game frame. It is no cut when the mouse asked for it.
+        float yaw, pitch;
+        camera::sensitivity(yaw, pitch);
+        REQUIRE(camera::follows_mouse() == 1);
+        g_fg = {};
+        g_fg.on = g_fg.prev_ok = g_fg.current_ok = true;
+        g_fg.cadence.size = 2;
+        g_fg.prev = c;
+        g_fg.current = pose(3, 0.072f + 0.61f, 0.024f);
+        auto& to = g_fg.current.base;
+        const auto turned = [&](float asked) {  // 2: a target, 3: none (1 is a failed check)
+            to.x = c.base.x + std::llround(asked * 57.29578f / yaw);
+            const auto pic = lerp_cam(c, g_fg.current, 0.5f);
+            const float at = std::atan2(pic.base.fwd[0], pic.base.fwd[2]);
+            const bool target_ok = game_target(p, pic, target);
+            REQUIRE(std::fabs(at - (target_ok ? 0.377f : 0.682f)) < 0.001f);
+            return target_ok ? 2 : 3;
+        };
+        REQUIRE(turned(0.61f) == 2 && turned(-0.61f) == 2 && turned(0.5f) == 2);
+        REQUIRE(turned(0.45f) == 3 && turned(0) == 3 && g_fg.misses.cut == 2);
+        to.x = c.base.x + std::llround(0.61f * 57.29578f / yaw);
+        REQUIRE(camera::continuous(c.base, to));
+        to.pos[0] += 100;
+        REQUIRE(!camera::continuous(c.base, to));  // the camera also moved elsewhere
+    }
     p.generated = false;
     g_fg = {};
     {
@@ -2157,6 +2183,23 @@ static int check_presenter_mouse() {
     const auto resume = presenter_view(first + refresh, fast);
     REQUIRE(resume.valid && !resume.live_mouse && close(resume.yaw, 0.016f));
     std::puts("No-FG stop and controller handoff OK");
+    {
+        // A quick swing turns the camera 35 degrees within one frame. The picture before it keeps following the mouse,
+        // unless the mouse did not ask for that turn: then it was a cut.
+        float yaw, pitch;
+        camera::sensitivity(yaw, pitch);
+        const auto swing = [&](float asked) {
+            g_ahead.x = 0;
+            picture(0, -0.012f, 0);
+            const auto before = picture(1, 0, 0);
+            g_ahead.x = std::llround(asked * 57.29578f / yaw);  // the counts the game has read by the next frame
+            picture(2, 0.61f, 0);
+            g_ahead.x = 0;
+            return presenter_mouse_view(first, before, true, 0, 9, 0);
+        };
+        REQUIRE(close(swing(0.61f).yaw, 0.018f) && swing(-0.61f).valid && swing(0.5f).valid);
+        REQUIRE(!swing(0.45f).valid && !swing(0).valid);
+    }
     auto grouped = src;
     grouped.grouped = true;
     note_shown(grouped, src.base.t + 4 * period, true);
@@ -2255,7 +2298,10 @@ static int check_fg_mouse() {
         WarpStatus status{};
         g_fg.on = false;
         g_overlay_mode = true;
+        const float with_fg = g_ahead.undo_yaw;
         REQUIRE(make_cam(p, status).paired_input);
+        // A lead that was too long can be taken back as far as the warp turns: little with FG, all of it without.
+        REQUIRE(with_fg > 0.01f && with_fg < 0.04f && std::fabs(g_ahead.undo_yaw - g_settings.max_angle / 57.29578f) < 1e-5f);
         p.cam.reset = true;
         REQUIRE(!make_cam(p, status).paired_input);
         p.cam.reset = false;
@@ -2349,6 +2395,32 @@ static int check_fg_mouse() {
         zoom.missing_subject_depth = true;
         REQUIRE(!game_view(t + ms, zoom, zoom.refresh, dir * 250, 0).valid);
     }
+    {
+        // Draw Ahead: the game read 0 counts and drew 20. The hand moved on to 30 and 10 more are within the limit,
+        // although all 30 are not. A generated picture before it was drawn from -15 counts at -5.
+        const int64_t t = now + 60 * ms;
+        camera::record_mouse(t - 15 * ms, -15, 0);
+        camera::record_mouse(t, 0, 0);
+        camera::record_mouse(t + ms, 30, 0);
+        auto led = last;
+        led.base.t = led.ref_qpc = t;
+        led.ref_x = led.ref_lead_x = 20;
+        led.refresh.real = {20, 0, t, 0, 0, 20, 0};
+        REQUIRE(close(game_view(t + ms, led, led.refresh, 30, 0).yaw, 0.020f));
+        auto between = led;
+        between.base.t = between.ref_qpc = t - 15 * ms;
+        between.ref_x = -5;
+        between.ref_lead_x = 10;
+        between.refresh.real.yaw = 0.050f;
+        REQUIRE(close(game_view(t + ms, between, between.refresh, 30, 0).yaw, limit));
+        // The hand turned round at once: take back as much of the lead as the limit allows.
+        camera::clear_mouse_history();
+        camera::record_mouse(t, 0, 0);
+        camera::record_mouse(t + ms, -1, 0);
+        REQUIRE(close(game_view(t + ms, led, led.refresh, -1, 0).yaw, -limit));
+        led.refresh.real.x = led.refresh.real.lead_x = led.ref_x = led.ref_lead_x = 10;
+        REQUIRE(close(game_view(t + ms, led, led.refresh, -1, 0).yaw, -0.022f));
+    }
     last.refresh.real.qpc = 0;
     REQUIRE(!fg_uses_mouse(now, last.refresh, 250, 0));
 
@@ -2440,6 +2512,11 @@ static int check_fg_mouse() {
     REQUIRE(x == 8191 && y == -3 && travel.x == 5 && travel.y == 15);
     REQUIRE(camera::mouse_window(end - 3 * ms, end + ms, true, x, y, travel));
     REQUIRE(travel.x == 7 && travel.y == 21);
+    int64_t low = 0, high = 0;
+    camera::record_mouse(end + ms, 8000, 0);
+    camera::record_mouse(end + 2 * ms, 8100, 0);
+    REQUIRE(camera::mouse_range(end - ms / 2, end + 2 * ms, low, high, x) && low == 8000 && high == 8192 && x == 8100);
+    REQUIRE(!camera::mouse_range(start - ms, end, low, high, x));
     camera::clear_mouse_history();
     REQUIRE(!camera::mouse_window(start, end, false, x, y, travel));
     REQUIRE(camera::mouse_window(start, end, true, x, y, travel) && travel.x == 0 && travel.y == 0);

@@ -17,6 +17,7 @@ DWORD launch_process(const std::wstring& exe, std::wstring cmdline, const std::w
 
 struct DrawAhead {
     std::atomic<float> share{0}, yaw{0}, pitch{0}, angle{0};
+    std::atomic<float> undo_yaw{0}, undo_pitch{0};  // radians the warp can take back of a lead that was too long
     std::atomic<bool> vertical{false}, follows{false}, calibrating{false}, trust_x{false}, trust_y{false};
     std::atomic<int64_t> reach{0}, lag{0}, able{0}, x{0}, y{0}, settles{0};
     double ahead() const { return double(share.load()) * reach.load() - lag.load(); }

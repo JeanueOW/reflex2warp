@@ -1,4 +1,5 @@
 #include "input_client.h"
+#include "draw_ahead.h"
 #include "hooks.h"
 #include <mutex>
 #include <algorithm>
@@ -171,6 +172,7 @@ struct Arrival { int64_t t, x, y; };
 struct MouseReader {
     Arrival arrivals[4096]{};
     uint64_t newest = 0;
+    ahead::Hand hand;
     RAWINPUTHEADER last_header{};
     uintptr_t pending = 0;
     int64_t posted = 0;
@@ -216,6 +218,7 @@ struct MouseReader {
             if (xlead || ylead) logf(Log::warning, "Draw ahead: mouse released with unreturned counts %lld, %lld", xlead, ylead);
         }
         pending = newest = 0;
+        hand = {};
         arrivals[0] = {0, x, y};
         active = local;
     }
@@ -225,42 +228,29 @@ decltype(&RegisterRawInputDevices) register_devices = nullptr;
 decltype(&GetRawInputData) get_data = nullptr;
 decltype(&GetRawInputBuffer) get_buffer = nullptr;
 
-// From chasmlol/reflex2-framewarp-reshade (MIT), framewarp.cpp:2277-2339.
+// Leading the game's read after chasmlol/reflex2-framewarp-reshade (MIT), framewarp.cpp:2277-2339.
 // At the game's read the pump already has the queued reports. Predict only beyond them.
 struct Lead { int64_t x = 0, y = 0; };
 Lead lead_target(int64_t now) {
     auto& a = g_ahead;
-    const auto n = mouse.newest;
-    if (!n || a.pause(now)) return {};
-    const auto& ring = mouse.arrivals;
-    const auto& last = ring[n % 4096];
-    const int64_t window = qpc_freq() / 200;
-    const auto gap = last.t - std::min(last.t, ring[(n - 1) % 4096].t);
-    const auto hold = gap < qpc_freq() / 40 ? std::max(window, gap + gap / 2) : window;
-    if (now - last.t > hold) return {};
-    auto from = n;
-    while (from && n - from < 2048 && ring[from % 4096].t + window - qpc_freq() / 2000 > last.t) --from;
-    auto span = last.t - std::min(last.t, ring[from % 4096].t);
-    if (from == n || !span || span > 4 * window) {
-        from = n - 1;
-        span = window;
-    }
-    const auto& then = ring[from % 4096];
-    const double ahead = a.ahead();
-    if (!(ahead > 0)) return {};
-    auto predict = [&](int64_t counts, double scale, double angle) -> int64_t {
+    const auto& hand = mouse.hand;
+    const double second = double(qpc_freq());
+    const double since = std::max(0.0, double(now - hand.t) / second), horizon = a.ahead() / second;
+    if (a.pause(now) || ahead::rests(hand, since)) return {};
+    auto predict = [&](const ahead::Axis& axis, double scale, double undo, double angle) -> int64_t {
         if (!std::isfinite(scale) || std::abs(scale) < 1e-9) return 0;
-        double turn = std::clamp(double(counts) / span * ahead * scale, -0.35, 0.35);
+        const double unit = std::abs(scale);
+        double turn = ahead::lead(axis, since, horizon, undo / unit, 0.35 / unit) * scale;
         turn = std::clamp(angle + turn, -1.4, 1.4) - angle;
         return std::abs(turn) < 1e-6 ? 0 : std::llround(turn / scale);
     };
     Lead result;
-    if (a.trust_x) result.x = predict(last.x - then.x, a.yaw, 0);
+    if (a.trust_x) result.x = predict(hand.x, a.yaw, a.undo_yaw, 0);
     // Most turning is horizontal. A game can discard excess pitch at an unknown
     // limit, so returning it would bounce away from the limit. Vertical is opt-in.
     const double angle = a.angle;
     if (a.vertical && a.trust_y && std::abs(angle) <= 1.4)
-        result.y = predict(last.y - then.y, a.pitch, angle);
+        result.y = predict(hand.y, a.pitch, a.undo_pitch, angle);
     return result;
 }
 
@@ -382,6 +372,9 @@ uintptr_t store_packet(const RAWINPUT& raw, int64_t now) {
         mouse.acc_x += m.lLastX;
         mouse.acc_y += m.lLastY;
         mouse.arrivals[++mouse.newest % 4096] = {now, mouse.acc_x.load(), mouse.acc_y.load()};
+        if (!mouse.hand.t || now - mouse.hand.t >= qpc_freq() / 2000)  // an 8 kHz mouse needs no fit per report
+            ahead::observe(mouse.hand, [](uint64_t i) { return mouse.arrivals[(mouse.newest - i) % 4096]; },
+                           std::min<uint64_t>(mouse.newest, 4095), qpc_freq());
         mouse.last_header = raw.header;
     }
     mouse.packets[token % kPackets] = {raw, token, now, mouse.acc_x.load(), mouse.acc_y.load()};
