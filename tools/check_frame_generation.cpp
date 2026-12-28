@@ -1,4 +1,5 @@
 #include "../src/frame_generation.h"
+#include "../src/flip_pace.h"
 #include "../src/camera_input.h"
 #include <cstdio>
 #include <cstdlib>
@@ -115,9 +116,90 @@ static void check_camera_response() {
     std::printf("Camera follow OK: %u turns at 24-240 fps, reversals, easing, pitch limit, idle, menus, scripts and gamepad\n", cases);
 }
 
+static void check_look_limit() {
+    using r2w::camera::input::LookLimit;
+    LookLimit look;
+    double angle = 0;
+    // Turns by (dx, dy) degrees a frame. The game stops at -72 and 89.
+    const auto turn = [&](int frames, double dx, double dy, double floor = -72, bool follows = true) {
+        for (int i = 0; i < frames; ++i) {
+            const double to = follows ? std::min(89.0, std::max(floor, angle + dy)) : angle;
+            look.observe(dx, follows ? dx : 0, dy, to - angle, to);
+            angle = to;
+        }
+    };
+    turn(30, 1, -2);
+    CHECK(look.low == -90 && look.high == 90);
+    turn(20, 0, -2);  // nothing shows that the camera still follows the mouse
+    CHECK(angle == -72 && look.low == -90);
+    turn(5, 1, -2);
+    CHECK(look.low == -72 && look.high == 90);
+    turn(100, 1, 2);
+    CHECK(look.low == -72 && look.high == 89);
+    turn(60, 1, -2);
+    turn(30, 1, -2, -90, false);  // a menu
+    CHECK(look.low == -72 && look.high == 89 && angle == -31);
+    turn(30, 1, -2, -80);  // another stance looks down further
+    CHECK(look.low == -80);
+    turn(5, 1, 2);
+    turn(30, 0.5, 0.05);  // hardly moves
+    CHECK(look.high == 89);
+    std::puts("Look limits OK: found while the camera still turns sideways, not in a menu, given up when it looks further");
+}
+
+// Pictures as recorded in Atomic Heart (4K, 45 fps made into 90): handed over evenly, the generated ones done later.
+static void check_pace() {
+    constexpr int64_t second = 10'000'000;
+    constexpr double ms = second / 1000.0;
+    struct Result { double typical, worst, delay, latest; };
+    const auto play = [&](r2w::fg::Pace& pace, double gap, double wait_made, double work_made, double wait_own, double work_own, bool even) {
+        uint32_t noise = 1;
+        const auto random = [&] { return (noise = noise * 1664525u + 1013904223u) / 4294967296.0; };
+        double uneven[2000];
+        int n = 0;
+        double before = 0, delay = 0, latest = 0;
+        for (int i = 0; i < 3000; ++i) {
+            const bool made = i % 2 == 0;
+            const double handed = i * gap, wait = (made ? wait_made : wait_own) + 0.2 * random();
+            const double work = (made ? work_made : work_own) + 0.3 * random() + (i % 41 == 0 ? 3 : 0);
+            pace.step(even ? int64_t(gap * ms) : 0, second);
+            const double read = std::max(handed + wait, handed + pace.read / ms);
+            const double shown = std::max(read + work, handed + pace.show / ms);
+            pace.add(int64_t(wait * ms), int64_t(work * ms));
+            if (i >= 1000) {
+                uneven[n++] = std::fabs(shown - before - gap);
+                delay += (shown - handed) / 2000;
+                latest = std::max(latest, pace.show / ms);
+            }
+            before = shown;
+        }
+        std::sort(uneven, uneven + n);
+        return Result{uneven[n / 2], uneven[n * 9 / 10], delay, latest};
+    };
+    r2w::fg::Pace pace;
+    const Result loose = play(pace, 11.35, 1.8, 6.4, 0, 4.6, false);
+    CHECK(!pace.read && !pace.show && loose.typical > 3);
+    const Result even = play(pace, 11.35, 1.8, 6.4, 0, 4.6, true);
+    CHECK(even.typical < 0.05 && even.worst < 0.3 && even.latest < 11.35 && even.delay < loose.delay + 3);
+    play(pace, 11.35, 1.8, 6.4, 0, 4.6, false);  // handed over in bursts from here on: lets go again
+    CHECK(!pace.read && !pace.show);
+    // More work than fits between two pictures: still never later than the next hand-over.
+    pace = {};
+    const Result heavy = play(pace, 8.33, 1.8, 9, 0, 6, true);
+    CHECK(heavy.latest > 5 && heavy.latest <= 8.33 * 0.85 + 0.01);
+    // The queue is still busy with something else: perhaps the game renders there.
+    pace = {};
+    play(pace, 11.35, 6, 3, 6, 3, true);
+    CHECK(!pace.read && !pace.show);
+    std::printf("Pictures shown evenly OK: gaps off by %.1f ms before, %.2f ms after (9 in 10 below %.2f), %.1f ms later on average\n",
+                loose.typical, even.typical, even.worst, even.delay - loose.delay);
+}
+
 int main() {
     using namespace r2w::fg;
     check_camera_response();
+    check_look_limit();
+    check_pace();
     Cadence c;
     const auto group = [&](uint32_t id, unsigned count) {
         for (unsigned i = 0; i < count; ++i) c.next(id);
@@ -155,6 +237,51 @@ int main() {
     group(0, 1);
     CHECK(c.size == 4 && c.generated() && c.fraction() == 0.25f);
     std::puts("Cadence OK: 1500 generated + 300 originals, dropped present, 6x/2x/1x, gap, wrap");
+
+    // The next frame's marker often comes before the last picture of this one.
+    {
+        const auto run = [](PresentOrder& o, int frames, int race_every, uint32_t own_shift, bool named) {
+            int wrong = 0;
+            for (uint32_t frame = 100; frame < 100u + frames; ++frame) {
+                for (uint32_t i = 0; i < 2; ++i) {
+                    const bool raced = i == 1 && race_every && frame % race_every == 0;
+                    const uint32_t own = frame + (i == 0 ? own_shift : 0), evaluated = frame + raced;
+                    wrong += o.next(frame + raced, named, own, 2, &evaluated) != frame;
+                    if (own_shift) CHECK(!o.exact);
+                }
+            }
+            return wrong;
+        };
+        PresentOrder o;
+        CHECK(run(o, 600, 11, 0, false) == 0 && !o.exact);
+        o = {};
+        CHECK(run(o, 600, 11, 0, true) == 0 && o.exact);
+        o = {};
+        run(o, 600, 1, 0, false);  // always raced and not named: the count gives up
+        run(o, 5, 0, 0, false);
+        CHECK(run(o, 600, 11, 0, false) == 0);  // and settles again
+        o = {};
+        run(o, 10, 1, 0, true);  // the GPU is behind: the game's next marker always comes first
+        CHECK(run(o, 600, 1, 0, true) == 0 && o.exact);
+        o = {};
+        run(o, 600, 0, 1, true);  // named ahead of the interpolation
+        // One picture without a generated one: the count recovers within a few frames.
+        o = {};
+        uint32_t frame = 10;
+        for (; frame < 20; ++frame) for (int i = 0; i < 2; ++i) CHECK(o.next(frame, false, 0, 2) == frame);
+        o.next(frame++, false, 0, 2);
+        for (int k = 0; k < 6; ++k, ++frame) for (int i = 0; i < 2; ++i) o.next(frame, false, 0, 2);
+        for (int k = 0; k < 20; ++k, ++frame) for (int i = 0; i < 2; ++i) CHECK(o.next(frame, false, 0, 2) == frame);
+        // Paused and resumed: never stuck on an old frame.
+        CHECK(o.next(frame + 50, false, 0, 2) == frame + 50);
+        // One 6x group whose marker races after its second picture: every later
+        // picture still belongs to the group, not only the first three of them.
+        o = {};
+        for (int i = 0; i < 2; ++i) CHECK(o.next(40, false, 0, 6) == 40);
+        for (int i = 0; i < 4; ++i) CHECK(o.next(41, false, 0, 6) == 40);
+        CHECK(o.next(41, false, 0, 6) == 41);
+        std::puts("FG order OK: raced markers, DLSS-G names, always raced, named too early, dropped picture, pause, 6x group raced late");
+    }
 
     // One bad group must not change the marker estimate. Matched reports take
     // effect at the start of a group, never halfway through a repeated picture.

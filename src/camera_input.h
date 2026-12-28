@@ -12,6 +12,91 @@ struct Step {
     double degrees = 0.0;
 };
 
+// Some games turn the camera only part of the way to the counts they read and leave a share of the rest for the next
+// frame (Atomic Heart: 0.26). Such a picture has not reached its counts yet. During a steady turn it is a constant
+// step behind, but every change of Draw Ahead's lead came out as a jerk. One axis of the camera.
+struct Easing {
+    double share = 0;   // of what is left to turn, still left after a frame (0: the camera turns the whole way)
+    double behind = 0;  // counts the camera has read but not turned by yet
+    double lead = 0;    // Draw Ahead's part of the counts it did turn by
+
+    // A frame that read `moved` more counts and turned the camera by `turn`. `next`: it follows the last one directly.
+    void observe(double moved, double drawn_ahead, double turn, bool next) {
+        if (next && linked && turn != 0) learn(moved, turn);
+        before = turn;
+        linked = next;
+        behind = share * (behind + moved);
+        lead = drawn_ahead + share * (lead - drawn_ahead);
+    }
+
+    // Another shot, or a gap in the frames. What the game does with the mouse stays known.
+    void restart() {
+        behind = lead = before = 0;
+        linked = false;
+    }
+
+private:
+    double before = 0;  // the turn of the last frame
+    bool linked = false;
+    // Decaying sums for the fit turn = a * moved + share * before.
+    double mm = 0, mb = 0, bb = 0, mt = 0, bt = 0, tt = 0;
+    int turns = 0;
+
+    void learn(double moved, double turn) {
+        constexpr double keep = 0.99;
+        mm = keep * mm + moved * moved;
+        mb = keep * mb + moved * before;
+        bb = keep * bb + before * before;
+        mt = keep * mt + moved * turn;
+        bt = keep * bt + before * turn;
+        tt = keep * tt + turn * turn;
+        if (++turns < 60 || !(mm > 0)) return;
+        // During a perfectly steady turn both explanations are the same.
+        const double det = mm * bb - mb * mb;
+        const double whole = tt - mt * mt / mm;  // what counts alone leave unexplained of the turns, squared
+        if (!(det > 1e-4 * mm * bb)) return;
+        const double a = (mt * bb - bt * mb) / det, s = (bt * mm - mt * mb) / det;
+        const double eased = tt - a * mt - s * bt;
+        if (s > 0.05 && s < 0.45 && eased < 0.01 * tt && eased < 0.25 * whole) {
+            share = s;
+            return;
+        }
+        // Back to the whole way only if that explains the turns clearly better. A menu, a script or a gamepad fits
+        // neither, and an even turn fits both: no reason to change.
+        const double rest = mt - share * mb, now = tt - 2 * share * bt + share * share * bb - rest * rest / mm;
+        if (whole < 0.01 * tt && whole < 0.25 * now) share = 0;
+    }
+};
+
+// How far down and up the game lets the player look, in degrees. There it throws away the counts that go further, so
+// Draw Ahead must not lead past that angle: the view would bounce off it as the lead comes back.
+struct LookLimit {
+    static constexpr double open = 90;
+    double low = -open, high = open;
+
+    // One frame: the turn its new counts ask for and the turn it made, in degrees to the right and up. `angle`: where
+    // it looks now. A camera that came here with the mouse and stays, under a steady push and while it still follows
+    // sideways, has reached its limit. In a menu or a scene it follows neither way.
+    void observe(double ask_x, double turn_x, double ask_y, double turn_y, double angle) {
+        if (angle < low - 0.05) low = -open;
+        if (angle > high + 0.05) high = open;
+        if (std::fabs(ask_x) >= 0.1) {
+            if (turn_x / ask_x > 0.5) ++follows;
+            else came = still = follows = 0;
+        }
+        if (std::fabs(ask_y) < 0.1) return;
+        const int side = ask_y > 0 ? 1 : -1;
+        const double share = turn_y / ask_y;
+        if (share > 0.5) came = side;
+        else if (side != came) came = 0;
+        if (std::fabs(share) > 0.02 || !came) still = follows = 0;
+        else if (++still >= 3 && follows >= 2) (side > 0 ? high : low) = angle;
+    }
+
+private:
+    int came = 0, still = 0, follows = 0;
+};
+
 inline bool stick_active(int lx, int ly, int rx, int ry) {
     return std::abs(lx) > 7849 || std::abs(ly) > 7849 || std::abs(rx) > 8689 || std::abs(ry) > 8689;
 }

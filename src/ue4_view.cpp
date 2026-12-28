@@ -137,11 +137,7 @@ bool decode_order(const float* data, size_t n, bool transpose, View& out) {
                 break;
             }
         }
-        // Keep the basis, convert both sides of the depth/translation
-        // calculation from centimetres to metres (including the near plane).
-        for (float& x : c.pos) x *= 0.01f;
-        c.lin_b *= 0.01f;
-        c.near_dist *= 0.01f;
+        camera::centimetres_to_metres(c);
         out = result;
         return true;
     }
@@ -280,11 +276,15 @@ bool on_update(device* dev, uint32_t count, const descriptor_table_update* updat
 }  // namespace
 
 void register_events() {
-    // Packaged Unreal games run from <project>/Binaries/Win64. Avoid even
+    // Packaged Unreal games run from <project>/Binaries/Win64 (WinGDK for Game Pass builds). Avoid even
     // enabling ReShade's root-descriptor tracking in unrelated applications.
     const auto dir = listed_module_folder(nullptr);
-    constexpr wchar_t tail[] = L"\\Binaries\\Win64\\";
-    if (dir.size() < std::size(tail) - 1 || _wcsicmp(dir.c_str() + dir.size() - (std::size(tail) - 1), tail)) return;
+    auto matches = [&](const wchar_t* tail, size_t n) {
+        return dir.size() >= n && _wcsicmp(dir.c_str() + dir.size() - n, tail) == 0;
+    };
+    constexpr wchar_t win64[] = L"\\Binaries\\Win64\\";
+    constexpr wchar_t wingdk[] = L"\\Binaries\\WinGDK\\";
+    if (!matches(win64, std::size(win64) - 1) && !matches(wingdk, std::size(wingdk) - 1)) return;
     reshade::register_event<reshade::addon_event::push_descriptors>(on_push);
     reshade::register_event<reshade::addon_event::update_descriptor_tables>(on_update);
     g_registered = true;

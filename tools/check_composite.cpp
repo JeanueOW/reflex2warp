@@ -1,10 +1,12 @@
 // Exercise the actual capture and composition passes on synthetic D3D12 textures.
 // No game, ReShade runtime, hooks or NGX feature are started.
 #include "../src/warp.cpp"
+#include "../src/frame_multiplier.cpp"
 #include "../src/camera_input.h"
 #include "../src/ue4_view.h"
 #include <DirectXPackedVector.h>
 #include <d3d12sdklayers.h>
+#include <ppl.h>
 #include <thread>
 
 namespace r2w {
@@ -122,7 +124,8 @@ static int check_relative_depth(ID3D12CommandQueue* queue) {
         fill(depth.Get(), stride, kAllSrv);
         fill(mv.Get(), 2 * stride, kAllSrv);
         g_presents = next;
-        DlssMotion input{mv.Get(), 0, 0, mw, mh, -2.0f, -2.0f, next == 7};
+        // (A lone DLSS evaluation samples its vectors for the own presentation, as hooks.cpp asks.)
+        DlssMotion input{mv.Get(), 0, 0, mw, mh, -2.0f, -2.0f, next == 7, g_settings.present_mode != 0};
         if (next == 11) {
             // Do not guess the size of a partial or cropped input.
             g_warp.on_dlss_depth(list, depth.Get(), 1, 0, 0, 0, next < 8, 0, input);
@@ -752,6 +755,69 @@ static int check_moving_layers(ID3D12CommandQueue* queue) {
     return 0;
 }
 
+// A finished picture stays off the screen until its time, however the time is reached. `after` stands for its Present.
+static int check_show_evenly(ID3D12CommandQueue* queue) {
+    using namespace r2w;
+    REQUIRE(g_latch_thread && g_latch_wake);
+    Slot& s = g_dev.slots[0];
+    ComPtr<ID3D12Fence> after;
+    REQUIRE(SUCCEEDED(g_dev.native->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&after))));
+    const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    const int64_t ms = qpc_freq() / 1000;
+    WarpStatus st{};
+    g_fg = {};
+    double late[24];
+    int n = 0;
+    for (int i = 1; i <= 28; ++i) {
+        const bool past = i == 25, free = i == 26, backup = i == 27, reuse = i == 28;
+        REQUIRE(SUCCEEDED(s.allocator->Reset()) && SUCCEEDED(s.list->Reset(s.allocator.Get(), nullptr)) && SUCCEEDED(s.list->Close()));
+        const int64_t handed = qpc_now(), due = free ? 0 : past ? handed - ms : handed + (backup || reuse ? 5000 : 4 + i % 5) * ms;
+        s.show.ready = s.show.read = handed;
+        ID3D12CommandList* lists[] = {s.exec};
+        queue->ExecuteCommandLists(1, lists);
+        REQUIRE(signal_present(queue, st));
+        time_picture(queue, s, i % 2 != 0, handed, due);
+        REQUIRE(SUCCEEDED(queue->Signal(after.Get(), i)) && SUCCEEDED(after->SetEventOnCompletion(i, event)));
+        if (backup || reuse) {
+            // The latch thread's own time is far off. The present thread must be able to let the picture go.
+            Sleep(20);
+            REQUIRE(s.showing && s.show.done && after->GetCompletedValue() < uint64_t(i));
+            if (backup) {
+                release_stale_fg_gates(qpc_now());
+                REQUIRE(after->GetCompletedValue() < uint64_t(i));
+                release_stale_fg_gates(qpc_now() + qpc_freq() / 10);
+            }
+        } else {
+            REQUIRE(WaitForSingleObject(event, 1000) == WAIT_OBJECT_0);
+            const int64_t shown = qpc_now();
+            if (due > handed) {
+                REQUIRE(shown >= due);
+                late[n++] = qpc_ms(shown - due);
+            }
+            for (int k = 0; k < 500 && s.showing; ++k) Sleep(1);
+            REQUIRE(!s.showing && s.show.done);
+        }
+        if (reuse) {
+            std::lock_guard<std::mutex> lock(s.cam_mutex);
+            note_times(s, 0);
+        }
+        if (backup || reuse) REQUIRE(WaitForSingleObject(event, 1000) == WAIT_OBJECT_0);
+        for (int k = 0; k < 100 && s.showing; ++k) Sleep(1);
+        REQUIRE(!s.showing && !s.show.armed);
+        std::lock_guard<std::mutex> lock(s.cam_mutex);
+        note_times(s, 0);
+        REQUIRE(!s.show.handed && !s.show.ready && !s.show.read && !s.show.done);
+    }
+    CloseHandle(event);
+    const auto &made = g_fg.times[0], &own = g_fg.times[1];
+    REQUIRE(made.pictures + own.pictures == 28 && made.held > 0 && own.held > 0);
+    g_fg = {};
+    std::sort(late, late + n);
+    std::printf("Shown evenly OK: 24 pictures held to their time, never early; past, none, backup release and slot reuse. Half within %.2f ms of it, the worst %.2f\n",
+                late[n / 2], late[n - 1]);
+    return 0;
+}
+
 // Feed the same camera history the game supplies without ever moving the mouse.
 // Queue a real GPU read of the upload buffer. The CPU submits an unturned
 // view; only the latch thread knows the mouse has since moved four counts.
@@ -808,7 +874,13 @@ static int check_fg_mouse_gate(ID3D12CommandQueue* queue) {
             // GPU through even though it can't reach the arrival signal yet.
             wait_fence(s.gate.go.Get(), g_dev.fence_event, s.gate.value, 1000);
         }
-        if (shutdown) stop_latch();
+        // A picture held for five more seconds must not outlive the thread that would let it go.
+        if (shutdown) {
+            time_picture(queue, s, false, qpc_now(), qpc_now() + 5 * qpc_freq());
+            REQUIRE(s.show.armed);
+            stop_latch();
+            REQUIRE(!s.show.armed);
+        }
         const bool released = armed && s.gate.go->GetCompletedValue() >= s.gate.value;
         REQUIRE(SUCCEEDED(block->Signal(n)));
         REQUIRE(armed && !early && SUCCEEDED(signal) && released == (backup || timeout || shutdown));
@@ -823,6 +895,9 @@ static int check_fg_mouse_gate(ID3D12CommandQueue* queue) {
     REQUIRE(g_fg_mouse_late.load() == late + runs - 3 && g_fg_mouse_fallback.load() == fallback + 3);
     REQUIRE(g_fg_mouse_changed.load() == changed + (runs - 3) / 2);
     REQUIRE(!arm_fg_mouse(queue, s, c, t, {}));  // stopped thread
+    time_picture(queue, s, false, qpc_now(), qpc_now() + qpc_freq());
+    REQUIRE(!s.show.armed && wait_idle());
+    s.showing = false;
     std::puts("FG mouse gate OK: GPU readback, 16 late updates, 8 changed angles, timeout, backup release and shutdown");
     return 0;
 }
@@ -1011,6 +1086,48 @@ static int check_game_view() {
     p.depth_match = 2;
     REQUIRE(game_target(p, b, target) && target.move);
     p.fg_depth_cached = false;
+    {
+        // No stick and the mouse at rest: a cutscene or a fall. The next frame's camera is known, but every picture stays
+        // where Frame Generation drew it. Going to the newest camera would show the whole step in the first picture.
+        Sleep(310);
+        REQUIRE(!camera::stick_in_use());
+        for (const uint32_t n : {2u, 3u, 6u}) {
+            g_fg = {};
+            g_fg.on = g_fg.prev_ok = true;
+            g_fg.prev = a;
+            g_fg.cadence.size = n;
+            float turned = 0, moved = 0;
+            for (unsigned i = 0; i < n; ++i) {
+                g_fg.cadence.place = i;
+                p.generated = g_fg.cadence.generated();
+                p.fg_t = g_fg.cadence.fraction();
+                CamParams pic = b;
+                fg_camera(p, pic);
+                REQUIRE(game_target(p, pic, target) && target.move);
+                const auto drawn = game_view(now, pic, target, 0, 0);
+                REQUIRE(drawn.valid && !drawn.yaw && !drawn.pitch && !drawn.eye[0] && !drawn.eye[1] && !drawn.eye[2]);
+                const float turn = std::atan2(pic.base.fwd[0], pic.base.fwd[2]), move = pic.base.pos[0];
+                REQUIRE(std::fabs(turn - turned - 0.036f / n) < 1e-4f && std::fabs(move - moved - 0.012f / n) < 1e-4f);
+                turned = turn;
+                moved = move;
+                // RivaTuner is running: own presentation is wanted, but the game's frames are used all the same.
+                g_settings.present_mode = 1;
+                REQUIRE(!game_view(now, pic, target, 0, 0).yaw);
+                // Own presentation draws more often than there are pictures. It goes on following the camera.
+                g_overlay_mode = true;
+                const auto own = game_view(now, pic, target, 0, 0);
+                REQUIRE(own.yaw > 0 && own.eye[0] > 0);
+                g_overlay_mode = false;
+                g_settings.present_mode = 0;
+                // Without a paired real time the picture is not left as drawn: it follows the newest camera.
+                auto unpaired = target;
+                unpaired.real = {};
+                REQUIRE(game_view(now, pic, unpaired, 0, 0).yaw > 0);
+            }
+        }
+        camera::note_input_activity();
+        REQUIRE(camera::stick_in_use() && game_view(now, b, target, 0, 0).yaw > 0);
+    }
     g_settings.follow_game_camera = false;
     camera::record_mouse(start, 0, 0);
     camera::record_mouse(start + dt, 36, 0);
@@ -1116,7 +1233,7 @@ static int check_game_view() {
     g_settings = Settings{};
     g_show_delay = g_cam_delay = 0;
     std::puts("In-game views OK: gamepad, latch, mouse fallback, frame horizon and edge budget, stop, 2x/6x pictures turned to the "
-              "newest input (gamepad, mouse, presented together), cuts and orbit limits");
+              "newest input (gamepad, mouse, presented together), cutscenes and falls as drawn, cuts and orbit limits");
     return 0;
 }
 
@@ -1188,6 +1305,7 @@ static int check_group_views() {
             g_fg.on = g_fg.prev_ok = true;
             g_fg.prev = shots[j - 1];
             g_fg.cadence.size = n;
+            camera::note_input_activity();  // a stick turns the camera
             const int64_t aim = shots[j].base.t + dt / 2;
             const float expected = turns[j] + (turns[j + 1] - turns[j]) * 0.5f;
             for (int i = 0; i < n; ++i) {
@@ -1346,7 +1464,8 @@ static int check_dynamic_groups() {
             fg_camera(p, c);
             REQUIRE(game_target(p, c, c.refresh) && c.refresh.follow && c.refresh.grouped);
             c.first_shown = now;
-            // Whatever the group's size, each picture turns to the newest camera: the next frame's, 4 ms on.
+            // Whatever the group's size, each picture turns to the newest camera (a stick turns it): the next frame's, 4 ms on.
+            camera::note_input_activity();
             const auto in_game = game_view(now, c, c.refresh, c.ref_x, c.ref_y);
             const float own = std::atan2(c.base.fwd[0], c.base.fwd[2]);
             REQUIRE(in_game.valid && std::fabs(own + in_game.yaw - 0.014f * (frame + 1.125f)) < 1e-4f);
@@ -1758,6 +1877,7 @@ static int check_slow_fg() {
             fg_camera(p, c);
             REQUIRE(game_target(p, c, c.refresh) && c.refresh.follow && c.refresh.grouped);
             // The stick's turn by now (the newest camera, 0.04, carried on for 30 ms), from each picture's own camera.
+            camera::note_input_activity();
             const auto in_game = game_view(now, c, c.refresh, c.ref_x, c.ref_y);
             const float picture = std::atan2(c.base.fwd[0], c.base.fwd[1]);
             const float turned = 0.04f + 0.04f * float(qpc_freq() * 30 / 1000) / float(dt);
@@ -2373,7 +2493,9 @@ static int check_fg_mouse() {
         REQUIRE(dir * back.yaw < dir * peak.yaw);
         auto correction = last.refresh;
         correction.real.yaw = dir * 0.1f;  // already at the limit before the first new report
-        REQUIRE(close(game_view(t + ms / 2, last, correction, -dir, 0).yaw, dir * limit * 0.098f / 0.102f));
+        auto turning = last;
+        turning.ref_x = -dir * 50;  // the mouse turned the camera that far
+        REQUIRE(close(game_view(t + ms / 2, turning, correction, -dir, 0).yaw, dir * limit * 0.098f / 0.102f));
         camera::record_mouse(t + 2 * ms, dir * 249, 0);
         // A large excursion and return must not leave a correction in the
         // opposite direction. A spaced update still sees its own first leg.
@@ -2386,7 +2508,8 @@ static int check_fg_mouse() {
         // the reference in the distance, without adding it to the net aim.
         correction.real.qpc = t + 2 * ms;
         correction.real.x = dir * 249;
-        REQUIRE(close(game_view(t + 3 * ms, last, correction, dir * 248, 0).yaw, dir * limit * 0.098f / 0.504f));
+        turning.ref_x = dir * 199;
+        REQUIRE(close(game_view(t + 3 * ms, turning, correction, dir * 248, 0).yaw, dir * limit * 0.098f / 0.504f));
         auto zoom = last;
         zoom.vfov *= 0.5f;
         REQUIRE(std::fabs(game_view(t + ms, zoom, zoom.refresh, dir * 250, 0).yaw) < limit);
@@ -2420,6 +2543,56 @@ static int check_fg_mouse() {
         REQUIRE(close(game_view(t + ms, led, led.refresh, -1, 0).yaw, -limit));
         led.refresh.real.x = led.refresh.real.lead_x = led.ref_x = led.ref_lead_x = 10;
         REQUIRE(close(game_view(t + ms, led, led.refresh, -1, 0).yaw, -0.022f));
+        // Draw Ahead aimed the frame 20 ms past its input. Whatever it guessed, the view goes to where the hand really
+        // was by then, whatever it did since: the guesses must not show from picture to picture.
+        const int64_t aimed = t - 30 * ms;
+        camera::clear_mouse_history();
+        for (int i = 0; i <= 30; ++i) camera::record_mouse(aimed + i * ms, 6 * i, 0);
+        led.base.t = led.ref_qpc = aimed;
+        led.ahead_x = 20 * ms;
+        for (int guess : {110, 120, 126}) {
+            led.ref_x = led.ref_lead_x = guess;
+            led.refresh.real = {guess, 0, aimed, 0, 0, guess, 0};
+            const float shown = guess * 0.002f + game_view(t, led, led.refresh, 180, 0).yaw;
+            REQUIRE(close(shown, 0.240f));
+            // Not known yet: the newest input is the best there is.
+            REQUIRE(close(guess * 0.002f + game_view(aimed + 19 * ms, led, led.refresh, 114, 0).yaw, 0.228f));
+        }
+        // In the own presentation the picture froze between refreshes: no settle to the guessed moment there, so the
+        // newest counts show (150 and 170 counts must not give the same view).
+        led.ref_x = led.ref_lead_x = 120;
+        led.refresh.real = {120, 0, aimed, 0, 0, 120, 0};
+        g_overlay_mode = true;
+        const auto at_150 = game_view(t, led, led.refresh, 150, 0);
+        const auto at_170 = game_view(t, led, led.refresh, 170, 0);
+        g_overlay_mode = false;
+        REQUIRE(at_150.valid && at_170.valid && at_150.yaw != at_170.yaw);
+        // A guess too far off is taken back as far as the limit goes, and the other axis is not affected.
+        led.ref_x = led.ref_lead_x = 400;
+        led.refresh.real = {400, 0, aimed, 0, 0, 400, 0};
+        const auto far_off = game_view(t, led, led.refresh, 180, 5);
+        REQUIRE(close(far_off.yaw, -limit) && std::fabs(far_off.pitch) > 0.001f);
+        // The view drops 0.03 at a landing while the mouse goes on by 6 counts. The picture half way follows the 3 counts
+        // it does not have yet and keeps its half of the landing, the other half comes with the real frame.
+        auto landing = last;
+        camera::clear_mouse_history();
+        camera::record_mouse(t - 15 * ms, 0, 0);
+        camera::record_mouse(t, 0, 6);
+        landing.base.t = landing.ref_qpc = t - 15 * ms;
+        landing.ref_x = landing.ref_lead_x = landing.ref_lead_y = 0;
+        landing.ref_y = 3;
+        landing.refresh.real = {0, 6, t, 0, -0.015f - 0.006f, 0, 0};
+        REQUIRE(close(game_view(t + ms, landing, landing.refresh, 0, 6).pitch, -0.006f));
+        // Three times as far as the mouse says: the view is zoomed or its speed not known yet. Nothing is split there.
+        landing.refresh.real.pitch = -0.012f;
+        REQUIRE(close(game_view(t + ms, landing, landing.refresh, 0, 6).pitch, -0.012f));
+        // Counts from before (a missing marker) are never taken for the mouse's part.
+        landing.ref_y = -16000;
+        REQUIRE(close(game_view(t + ms, landing, landing.refresh, 0, 6).pitch, -0.012f));
+        landing.ref_y = 3;
+        landing.ref_qpc = 0;
+        landing.refresh.real.pitch = -0.021f;
+        REQUIRE(close(game_view(t + ms, landing, landing.refresh, 0, 6).pitch, -0.021f));
     }
     last.refresh.real.qpc = 0;
     REQUIRE(!fg_uses_mouse(now, last.refresh, 250, 0));
@@ -2520,7 +2693,7 @@ static int check_fg_mouse() {
     camera::clear_mouse_history();
     REQUIRE(!camera::mouse_window(start, end, false, x, y, travel));
     REQUIRE(camera::mouse_window(start, end, true, x, y, travel) && travel.x == 0 && travel.y == 0);
-    std::puts("FG mouse OK: 2x/6x both modes, real marker, same-token updates, burst timing, orbit, reversal, return, ring wrap and zoom");
+    std::puts("FG mouse OK: 2x/6x both modes, Draw Ahead's error taken back first, a landing spread over its pictures, real marker, same-token updates, burst timing, orbit, reversal, return, ring wrap and zoom");
     return 0;
 }
 
@@ -2764,6 +2937,52 @@ static int check_direct_views() {
     }
     REQUIRE(follows_sweep(steps, 0, 480, 1000, 0.056, -0.056));
     REQUIRE(!follows_sweep(steps, 0, 1000, 1000, 0.056, -0.056));
+
+    {
+        // A game that leaves 26% of each turn for the next frame. Its camera is where the counts minus `behind` are.
+        camera::input::Easing ease;
+        double camera = 0, read = 0;
+        const auto play = [&](int from, int frames, double share, bool menu = false) {
+            double worst = 0;
+            for (int i = from; i < from + frames; ++i) {
+                const double moved = std::round(40 * std::sin(i * 0.23) + 15 * std::sin(i * 0.71));
+                read += moved;
+                const double before = camera;
+                if (menu) camera = before;
+                else camera += (1 - share) * (read - camera);
+                ease.observe(moved, 0, (camera - before) * 0.056, true);
+                if (i >= from + frames - 40 && !menu) worst = std::max(worst, std::fabs(read - ease.behind - camera));
+            }
+            return worst;
+        };
+        REQUIRE(play(0, 50, 0.26) > 5 && ease.share == 0);  // too little seen
+        REQUIRE(play(50, 200, 0.26) < 0.01 && std::fabs(ease.share - 0.26) < 1e-6);
+        play(250, 300, 0.26, true);  // the mouse moves a cursor, the camera rests
+        REQUIRE(std::fabs(ease.share - 0.26) < 1e-6);
+        read = camera;
+        ease.restart();
+        REQUIRE(ease.behind == 0 && play(550, 100, 0.26) < 0.01);
+        REQUIRE(play(650, 1500, 0) < 0.01 && ease.share == 0);  // switched off in the game's options
+        // Draw Ahead's part is eased like the rest.
+        play(2150, 1500, 0.26);
+        for (int i = 0; i < 30; ++i) ease.observe(0, 50, 0, true);
+        REQUIRE(std::fabs(ease.lead - 50) < 0.01 && std::fabs(ease.behind) < 0.01);
+        ease.observe(0, 0, 0, true);
+        REQUIRE(std::fabs(ease.lead - 13) < 0.1);
+        // A steady turn alone does not tell the two apart.
+        camera::input::Easing steady;
+        for (int i = 0; i < 400; ++i) steady.observe(20, 0, 20 * 0.056, true);
+        REQUIRE(steady.share == 0);
+        // A camera exactly one frame late fits the easing model with a share of at least a half (one sine): not easing.
+        camera::input::Easing late;
+        double previous_moved = 0;
+        for (int i = 0; i < 400; ++i) {
+            const double moved = 40 * std::sin(i * 0.3);
+            late.observe(moved, 0, previous_moved * 0.056, true);
+            previous_moved = moved;
+        }
+        REQUIRE(late.share == 0);
+    }
 
     g_settings = Settings{};
     g_settings.use_markers = false;
@@ -3681,6 +3900,887 @@ static void release(std::vector<void*>& blocks) {
     blocks.clear();
 }
 
+// Atomic Heart: Unreal's centimetres, a walking first-person camera that looks like an orbit, and a rendered FG
+// picture whose own depth is still being copied. The hands must stay masked, and the scene filled in behind the HUD
+// must come from where the rendered camera saw it.
+static int check_first_person(ID3D12CommandQueue* queue) {
+    using namespace r2w;
+    using namespace DirectX;
+    constexpr UINT w = 256, h = 144, pitch = w * 4, stride = h * pitch, token = 9000;
+    constexpr auto dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    constexpr auto format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    REQUIRE(ensure_frame(w, h, format) && ensure_inband_textures() && ensure_fg_snapshots());
+    auto& f = g_frame;
+    g_settings = Settings{};
+    g_settings.hud_enable = false;
+    g_overlay_mode = false;
+    g_first_person_game = true;
+    REQUIRE(pivot_mode(g_settings) == 1 && first_person() && chosen_pivot() == 0);
+    g_settings.pivot_mode = 2;  // a distance set by hand still wins
+    REQUIRE(pivot_mode(g_settings) == 2 && !first_person());
+    g_settings.pivot_mode = 0;
+
+    // Two rendered cameras 20 ms, 4 degrees and 8 cm apart, in centimetres.
+    camera::FrameCam cams[2]{};
+    for (int i = 0; i < 2; ++i) {
+        auto& c = cams[i];
+        const float yaw = i * 4 * XM_PI / 180, pitch0 = i * 1.5f * XM_PI / 180;
+        c.valid = c.has_index = c.orientation_ok = c.position_ok = c.depth_ok = true;
+        c.index = token + i;
+        c.vfov = 0.9f;
+        c.aspect = float(w) / h;
+        c.inverted = 1;
+        c.pos[0] = 100.0f + 8 * i;
+        c.lin_b = c.near_dist = 1.0f;
+        const auto fwd = XMVectorSet(std::sin(yaw) * std::cos(pitch0), std::sin(pitch0), std::cos(yaw) * std::cos(pitch0), 0);
+        const auto right = XMVectorSet(std::cos(yaw), 0, -std::sin(yaw), 0);
+        XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(c.fwd), fwd);
+        XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(c.right), right);
+        XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(c.up), XMVector3Cross(fwd, right));
+        c.pitch = pitch0;
+        camera::centimetres_to_metres(c);
+        REQUIRE(std::fabs(c.pos[0] - 1.0f - 0.08f * i) < 1e-6f && std::fabs(c.near_dist - 0.01f) < 1e-8f && std::fabs(c.lin_b - 0.01f) < 1e-8f);
+    }
+
+    auto back = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, dest, L"First-person picture");
+    f.fg_depth = make_texture(w, h, kWarpDepthFormat, D3D12_RESOURCE_FLAG_NONE, dest, L"First-person depth");
+    f.fg_layer = make_texture(w, h, kFgLayerFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, dest, L"First-person HUD layer");
+    auto upload = make_buffer(4 * stride, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, L"First-person input");
+    auto read = make_buffer(2 * stride, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, dest, L"First-person output");
+    REQUIRE(back && f.fg_depth && f.fg_layer && upload && read);
+    constexpr float near_o = 0.01f, far_o = 40.0f;
+    const auto hands = [](UINT x, UINT y) { return x >= 150 && x < 200 && y >= 90; };
+    const auto icon = [](UINT x, UINT y) { return x >= 60 && x < 100 && y >= 40 && y < 80; };
+    void* ptr = nullptr;
+    REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &ptr)));
+    for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+        const UINT k = y * w + x;
+        auto* px = static_cast<uint32_t*>(ptr);
+        px[k] = icon(x, y) ? 0xffffffffu : 0xc0000000u;                                  // the finished picture
+        const float z = hands(x, y) ? 0.45f : 6.0f;
+        static_cast<float*>(ptr)[w * h + k] = far_o / (far_o - near_o) * (1 - near_o / z);
+        px[2 * w * h + k] = icon(x, y) ? 0xffffffffu : 0;                                 // premultiplied white ink
+        px[3 * w * h + k] = 0xc0000000u | (x * 4) | ((y * 4) << 10);                      // the rendered frame: x, y
+    }
+    upload->Unmap(0, nullptr);
+
+    g_fg = {};
+    g_fg.on = g_fg.by_index = true;
+    g_fg.index = token + 1;
+    g_fg.cadence.size = 2;
+    g_fg.cadence.place = 1;  // the rendered picture, not a generated one
+    for (int i = 0; i < 2; ++i) {
+        cams[i].qpc = qpc_now() - (1 - i) * qpc_freq() / 50;
+        cams[i].input_qpc = cams[i].qpc;
+        camera::on_constants(cams[i]);
+    }
+    f.depth_ok = true;
+    f.character_ok = false;
+    f.depth_source = DepthSource::dlss;
+    f.depth_index = token;
+    f.depth_near = near_o;
+    f.depth_far = far_o;
+    f.depth_camera = cams[0];
+    f.depth_eval = qpc_now();
+    auto& pending = g_depth[0];
+    pending = {};
+    pending.ticket = g_dev.depth_done ? g_dev.depth_done[0] + 1 : 1;
+    pending.eval_qpc = qpc_now();
+    pending.frame = 1;
+    pending.w = w;
+    pending.h = h;
+    pending.has_after = true;
+    pending.after_present = token;
+    Prep p{};
+    p.frame = 1;
+    p.w = w;
+    p.h = h;
+    p.bb = back.Get();
+    WarpStatus st;
+    REQUIRE(begin_frame(p, st));
+    REQUIRE(!p.generated && p.cam_match == 2 && p.fg_depth_bridge && p.fg_depth_cached && p.orbit == 0);
+    {   // Older depth, a reset or a third-person camera without a mask must not be used.
+        auto probe = p;
+        probe.depth_match = 0;
+        REQUIRE(bridge_depth(f, probe, pending));
+        probe.cam.reset = true;
+        REQUIRE(!bridge_depth(f, probe, pending));
+        probe.cam.reset = false;
+        g_first_person_game = false;
+        REQUIRE(!bridge_depth(f, probe, pending));
+        g_first_person_game = true;
+        --f.depth_index;
+        REQUIRE(!bridge_depth(f, probe, pending));
+        ++f.depth_index;
+    }
+    auto* list = p.L;
+    const auto fill = [&](ID3D12Resource* r, UINT part, D3D12_RESOURCE_STATES state) {
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.pResource = upload.Get();
+        from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        from.PlacedFootprint.Offset = part * stride;
+        from.PlacedFootprint.Footprint = {r->GetDesc().Format, w, h, 1, pitch};
+        to.pResource = r;
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        barrier(list, r, dest, state);
+    };
+    fill(back.Get(), 0, D3D12_RESOURCE_STATE_PRESENT);
+    fill(f.fg_depth.Get(), 1, kNpsr);
+    fill(f.fg_layer.Get(), 2, kAllSrv);
+    barrier(list, f.fg_color.Get(), kNpsr, dest);
+    fill(f.fg_color.Get(), 3, kNpsr);
+    record_common(p, f.ui.Get(), f.mask.Get(), f.depth.Get(), D3D12_RESOURCE_STATE_PRESENT);
+    REQUIRE(p.masked && !p.character_mask);
+    CamParams rendered = picture_camera(p, st);
+    REQUIRE(rendered.base.ok && !rendered.missing_subject_depth && rendered.orbit == 0);
+
+    // The generated picture between them, with the HUD-less scene of the second.
+    g_fg.prev = g_fg.current = rendered;
+    g_fg.prev_ok = g_fg.current_ok = true;
+    g_fg.prev.base = camera::pose_of(cams[0]);
+    g_fg.prev.pitch0 = cams[0].pitch;
+    const CamParams between = lerp_cam(g_fg.prev, g_fg.current, 0.5f);
+    float m[32];
+    p.sl_has_index = true;
+    p.sl_index = token + 5;
+    REQUIRE(!scene_matrix(p, between, m));  // some other frame's scene
+    p.sl_index = token + 1;
+    REQUIRE(!scene_matrix(p, rendered, m) && scene_matrix(p, between, m));
+    const float focal = 0.5f * h / std::tan(0.45f);
+    // Where the second camera saw the scenery the generated picture shows at a pixel, from the poses alone.
+    const auto expected = [&](float x, float y, float& ox, float& oy) {
+        const auto& a = between.base;
+        const auto& b = g_fg.current.base;
+        const auto af = XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(a.fwd)), ar = XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(a.right));
+        const auto d = af + ar * ((x - w * 0.5f) / focal) - XMVector3Cross(af, ar) * ((y - h * 0.5f) / focal);
+        const auto dot = [&](const float* v) { return XMVectorGetX(XMVector3Dot(d, XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(v)))); };
+        ox = w * 0.5f + focal * dot(b.right) / dot(b.fwd);
+        oy = h * 0.5f - focal * dot(b.up) / dot(b.fwd);
+    };
+    p.hud_used = p.blend_ui = true;
+    p.hudless = f.fg_color.Get();
+    p.hud_match = 2;
+    f.native_ui = f.layer_valid = f.layer_paired = true;
+    REQUIRE(record_compose(p, f.gen.Get(), f.ui.Get(), kNpsr, &between));
+    const auto sample = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES state, UINT offset, UINT row) {
+        D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+        from.pResource = r;
+        to.pResource = read.Get();
+        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        to.PlacedFootprint.Offset = offset;
+        to.PlacedFootprint.Footprint = {r->GetDesc().Format, w, h, 1, row};
+        barrier(list, r, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        barrier(list, r, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+    };
+    sample(f.mask.Get(), kAllSrv, 0, w);
+    sample(f.gen.Get(), kNpsr, stride, pitch);
+    REQUIRE(SUCCEEDED(list->Close()));
+    ID3D12CommandList* lists[] = {p.slot->exec};
+    queue->ExecuteCommandLists(1, lists);
+    p.slot->fence_value = ++g_dev.fence_next;
+    REQUIRE(SUCCEEDED(queue->Signal(g_dev.fence.Get(), p.slot->fence_value)));
+    REQUIRE(wait_idle() && SUCCEEDED(read->Map(0, nullptr, &ptr)));
+    float shift = 0, worst = 0;
+    for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+        const bool held = static_cast<const uint8_t*>(ptr)[y * w + x] != 0;
+        // Grown by one pixel at this size, no further.
+        REQUIRE(held == (x >= 149 && x < 201 && y >= 89));
+        const uint32_t c = static_cast<const uint32_t*>(ptr)[w * h + y * w + x];
+        if (!icon(x, y)) {
+            REQUIRE((c & 0x3fffffffu) == 0);
+            continue;
+        }
+        float ex, ey;
+        expected(x + 0.5f, y + 0.5f, ex, ey);
+        shift = std::max(shift, std::fabs(ex - x - 0.5f));
+        worst = std::max({worst, std::fabs((c & 1023) / 4 + 0.5f - ex), std::fabs(((c >> 10) & 1023) / 4 + 0.5f - ey)});
+    }
+    read->Unmap(0, nullptr);
+    REQUIRE(shift > 4 && worst < 0.75f);
+    pending = {};
+    cams[1].ue4 = true;  // clears the camera history for the next check
+    camera::on_constants(cams[1]);
+    camera::release_ue4();
+    g_first_person_game = false;
+    g_settings = Settings{};
+    g_fg = {};
+    f = Frame{};
+    std::printf("First person OK: metres, automatic pivot off, rendered picture with pending depth, hands grown 1 px, HUD holes turned %.1f px (max error %.2f)\n",
+                shift, worst);
+    return 0;
+}
+
+// A wall and a lamp nearer than the first-person limit go with the scene, the weapon in front of them does not. A game
+// whose motion vectors leave the weapon's own motion out, or say nothing, keeps everything near in place as before.
+static int check_near_scenery(ID3D12CommandQueue* queue) {
+    using namespace r2w;
+    using namespace DirectX;
+    constexpr UINT w = 256, h = 144, pitch = w * 8, stride = h * pitch, token = 12000;
+    constexpr auto dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    constexpr auto format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    if (!(g_dev.depth_marker_support & D3D12_COMMAND_LIST_SUPPORT_FLAG_DIRECT)) return 0;
+    const float focal = 0.5f * h / std::tan(0.45f), sy = 2 * focal / h, sx = 2 * focal / w;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    REQUIRE(SUCCEEDED(g_dev.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))));
+    REQUIRE(SUCCEEDED(g_dev.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))));
+    auto back = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PRESENT, L"Near picture");
+    auto depth = make_texture(w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, dest, L"Near depth");
+    auto motion = make_texture(w, h, DXGI_FORMAT_R32G32_FLOAT, D3D12_RESOURCE_FLAG_NONE, dest, L"Near vectors");
+    auto upload = make_buffer(2 * stride, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, L"Near input");
+    auto read = make_buffer(w * h, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, dest, L"Near output");
+    REQUIRE(back && depth && motion && upload && read);
+    bool seen = true;
+    const auto weapon = [&](UINT x, UINT y) { return seen && x >= 150 && x < 200 && y >= 90; };
+    const auto distance = [&](UINT x, UINT y) {
+        if (weapon(x, y)) return 0.45f;
+        if (x >= 60 && x < 110 && y >= 30 && y < 80) return 0.4f;  // the lamp
+        return x < 180 ? 0.6f : 6.0f;
+    };
+    // swinging: as soon as the weapon is known it swings 12 px left and 6 down a frame, faster than the view turns.
+    // swinging4: the same with three generated pictures for each frame instead of one.
+    // glimpsed: from the frame after the proof on, the weapon is there in every second one only.
+    enum Kind { good, no_weapon, silent, swinging, swinging4, glimpsed };
+    uint32_t index = token;
+    for (const Kind kind : {good, no_weapon, silent, swinging, swinging4, glimpsed}) {
+        const bool swings = kind == swinging || kind == swinging4;
+        const int size = kind == swinging4 ? 4 : 2;
+        REQUIRE(wait_idle());
+        g_frame = Frame{};
+        REQUIRE(ensure_frame(w, h, format) && ensure_inband_textures() && ensure_fg_snapshots());
+        g_settings = Settings{};
+        g_settings.hud_enable = false;
+        g_overlay_mode = false;
+        g_first_person_game = true;
+        g_sl_depth_qpc = g_snapshot_depth_qpc = 0;
+        g_fg = {};
+        g_fg.on = g_fg.by_index = true;
+        g_fg.cadence.size = size;
+        g_fg.cadence.place = size - 1;
+        for (auto& e : g_depth) e.has_after = false;
+        index += 100;
+        float yaw = 0, side = 0;
+        XMMATRIX before = XMMatrixIdentity();
+        const int frames = swings ? 40 : 24, rest = frames - 4;
+        for (int i = 0; i < frames; ++i, ++index) {
+            seen = kind != glimpsed || i < 11 || i % 2 == 0;
+            if (i == 8) g_fg.near_held = g_fg.near_own = g_fg.near_travel = 0;  // until here they came from the game before
+            // Turns, walks sideways, then stands still.
+            if (i > 0 && i < rest) yaw += (i % 8 < 6 ? 1.5f : -2.0f) * XM_PI / 180;
+            if (i > 10 && i < rest && kind != glimpsed) side += 0.01f;
+            const auto fwd = XMVectorSet(std::sin(yaw), 0, std::cos(yaw), 0), right = XMVectorSet(std::cos(yaw), 0, -std::sin(yaw), 0);
+            const auto now = XMMatrixMultiply(XMMatrixLookToLH(XMVectorSet(side, 0, 0, 1), fwd, XMVectorSet(0, 1, 0, 0)),
+                                              XMMatrixSet(sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, 0, 1, 0, 0, 0.01f, 0));
+            if (!i) before = now;
+            const auto to_previous = XMMatrixMultiply(XMMatrixInverse(nullptr, now), before);
+            before = now;
+            void* ptr = nullptr;
+            REQUIRE(SUCCEEDED(upload->Map(0, nullptr, &ptr)));
+            for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+                const float z = distance(x, y), u = (x + 0.5f) / w, v = (y + 0.5f) / h;
+                *reinterpret_cast<float*>(static_cast<uint8_t*>(ptr) + y * pitch + x * 4) = 0.01f / z;
+                auto* m = reinterpret_cast<float*>(static_cast<uint8_t*>(ptr) + stride + y * pitch + x * 8);
+                const auto from = XMVector4Transform(XMVectorSet(u * 2 - 1, 1 - v * 2, 0.01f / z, 1), to_previous);
+                m[0] = XMVectorGetX(from) / XMVectorGetW(from) * 0.5f + 0.5f - u;
+                m[1] = 0.5f - XMVectorGetY(from) / XMVectorGetW(from) * 0.5f - v;
+                if (kind == silent) m[0] = m[1] = 0;
+                if (kind != no_weapon && kind != silent && weapon(x, y)) m[0] *= 0.08f, m[1] = 0.3f / h;  // it sways a little
+                if (swings && i > 12 && weapon(x, y)) m[0] = 12.0f / w, m[1] = -6.0f / h;
+            }
+            upload->Unmap(0, nullptr);
+            const auto fill = [&](ID3D12Resource* r, UINT part) {
+                D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+                from.pResource = upload.Get();
+                from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                from.PlacedFootprint.Offset = part * stride;
+                from.PlacedFootprint.Footprint = {r->GetDesc().Format, w, h, 1, pitch};
+                to.pResource = r;
+                if (i) barrier(list.Get(), r, kNpsr, dest);
+                list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                barrier(list.Get(), r, dest, kNpsr);
+            };
+            if (kind != good && !i) {
+                barrier(list.Get(), depth.Get(), kNpsr, dest);
+                barrier(list.Get(), motion.Get(), kNpsr, dest);
+            }
+            fill(depth.Get(), 0);
+            fill(motion.Get(), 1);
+            DlssMotion vectors;
+            vectors.texture = motion.Get();
+            vectors.scale_x = float(w);
+            vectors.scale_y = float(h);
+            vectors.every = true;
+            g_warp.on_dlss_depth(list.Get(), depth.Get(), 0, 0, w, h, true, 0, vectors);
+            REQUIRE(g_depth_latest >= 0 && g_depth[g_depth_latest].has_vectors && !g_depth[g_depth_latest].has_flow);
+            g_depth[g_depth_latest].has_after = true;
+            g_depth[g_depth_latest].after_present = index - 1;
+            REQUIRE(SUCCEEDED(list->Close()));
+            ID3D12CommandList* game[] = {list.Get()};
+            queue->ExecuteCommandLists(1, game);
+            ++g_dev.fence_next;
+            REQUIRE(SUCCEEDED(queue->Signal(g_dev.fence.Get(), g_dev.fence_next)) && wait_idle());
+            REQUIRE(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)));
+            camera::FrameCam cam{};
+            cam.has_index = cam.valid = cam.depth_ok = cam.orientation_ok = cam.position_ok = cam.clip_ok = true;
+            cam.index = index;
+            cam.qpc = qpc_now();
+            cam.vfov = 0.9f;
+            cam.aspect = float(w) / h;
+            cam.inverted = 1;
+            cam.near_dist = cam.lin_b = 0.01f;
+            cam.pos[0] = side;
+            XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(cam.fwd), fwd);
+            XMStoreFloat3(reinterpret_cast<XMFLOAT3*>(cam.right), right);
+            cam.up[1] = 1;
+            XMStoreFloat4x4(reinterpret_cast<XMFLOAT4X4*>(cam.clip_to_prev), to_previous);
+            camera::on_constants(cam);
+            g_fg.index = index;
+            g_depth[g_depth_latest].eval_qpc = qpc_now();
+            // The generated pictures come first and show the weapon on its way.
+            const bool every = swings || kind == no_weapon;
+            for (int place = every ? 0 : size - 1; place < size; ++place) {
+                g_fg.cadence.place = place;
+                Prep p{};
+                p.frame = 900 + size * i + place;
+                p.bb = back.Get();
+                p.w = w;
+                p.h = h;
+                WarpStatus st{};
+                const bool first = place == 0 || !every, made = place + 1 < size;
+                REQUIRE(begin_frame(p, st) && p.cam_match == 2 && p.depth_match == 2 && (p.vectors || !first) && p.generated == made);
+                record_common(p, g_frame.ui.Get(), g_frame.mask.Get(), g_frame.depth.Get(), D3D12_RESOURCE_STATE_PRESENT);
+                REQUIRE(p.masked && !p.character_mask && p.slot->near_pending == first);
+                D3D12_TEXTURE_COPY_LOCATION from{}, to{};
+                from.pResource = g_frame.mask.Get();
+                to.pResource = read.Get();
+                to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                to.PlacedFootprint.Footprint = {kMaskFormat, w, h, 1, w};
+                barrier(p.L, g_frame.mask.Get(), kAllSrv, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                p.L->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+                barrier(p.L, g_frame.mask.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kAllSrv);
+                REQUIRE(SUCCEEDED(p.L->Close()));
+                ID3D12CommandList* lists[] = {p.slot->exec};
+                queue->ExecuteCommandLists(1, lists);
+                p.slot->fence_value = ++g_dev.fence_next;
+                REQUIRE(SUCCEEDED(queue->Signal(g_dev.fence.Get(), p.slot->fence_value)) && wait_idle());
+                REQUIRE(SUCCEEDED(read->Map(0, nullptr, &ptr)));
+                // The proof takes ten frames of turning.
+                const bool proves = kind != no_weapon && kind != silent, split = proves && i > 12;
+                int wrong = 0;
+                for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+                    const bool held = static_cast<const uint8_t*>(ptr)[y * w + x] != 0;
+                    if (made) {
+                        // At 2x six pixels to the right and three up from where the frame has it, down to the edge of the screen.
+                        const float back = 1 - float(place + 1) / size, left = 150 + 12 * back, top = 90 - 6 * back;
+                        const bool inside = x >= left && x + 1 <= left + 50 && y >= top;
+                        const bool near_it = x + 4 >= left && x < left + 54 && y + 4 >= top;
+                        wrong += split && (held ? !near_it : inside);
+                        // Without the split the weapon is held where the frame has it, not carried along with the scene.
+                        const bool vicinity = x >= 146 && x < 214 && y + 4 >= 90;
+                        const bool in_weapon = x >= 150 && x + 1 <= 200 && y >= 90;
+                        const bool near_weapon = x + 4 >= 150 && x < 204 && y + 4 >= 90;
+                        wrong += !split && vicinity && (held ? !near_weapon : in_weapon);
+                        continue;
+                    }
+                    const bool want = split ? seen && x >= 149 && x < 201 && y >= 89 : x < 181 || (seen && x < 201 && y >= 89);
+                    wrong += held != want;
+                }
+                read->Unmap(0, nullptr);
+                if (proves && i >= 9 && i <= 12) continue;
+                if (kind == glimpsed && i >= rest) continue;  // where it was last seen stays until the view turns again
+                if (wrong) std::fprintf(stderr, "near scenery, game %d, frame %d, picture %d: %d pixels wrong, score %d\n", int(kind), i, place, wrong, g_fg.near_score);
+                REQUIRE(!wrong);
+            }
+        }
+        REQUIRE(kind == no_weapon ? g_fg.near_score < 0 : g_fg.near_score >= 10);
+        REQUIRE(g_fg.near_moved == uint64_t(swings || kind == no_weapon ? frames * (size - 1) : 0));
+        // The log's figure for how far the weapon moves: less than a pixel a frame, or 13 while it swings.
+        const double travel = double(g_fg.near_travel) / 16 / double(std::max<uint64_t>(1, g_fg.near_held + g_fg.near_own));
+        REQUIRE(swings ? travel > 9 && travel < 14 && g_fg.near_own > 0 : travel < 1);
+    }
+    list->Close();
+    g_first_person_game = false;
+    g_settings = Settings{};
+    g_fg = {};
+    g_frame = Frame{};
+    for (auto& e : g_depth) e = {};
+    camera::FrameCam last{};
+    last.ue4 = last.valid = last.orientation_ok = true;  // clears the camera history for the next check
+    last.fwd[2] = last.right[0] = last.up[1] = 1;
+    last.qpc = qpc_now();
+    camera::on_constants(last);
+    camera::release_ue4();
+    std::puts("Near scenery OK: a wall and a lamp within the limit turn with the scene, the weapon stays, also at rest. Generated pictures (2x, 4x) hold a swinging weapon where they show it. Vectors without the weapon's motion change nothing");
+    return 0;
+}
+
+// Test pictures with 4 bytes a pixel on their way to the GPU and back, several in one buffer.
+struct Pictures {
+    ID3D12CommandQueue* queue;
+    UINT w, h;
+    ComPtr<ID3D12Resource> upload, read;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+
+    bool init(UINT parts) {
+        using namespace r2w;
+        const UINT64 bytes = UINT64(parts) * 4 * w * h;
+        upload = make_buffer(bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, L"Test input");
+        read = make_buffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, L"Test output");
+        return upload && read && SUCCEEDED(g_dev.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) &&
+               SUCCEEDED(g_dev.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)));
+    }
+    bool finish() {
+        using namespace r2w;
+        if (FAILED(list->Close())) return false;
+        ID3D12CommandList* lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        ++g_dev.fence_next;
+        return SUCCEEDED(queue->Signal(g_dev.fence.Get(), g_dev.fence_next)) && wait_idle() && SUCCEEDED(allocator->Reset()) &&
+               SUCCEEDED(list->Reset(allocator.Get(), nullptr));
+    }
+    void put(ID3D12Resource* r, UINT part, D3D12_RESOURCE_STATES state) { copy(r, part, state, true); }
+    void get(ID3D12Resource* r, UINT part, D3D12_RESOURCE_STATES state) { copy(r, part, state, false); }
+    void copy(ID3D12Resource* r, UINT part, D3D12_RESOURCE_STATES state, bool in) {
+        const auto used = in ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE;
+        D3D12_TEXTURE_COPY_LOCATION texture{}, buffer{};
+        texture.pResource = r;
+        buffer.pResource = in ? upload.Get() : read.Get();
+        buffer.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        buffer.PlacedFootprint.Offset = UINT64(part) * 4 * w * h;
+        buffer.PlacedFootprint.Footprint = {r->GetDesc().Format, w, h, 1, 4 * w};
+        r2w::barrier(list.Get(), r, state, used);
+        list->CopyTextureRegion(in ? &texture : &buffer, 0, 0, 0, in ? &buffer : &texture, nullptr);
+        r2w::barrier(list.Get(), r, used, state);
+    }
+};
+
+// HUD parts pinned to something in the world stay whole in the scene, the others go into the layer (Atomic Heart's loot
+// rings and prompts). A faint copy of solid HUD inside the HUD-less picture (its health bar) must not come out from
+// behind it either.
+static int check_world_markers(ID3D12CommandQueue* queue) {
+    using namespace r2w;
+    using namespace DirectX;
+    constexpr UINT w = 1024, h = 576;
+    constexpr auto format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    REQUIRE(ensure_frame(w, h, format) && ensure_inband_textures() && ensure_fg_snapshots() && ensure_blit_pso(format));
+    auto& f = g_frame;
+    g_settings = Settings{};
+    g_settings.edge_blur = 0;
+    g_overlay_mode = false;
+    g_capture.sdr = true;  // (a 10-bit SDR picture, as Atomic Heart's)
+    Pictures gpu{queue, w, h};
+    REQUIRE(gpu.init(4));
+    struct Spot { float x, y; };
+    // Opacity of the white HUD at a pixel: a bar, letters and a crosshair, then the rings at `rings`.
+    const auto still = [](UINT x, UINT y) {
+        if (y >= 500 && y < 516 && x >= 60 && x < 300) return x < 240 ? 1.0f : 0.4f;
+        if (y >= 40 && y < 52 && x >= 50 && x < 250) return (x * 7 / 5) % 9 < 3 || (y == 45 && x % 9 < 6) ? 1.0f : 0.0f;
+        if ((x == w / 2 && y > h / 2 - 9 && y < h / 2 + 9) || (y == h / 2 && x > w / 2 - 9 && x < w / 2 + 9)) return 0.7f;
+        return 0.0f;
+    };
+    const auto ring = [](const Spot& c, UINT x, UINT y) {
+        const float r = std::hypot(x + 0.5f - c.x, y + 0.5f - c.y);
+        return 0.8f * std::clamp(1.5f - std::fabs(r - 12.0f), 0.0f, 1.0f);
+    };
+    const auto opacity = [&](const std::vector<Spot>& rings, UINT x, UINT y) {
+        float a = still(x, y);
+        for (const auto& c : rings) a = std::max(a, ring(c, x, y));
+        return a;
+    };
+    auto scene = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"Marker FG scene");
+    auto tag = make_texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"Marker FG tag");
+    auto finished = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"Marker FG picture");
+    REQUIRE(scene && tag && finished);
+    const auto ground = [](UINT x, UINT y) {
+        const UINT n = (x * 73856093u ^ y * 19349663u) >> 7;
+        return 0.08f + 0.0006f * float(y % 200) + 0.0002f * float(x) + 0.012f * float(n % 16) / 15;
+    };
+    const auto grey = [](float v) { const UINT k = UINT(std::lround(std::clamp(v, 0.0f, 1.0f) * 1023)); return 0xc0000000u | k | k << 10 | k << 20; };
+    void* ptr = nullptr;
+
+    // Signs at points in the world, seen by a camera that turns and walks: loot rings, a waypoint with its distance and
+    // a prompt with a dark, plain inside. Next to them a bar, letters, the crosshair and its two arcs on the screen.
+    {
+        struct Ink { float a, v; };  // opacity, brightness of the ink
+        const float focal = 0.5f * h / std::tan(0.45f);
+        const auto fixed = [&](UINT x, UINT y) -> Ink {
+            const float dx = x + 0.5f - w * 0.5f, dy = y + 0.5f - h * 0.5f;
+            if (std::fabs(std::hypot(dx, dy) - 60) < 1.5f && std::fabs(dx) > 40) return {0.9f, 1};
+            const float a = still(x, y);
+            return {a, 1};
+        };
+        // Relative to its point on the screen: 0, 1 a ring, 2 a waypoint, 3 a prompt.
+        const auto shape = [](int kind, float x, float y) -> Ink {
+            const auto box = [](float x, float y, float r, float stroke) {
+                const float d = std::max(std::fabs(x), std::fabs(y));
+                return std::clamp(r + 0.5f - d, 0.0f, 1.0f) * std::clamp(d - (r - stroke) + 0.5f, 0.0f, 1.0f);
+            };
+            if (kind < 2) return {0.8f * std::clamp(1.5f - std::fabs(std::hypot(x, y) - 12), 0.0f, 1.0f), 1};
+            if (kind == 2) {
+                if (y > 22 && y < 34 && std::fabs(x) < 16) return {std::fmod(x + 64, 8.0f) < 2.5f || (y > 27 && y < 29) ? 1.0f : 0.0f, 1};
+                const float d = std::fabs(x) + std::fabs(y);
+                return {std::clamp(1.8f - std::fabs(d - 14), 0.0f, 1.0f), 1};
+            }
+            const float frame = box(x, y, 23, 2);
+            if (frame > 0) return {std::max(frame, std::max(std::fabs(x), std::fabs(y)) < 22 ? 0.6f : 0.0f), frame};
+            if (std::max(std::fabs(x), std::fabs(y)) >= 23) return {0, 0};
+            const bool letter = (x > -6 && x < -3 && std::fabs(y) < 9) || (x > -6 && x < 6 && ((y > -9 && y < -6) || (y > -2 && y < 1)));
+            return letter ? Ink{1, 1} : Ink{0.6f, 0};
+        };
+        // Filtered as the game's textures are: they move by less than a pixel.
+        const auto sign = [&](int kind, float x, float y) -> Ink {
+            if (std::max(std::fabs(x), std::fabs(y)) > 40) return {0, 0};
+            float a = 0, ink = 0;
+            for (int k = 0; k < 16; ++k) {
+                const Ink s = shape(kind, x + (k % 4) * 0.25f - 0.375f, y + (k / 4) * 0.25f - 0.375f);
+                a += s.a / 16;
+                ink += s.a * s.v / 16;
+            }
+            return {a, a > 0 ? ink / a : 0};
+        };
+        // Metres: right, up, ahead.
+        const float at[4][3] = {{1.6f, 0.9f, 8}, {-2.4f, -0.8f, 6}, {-6, 5, 30}, {0.22f, -0.05f, 1.7f}};
+        struct Pose { float yaw = 0, pitch = 0, x = 0, z = 0; };
+        const auto view_projection = [&](const Pose& p) {
+            const auto eye = XMVectorSet(p.x, 0, p.z, 1);
+            const auto way = XMVectorSet(std::sin(p.yaw) * std::cos(p.pitch), std::sin(p.pitch), std::cos(p.yaw) * std::cos(p.pitch), 0);
+            const float sy = 2 * focal / h, sx = 2 * focal / w;
+            return XMMatrixMultiply(XMMatrixLookToLH(eye, way, XMVectorSet(0, 1, 0, 0)),
+                                    XMMatrixSet(sx, 0, 0, 0, 0, sy, 0, 0, 0, 0, 0, 1, 0, 0, 0.1f, 0));
+        };
+        struct Leg { const char* name; int frames; float right, up, strafe, ahead; bool clamped, prompt; };  // pixels, metres a frame
+        const Leg legs[] = {
+            {"start", 2, 0, 0, 0, 0, false, false},      {"turn", 5, 9, 2, 0, 0, false, false},
+            {"prompt", 8, -7, 0, 0, 0, false, true},     {"flick", 4, 38, -6, 0, 0, false, true},
+            {"back", 8, -19, 3, 0, 0, false, true},      {"rest", 2, 0, 0, 0, 0, false, true},
+            {"slow turn", 8, 0.4f, 0, 0, 0, false, true}, {"creep", 8, 0, 1.1f, 0, 0, false, true},
+            {"strafe", 8, 0, 0, 0.03f, 0, false, true},  {"walk and turn", 8, -5, 1, -0.02f, 0.04f, false, true},
+            {"clamped waypoint", 6, 8, 0, 0, 0, true, false}};
+        Pose pose, last;
+        int frame = 0, judged = 0, touching = 0, before = 0;
+        bool failed = false;
+        for (const auto& leg : legs) {
+            for (int i = 0; i < leg.frames; ++i, ++frame) {
+                last = pose;
+                pose.yaw += leg.right / focal;
+                pose.pitch += leg.up / focal;
+                pose.x += leg.strafe;
+                pose.z += leg.ahead;
+                const auto now = view_projection(pose);
+                XMFLOAT4X4 to_prior;
+                XMStoreFloat4x4(&to_prior, XMMatrixMultiply(XMMatrixInverse(nullptr, now), view_projection(last)));
+                float spot[4][2];
+                for (int k = 0; k < 4; ++k) {
+                    const auto c = XMVector4Transform(XMVectorSet(at[k][0], at[k][1], at[k][2], 1), now);
+                    spot[k][0] = (XMVectorGetX(c) / XMVectorGetW(c) * 0.5f + 0.5f) * w;
+                    spot[k][1] = (0.5f - XMVectorGetY(c) / XMVectorGetW(c) * 0.5f) * h;
+                }
+                if (leg.clamped) spot[2][0] = 40, spot[2][1] = 300;
+                // Which kind of HUD each pixel shows: 1 on the screen, 2 in the world.
+                static uint8_t kind[w * h];
+                static float faint[w * h];
+                REQUIRE(SUCCEEDED(gpu.upload->Map(0, nullptr, &ptr)));
+                auto* px = static_cast<uint32_t*>(ptr);
+                for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+                    const UINT k = y * w + x;
+                    Ink ink = fixed(x, y);
+                    kind[k] = ink.a > 0;
+                    for (int j = 0; j < (leg.prompt ? 4 : 3); ++j) {
+                        const Ink s = sign(j, x + 0.5f - spot[j][0], y + 0.5f - spot[j][1]);
+                        if (!(s.a > 0)) continue;
+                        ink = s;
+                        kind[k] = j == 2 && leg.clamped ? 1 : 2;
+                    }
+                    const float g = ground((x + UINT(4096 + pose.yaw * focal)) % w, y);  // (scenery that moves too)
+                    faint[k] = ink.a;
+                    px[k] = grey(g);
+                    px[w * h + k] = ink.a >= 0.99f ? 0xffffffffu : ink.a > 0.7f ? 0xaa808080u : 0;
+                    px[2 * w * h + k] = grey(ink.a * ink.v + (1 - ink.a) * g);
+                }
+                gpu.upload->Unmap(0, nullptr);
+                gpu.put(scene.Get(), 0, kNpsr);
+                gpu.put(tag.Get(), 1, kNpsr);
+                gpu.put(finished.Get(), 2, kNpsr);
+                const auto hud = g_warp.record_fg_hud(gpu.list.Get(), scene.Get(), tag.Get(), false, finished.Get(), {&to_prior.m[0][0], true, false});
+                REQUIRE(hud.slot >= 0 && hud.ui);
+                gpu.get(g_fg_hud[hud.slot].layer.Get(), 0, kNpsr);
+                gpu.get(hud.ui, 1, kNpsr);
+                REQUIRE(gpu.finish() && SUCCEEDED(gpu.read->Map(0, nullptr, &ptr)));
+                const auto* out = static_cast<const uint32_t*>(ptr);
+                const auto near_other = [&](UINT x, UINT y, int other, int reach) {
+                    for (int v = -reach; v <= reach; v += 2) for (int u = -reach; u <= reach; u += 2) {
+                        const int p = int(x) + u, q = int(y) + v;
+                        if (p >= 0 && q >= 0 && p < int(w) && q < int(h) && kind[q * w + p] == other) return true;
+                    }
+                    return false;
+                };
+                int wrong_sign = 0, wrong_fixed = 0, contact = 0;
+                for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+                    const UINT k = y * w + x;
+                    if (!kind[k] || faint[k] < 0.05f) continue;
+                    const bool lifted = out[k] >> 24;
+                    if (kind[k] == 2 && lifted && !near_other(x, y, 1, 10)) ++(near_other(x, y, 1, 24) ? contact : wrong_sign);
+                    if (kind[k] == 1 && !lifted && !near_other(x, y, 2, 24)) ++(near_other(x, y, 2, 40) ? contact : wrong_fixed);
+                    // DLSS-G gets the game's own tag for a sign in the world, and the full opacity of the rest.
+                    const UINT a = out[w * h + k] >> 24, own = faint[k] >= 0.99f ? 255 : faint[k] > 0.7f ? 0xaa : 0;
+                    if (lifted ? kind[k] == 1 && std::abs(int(a) - int(std::lround(faint[k] * 255))) > 4 : a != own) {
+                        std::fprintf(stderr, "%s, frame %d: tag %u at %u,%u, opacity %.3f, kind %d, lifted %d\n", leg.name, i, a, x, y, faint[k], kind[k], lifted);
+                        REQUIRE(false);
+                    }
+                }
+                gpu.read->Unmap(0, nullptr);
+                // Without a turn there is nothing to tell the fixed HUD by yet, and nothing that could show it.
+                const bool settled = frame > 2 && !(leg.clamped && i < 2);
+                if (!settled) continue;
+                ++judged;
+                touching = std::max(touching, contact);  // where a prompt lies against the crosshair's arc
+                if (wrong_sign || wrong_fixed)
+                    std::fprintf(stderr, "%s, frame %d: %d pixels of signs lifted, %d of the fixed HUD left behind\n", leg.name, i, wrong_sign, wrong_fixed);
+                // What just appeared, or came out from behind a prompt, has no frame before to compare with.
+                const int wrong = wrong_sign + wrong_fixed;
+                failed |= wrong > 32 || (wrong && before);
+                before = wrong;
+            }
+        }
+        REQUIRE(!failed);
+        std::printf("Signs in the world OK: whole and left to the scene in %d frames of turns from 0.4 to 38 px, walking and a prompt across the crosshair, the rest of the HUD lifted. At most %d pixels wrong where the two touch\n", judged, touching);
+    }
+
+    std::vector<Spot> rings{{700, 170}, {330, 330}, {860, 400}};
+    // The DLSS-G input pass. A textured slope, with and without a faint copy of the bar's solid part, slightly smaller.
+    const auto baked = [](UINT x, UINT y) { return y >= 501 && y < 515 && x >= 61 && x < 239; };
+    float copy_left = 0, clean_touched = 0, tag_error = 0;
+    double strip = 0, strip_pixels = 0;
+    for (int faint = 0; faint < 2; ++faint) {
+        REQUIRE(SUCCEEDED(gpu.upload->Map(0, nullptr, &ptr)));
+        auto* px = static_cast<uint32_t*>(ptr);
+        const auto grey = [](float v) { const UINT k = UINT(std::lround(std::clamp(v, 0.0f, 1.0f) * 1023)); return 0xc0000000u | k | k << 10 | k << 20; };
+        for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+            const UINT k = y * w + x;
+            const float a = opacity(rings, x, y), g = ground(x, y) + (faint && baked(x, y) ? 0.08f : 0);
+            px[k] = grey(g);
+            px[w * h + k] = a >= 0.99f ? 0xffffffffu : a > 0.6f ? 0xaa000000u : 0;  // two bits of alpha at best
+            px[2 * w * h + k] = grey(a + (1 - a) * g);
+        }
+        gpu.upload->Unmap(0, nullptr);
+        gpu.put(scene.Get(), 0, kNpsr);
+        gpu.put(tag.Get(), 1, kNpsr);
+        gpu.put(finished.Get(), 2, kNpsr);
+        const auto hud = g_warp.record_fg_hud(gpu.list.Get(), scene.Get(), tag.Get(), false, finished.Get(), {});
+        REQUIRE(hud.slot >= 0 && hud.ui && hud.ui->GetDesc().Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+        gpu.get(g_fg_hud[hud.slot].scene.Get(), 0, kNpsr);
+        gpu.get(hud.ui, 1, kNpsr);
+        REQUIRE(gpu.finish() && SUCCEEDED(gpu.read->Map(0, nullptr, &ptr)));
+        const auto* out = static_cast<const uint32_t*>(ptr);
+        for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+            const float off = std::fabs((out[y * w + x] & 1023) / 1023.0f - ground(x, y));
+            if (!faint) clean_touched = std::max(clean_touched, off);
+            else copy_left = std::max(copy_left, off);
+            if (faint && baked(x, y)) strip += (out[y * w + x] & 1023) / 1023.0 - ground(x, y), ++strip_pixels;
+            const UINT u = out[w * h + y * w + x];
+            const float a = opacity(rings, x, y), g = ground(x, y) + (faint && baked(x, y) ? 0.08f : 0);
+            // Over the game's scene the repaired tag gives the finished picture, as DLSS-G assumes.
+            tag_error = std::max(tag_error, std::fabs((u & 255) / 255.0f + (1 - (u >> 24) / 255.0f) * g - (a + (1 - a) * g)));
+        }
+        gpu.read->Unmap(0, nullptr);
+    }
+    strip /= strip_pixels;
+    std::printf("HUD-less copy: %.4f left of 0.080 on average (one pixel %.3f), clean scene changed by %.3f, repaired tag error %.3f\n",
+                strip, copy_left, clean_touched, tag_error);
+    REQUIRE(std::fabs(strip) < 0.004 && copy_left < 0.03f && clean_touched < 0.003f && tag_error < 0.012f);
+    gpu.list->Close();
+    REQUIRE(wait_idle());
+    for (auto& e : g_fg_hud) e = {};
+    g_settings = Settings{};
+    g_fg = {};
+    f = Frame{};
+    g_capture.sdr = false;
+    return 0;
+}
+
+// A see-through popup is one thing: all of it holds its place on the screen, whatever moves behind it, and a panel that
+// hangs in the world is never held as a whole. With the measures of Atomic Heart's "Blueprint unlocked" at 4K: glass of 26%
+// opacity that the tag calls a third, letters, and liquid edges that bend the scenery on both sides of them. It opens
+// during a turn, fades out and fades in again. The same with glass too faint for the tag, and under a dark veil or a
+// brightening pass over the whole picture, which the tag leaves out as well. Such an effect stays in the scene, and with
+// it what the tag leaves out of the popup under it (its glass while it fades). A loot ring below it belongs to the world.
+// Known limit: while a popup grows whose glass the tag leaves out, its outline and the letters it uncovers are new in
+// every picture, and nothing tells yet where they belong. Some of them slide with the scene until it stops growing.
+static int check_popups(ID3D12CommandQueue* queue) {
+    using namespace r2w;
+    using namespace DirectX;
+    constexpr UINT w = 1920, h = 1080;
+    constexpr auto format = DXGI_FORMAT_R10G10B10A2_UNORM;
+    const float focal = 0.5f * h / std::tan(0.45f);
+    g_capture.sdr = true;  // (a 10-bit SDR picture, as Atomic Heart's)
+    REQUIRE(ensure_frame(w, h, format) && ensure_inband_textures() && ensure_fg_snapshots());
+    Pictures gpu{queue, w, h};
+    REQUIRE(gpu.init(3));
+    auto scene = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"Popup FG scene");
+    auto tag = make_texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"Popup FG tag");
+    auto finished = make_texture(w, h, format, D3D12_RESOURCE_FLAG_NONE, kNpsr, L"Popup FG picture");
+    REQUIRE(scene && tag && finished);
+    // Walls full of holes, a pipe and plain stretches, at a direction of the world (in pixels).
+    const auto wall = [](float u, float v) {
+        const float hole = std::hypot(u - 44 * std::floor(u / 44) - 22, v - 52 * std::floor(v / 52) - 26);
+        if (std::fabs(v - 60 - 12 * std::sin(u / 150)) < 22) return 0.22f;
+        if (std::sin(u / 97) < -0.1f) return 0.07f + 0.04f * std::sin(u / 23 + v / 80);
+        return 0.38f - 0.26f * std::clamp(16 - hole, 0.0f, 1.0f);
+    };
+    struct Ink { float a, v; };  // opacity, brightness of the ink
+    const auto popup = [](float x, float y, float half, float glass) -> Ink {
+        const float edge = std::fabs(x) - half - 12 * std::exp(-y * y / 2000);
+        if (std::fabs(y) >= 155 || edge > 4) return {0, 0};
+        const auto letters = [](float x, float y, float size) {
+            const float k = x - size * std::floor(x / size), stroke = size / 5;
+            return k < stroke || (k < 0.7f * size && (y < stroke || std::fabs(y - 0.5f * size) < 0.5f * stroke || y > size - stroke));
+        };
+        const float line = std::clamp(4 - std::fabs(edge), 0.0f, 1.0f);
+        float over = line;
+        if (edge < -12 && y >= -71 && y < -43 && std::fabs(x) < 180 && letters(x, y + 71, 28)) over = 0.55f;
+        if (edge < -12 && y >= -23 && y < 19 && std::fabs(x) < 335 && letters(x, y + 23, 42)) over = 1;
+        const float a = 1 - (1 - over) * (1 - glass);
+        return {a, (over * (line > 0 ? 1.0f : 0.92f) + (1 - over) * glass * 0.787f) / a};
+    };
+    const auto ring = [](float x, float y, float, float) -> Ink { return {0.8f * std::clamp(3 - std::fabs(std::hypot(x, y) - 24), 0.0f, 1.0f), 1}; };
+    // Filtered as the game's textures are: what hangs in the world moves by less than a pixel.
+    const auto filtered = [](const auto& shape, float x, float y, float half, float glass) -> Ink {
+        float a = 0, ink = 0;
+        for (int k = 0; k < 4; ++k) {
+            const Ink s = shape(x + (k % 2) * 0.5f - 0.25f, y + (k / 2) * 0.5f - 0.25f, half, glass);
+            a += s.a / 4;
+            ink += s.a * s.v / 4;
+        }
+        return {a, a > 0 ? ink / a : 0};
+    };
+    const auto grey = [](float v) { const UINT k = UINT(std::lround(std::clamp(v, 0.0f, 1.0f) * 1023)); return 0xc0000000u | k | k << 10 | k << 20; };
+    const auto view_projection = [&](float yaw, float pitch) {
+        const auto way = XMVectorSet(std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch), 0);
+        return XMMatrixMultiply(XMMatrixLookToLH(XMVectorZero(), way, XMVectorSet(0, 1, 0, 0)),
+                                XMMatrixSet(2 * focal / w, 0, 0, 0, 0, 2 * focal / h, 0, 0, 0, 0, 0, 1, 0, 0, 0.1f, 0));
+    };
+    struct Kind { const char* name; float glass, veil; bool in_world; };  // veil: how much darker the corners get (< 0: brighter)
+    const Kind kinds[] = {{"popup", 0.263f, 0, false}, {"faint popup", 0.12f, 0, false}, {"popup under a veil", 0.263f, 0.12f, false},
+                          {"popup under a brightening pass", 0.263f, -0.12f, false}, {"panel in the world", 0.263f, 0, true},
+                          {"faint panel in the world", 0.12f, 0, true}};
+    struct Leg { const char* name; int frames; float right, up, from, to; };  // pixels a frame, the popup's strength
+    const Leg legs[] = {{"before", 2, 9, 1, 0, 0},      {"opening", 8, 9, 0, 1, 1}, {"turn", 5, 9, 0, 1, 1},     {"slow turn", 6, 0.6f, 0.1f, 1, 1},
+                        {"back", 6, -14, 2, 1, 1},      {"up", 4, 0, 7, 1, 1},      {"rest", 2, 0, 0, 1, 1},     {"flick", 4, 45, 0, 1, 1},
+                        {"fading out", 12, 9, 0, 1, 0}, {"closed", 2, 9, 0, 0, 0},  {"fading in", 12, -5, 0, 0, 1}, {"open", 3, -5, 0, 1, 1}};
+    static uint8_t kind[w * h];  // what each pixel shows: 1 HUD on the screen, 2 in the world, 3 scenery far from both
+    static float seen[w * h];    // how much of it shows there
+    void* ptr = nullptr;
+    int judged = 0;
+    uint64_t scenery_held = 0;
+    double worst[3]{};
+    for (const auto& what : kinds) {
+        double full[3]{};  // what shows of it at its full strength
+        float yaw = 0, pitch = 0;
+        int shown = 0, frame = 0;
+        for (const auto& leg : legs) for (int i = 0; i < leg.frames; ++i, ++frame) {
+            const auto last = view_projection(yaw, pitch);
+            yaw += leg.right / focal;
+            pitch += leg.up / focal;
+            const auto now = view_projection(yaw, pitch);
+            XMFLOAT4X4 to_prior;
+            XMStoreFloat4x4(&to_prior, XMMatrixMultiply(XMMatrixInverse(nullptr, now), last));
+            const auto place = [&](float x, float y) {
+                const auto c = XMVector4Transform(XMVectorSet(x, y, 1, 0), now);
+                return XMFLOAT2{(XMVectorGetX(c) / XMVectorGetW(c) * 0.5f + 0.5f) * w, (0.5f - XMVectorGetY(c) / XMVectorGetW(c) * 0.5f) * h};
+            };
+            const auto middle = what.in_world ? place(0, 0) : XMFLOAT2{w * 0.5f, h * 0.5f}, loot = place(0.12f, -0.2f);
+            const float strength = leg.from + (leg.to - leg.from) * float(i + 1) / leg.frames;
+            shown = strength > 0 ? shown + 1 : 0;
+            const float half = &leg == &legs[1] ? std::min(60.0f + 54 * shown, 370.0f) : 370.0f;
+            const auto look = [&](float x, float y) {
+                const float a = (x - w * 0.5f) / focal, b = (h * 0.5f - y) / focal;
+                const float up = b * std::cos(pitch) + std::sin(pitch), ahead = std::cos(pitch) - b * std::sin(pitch);
+                return wall((yaw + std::atan2(a, ahead)) * focal, std::atan2(up, std::hypot(a, ahead)) * focal);
+            };
+            REQUIRE(SUCCEEDED(gpu.upload->Map(0, nullptr, &ptr)));
+            auto* px = static_cast<uint32_t*>(ptr);
+            concurrency::parallel_for(UINT(0), h, [&](UINT y) {
+                for (UINT x = 0; x < w; ++x) {
+                    const UINT k = y * w + x;
+                    const float fx = x + 0.5f, fy = y + 0.5f, dx = fx - middle.x, dy = fy - middle.y;
+                    const bool near_popup = strength > 0 && std::fabs(dx) < half + 90 && std::fabs(dy) < 165;
+                    const bool near_ring = std::fabs(fx - loot.x) < 30 && std::fabs(fy - loot.y) < 30;
+                    const float g = near_popup || near_ring ? look(fx, fy) : 0.2f;  // (the rest of the scenery plays no part)
+                    float behind = g;
+                    Ink ink{0, 0};
+                    kind[k] = 0;  // (the scenery that the popup's edges bend shows no ink: nobody can tell where it belongs)
+                    if (near_popup) {
+                        ink = filtered(popup, dx, dy, half, what.glass);
+                        ink.a *= strength;
+                        const float edge = std::fabs(dx) - half, bend = what.in_world ? 0 : 14 * strength * std::exp(-edge * edge / 600);
+                        if (bend > 0.5f) behind = look(fx + bend, fy);
+                        if (ink.a > 0) kind[k] = what.in_world ? 2 : 1;
+                    }
+                    if (near_ring && !kind[k]) {
+                        ink = filtered(ring, fx - loot.x, fy - loot.y, 0, 0);
+                        if (ink.a > 0) kind[k] = 2;
+                    }
+                    const float veil = what.veil * std::min(std::hypot(fx / w - 0.5f, fy / h - 0.5f) * 2, 1.0f);
+                    const uint32_t before = grey(g), after = grey((ink.a * ink.v + (1 - ink.a) * behind) * (1 - veil)), level = UINT(std::lround(ink.a * 3));
+                    // Nobody can judge what neither the tag nor the two pictures show.
+                    if (!level && std::abs(int(after & 1023) - int(before & 1023)) <= 14) kind[k] = 0;
+                    // Under an effect over the picture, nothing tells what the tag leaves out from the effect.
+                    if (what.veil != 0 && !level && kind[k] == 1) kind[k] = 0;
+                    if (!near_popup && !near_ring) kind[k] = 3;
+                    seen[k] = ink.a;
+                    px[k] = before;
+                    px[w * h + k] = level * 0x55000000u;
+                    px[2 * w * h + k] = after;
+                }
+            });
+            gpu.upload->Unmap(0, nullptr);
+            gpu.put(scene.Get(), 0, kNpsr);
+            gpu.put(tag.Get(), 1, kNpsr);
+            gpu.put(finished.Get(), 2, kNpsr);
+            const auto hud = g_warp.record_fg_hud(gpu.list.Get(), scene.Get(), tag.Get(), false, finished.Get(), {&to_prior.m[0][0], true, false});
+            REQUIRE(hud.slot >= 0 && hud.ui);
+            gpu.get(g_fg_hud[hud.slot].layer.Get(), 0, kNpsr);
+            REQUIRE(gpu.finish() && SUCCEEDED(gpu.read->Map(0, nullptr, &ptr)));
+            const auto* out = static_cast<const uint32_t*>(ptr);
+            double wrong[4]{}, all[4]{};
+            int held = 0;  // pixels of the scenery far from both
+            for (UINT k = 0; k < w * h; ++k) {
+                all[kind[k]] += seen[k];
+                if ((out[k] >> 24 != 0) != (kind[k] == 1)) wrong[kind[k]] += seen[k];
+                held += kind[k] == 3 && out[k] >> 24;
+            }
+            gpu.read->Unmap(0, nullptr);
+            if (held) std::fprintf(stderr, "%s, %s, frame %d: %d pixels of the scenery are held on the screen\n", what.name, leg.name, i, held);
+            scenery_held += held;
+            for (int j = 1; j < 3; ++j) full[j] = std::max(full[j], all[j]);
+            // What just appeared has no picture before to compare with, nor has anything in the first two pictures.
+            if (frame < 2 || (shown && shown < 3) || (&leg == &legs[1] && what.glass < 0.25f && !what.in_world)) continue;
+            ++judged;
+            for (int j = 1; j < 3; ++j) {
+                // A sign in the world can lag a picture behind in parts, but never all of it.
+                const double share = full[j] > 0 ? wrong[j] / full[j] : 0, bound = what.in_world ? 0.1 : 0.01;
+                worst[j] = std::max(worst[j], share / bound);
+                if (share > bound / 4)
+                    std::fprintf(stderr, "%s, %s, frame %d (strength %.2f): %.1f%% of what shows %s\n", what.name, leg.name, i, strength, 100 * share,
+                                 j == 1 ? "slides with the scene" : "is held on the screen");
+            }
+        }
+    }
+    gpu.list->Close();
+    REQUIRE(wait_idle());
+    for (auto& e : g_fg_hud) e = {};
+    g_settings = Settings{};
+    g_fg = {};
+    g_frame = Frame{};
+    g_capture.sdr = false;
+    std::printf("Popups OK: %d frames of turns from 0.6 to 45 px, fades, a veil and a brightening pass; the worst picture got %.0f%% of what it "
+                "may wrong\n", judged, 100 * std::max(worst[1], worst[2]));
+    REQUIRE(worst[1] <= 1 && worst[2] <= 1 && !scenery_held);
+    return 0;
+}
+
 // MinHook while there is free memory near a function; a far hook (relay in memory 1 to 2 GB away, or in the unused
 // end of the module's code) when there is none; nothing for a function that starts with a relative address.
 static int check_far_hooks() {
@@ -3726,6 +4826,171 @@ static int check_far_hooks() {
     release(blocks);
     std::printf("Far hooks OK: MinHook nearby, relay in unused code bytes (+0x%llX), relay in memory %llu MB away, refused relative start\n",
                 static_cast<unsigned long long>(cave - reinterpret_cast<uintptr_t>(exe)), static_cast<unsigned long long>(distance >> 20));
+    return 0;
+}
+
+// Streamline's two functions as a Frame Generation plugin has them. It refuses more pictures than it can make.
+static struct {
+    uint32_t most = 5;  // pictures made for each of the game's (0: a plugin from before it said so)
+    bool deaf = false;  // it does not take the question at all
+    int warn = 0;       // result for a call it took: 39 warns out of VRAM
+    int calls = 0, questions = 0;
+    uint32_t mode = 0, generated = 0;  // of the last call it took
+} g_fake_fg;
+
+__declspec(noinline) static int fake_set_options(const void*, r2w::multiplier::Options* o) {
+    ++g_fake_fg.calls;
+    if (o->mode && o->generated > std::max(g_fake_fg.most, 1u)) return 38;
+    g_fake_fg.mode = o->mode;
+    g_fake_fg.generated = o->generated;
+    return g_fake_fg.warn;
+}
+__declspec(noinline) static int fake_get_state(const void*, r2w::multiplier::Reply* r, const r2w::multiplier::Options*) {
+    ++g_fake_fg.questions;
+    if (g_fake_fg.deaf) return 25;
+    r->most_generated = g_fake_fg.most;
+    return g_fake_fg.warn;
+}
+
+// The user's multiplier reaches Frame Generation, the game's own structure stays as it is, and nothing the card cannot do
+// is left standing. A newer NVIDIA file takes the place of the game's only when it is one, and the game's is kept.
+static int check_multiplier() {
+    using namespace r2w;
+    using namespace r2w::multiplier;
+    auto& fake = g_fake_fg;
+    struct {
+        Options o;
+        uint8_t rest[80];
+    } game{};
+    static_assert(sizeof(game) == 120);
+    const uint8_t viewport[40]{};
+    auto* volatile set_options = &fake_set_options;
+    REQUIRE(hooks::init());
+    g_settings = Settings{};
+    attach(reinterpret_cast<void*>(&fake_set_options), reinterpret_cast<void*>(&fake_get_state));
+    REQUIRE(state().found);
+    const auto call = [&](uint32_t mode, int multiplier, int setting) {
+        g_settings.fg_multiplier = setting;
+        game.o = {nullptr, {}, 1, mode, uint32_t(multiplier) - 1};
+        const Options before = game.o;
+        fake.calls = 0;
+        const int result = set_options(viewport, &game.o);
+        return (result == 0 || result == 39) && !std::memcmp(&before, &game.o, sizeof(before));
+    };
+    const auto got = [&](uint32_t mode, int multiplier) { return fake.mode == mode && int(fake.generated) + 1 == multiplier; };
+    REQUIRE(call(kOff, 2, 4) && got(kOff, 2) && !state().most && !state().asked);  // the card is asked once it is on
+    REQUIRE(call(kOn, 2, 4) && got(kOn, 2) && state().most == 6 && state().asked == 2);
+    fake.warn = 39;  // out of VRAM, but the call still took effect
+    REQUIRE(call(kOn, 2, 4) && got(kOn, 4) && fake.calls == 1);
+    for (int setting = 2; setting <= 6; ++setting) REQUIRE(call(kOn, 2, setting) && got(kOn, setting));
+    REQUIRE(call(kOn, 2, 9) && got(kOn, 6));
+    REQUIRE(call(kOn, 4, 2) && got(kOn, 2) && state().asked == 4);
+    for (int setting : {-1, 0, 1}) REQUIRE(call(kOn, 3, setting) && got(kOn, 3));
+    REQUIRE(call(2, 2, 3) && got(2, 3));  // automatic
+    REQUIRE(call(kDynamic, 2, 3) && got(kOn, 3) && call(kDynamic, 2, 0) && got(kDynamic, 2));
+    REQUIRE(call(kOff, 2, 3) && got(kOff, 2) && !state().asked);
+    fake.warn = 0;
+    fake.most = 1;  // less than it said: the game's own number goes through after all
+    REQUIRE(call(kOn, 2, 5) && got(kOn, 2) && fake.calls == 2);
+    fake.most = 5;
+    REQUIRE(fake.questions == 1);
+
+    // A game that sets its options once: again when the user picks another number, but only then.
+    const auto wait = [] { g_sent_qpc = qpc_now() - qpc_freq(); };
+    REQUIRE(call(kOn, 2, 3) && got(kOn, 3));
+    fake.calls = 0;
+    g_settings.fg_multiplier = 5;
+    refresh();
+    REQUIRE(!fake.calls);  // it may be a game that sets them for each frame
+    wait();
+    refresh();
+    REQUIRE(fake.calls == 1 && got(kOn, 5));
+    wait();
+    refresh();
+    g_settings.fg_multiplier = 0;
+    REQUIRE(fake.calls == 1);
+    refresh();
+    REQUIRE(fake.calls == 2 && got(kOn, 2));
+    REQUIRE(call(kOff, 2, 4));
+    wait();
+    refresh();
+    REQUIRE(fake.calls == 1 && got(kOff, 2));
+    // Not with structures chained to them, nor a version of unknown size.
+    for (const bool chained : {true, false}) {
+        g_settings.fg_multiplier = 3;
+        game.o = {chained ? &game : nullptr, {}, chained ? 1ull : 6ull, kOn, 1};
+        REQUIRE(!set_options(viewport, &game.o) && got(kOn, 3));
+        g_settings.fg_multiplier = 4;
+        wait();
+        refresh();
+        REQUIRE(got(kOn, 3));
+    }
+
+    // A warning answer to asking the limit still leaves the limit known.
+    g_most = g_silent = fake.questions = 0;
+    g_reported = false;
+    fake.deaf = false;
+    fake.most = 5;
+    fake.warn = 39;
+    REQUIRE(call(kOn, 2, 4) && got(kOn, 2) && state().most == 6 && g_reported.load());
+    REQUIRE(fake.questions == 1);
+    fake.warn = 0;
+
+    // An old plugin says nothing about its limit, or returns an error: 2x, and it is not asked for ever.
+    fake.most = 0;
+    for (const bool deaf : {false, true}) {
+        g_most = g_silent = fake.questions = 0;
+        g_reported = false;
+        fake.deaf = deaf;
+        for (int i = 0; i < 100; ++i) REQUIRE(!state().most && call(kOn, 2, 4) && got(kOn, 2));
+        for (int i = 0; i < 20; ++i) REQUIRE(state().most == 2 && call(kOn, 2, 4) && got(kOn, 2) && fake.calls == 1);
+        REQUIRE(fake.questions == 100);
+        find_file();
+        REQUIRE(state().file == File::unknown);  // a plugin that never said its limit leaves the file unknown
+    }
+    hooks::shutdown();
+    REQUIRE(call(kOn, 2, 4) && got(kOn, 2));
+    g_get_state = nullptr;
+    g_asked = g_most = g_sent = 0;
+    g_reported = false;
+    g_settings = Settings{};
+
+    // msvcrt.dll (7.0) stands for the game's file, dxgi.dll (10.0) for NVIDIA's newest.
+    namespace fs = std::filesystem;
+    wchar_t temp[MAX_PATH], system[MAX_PATH];
+    REQUIRE(GetTempPathW(MAX_PATH, temp) && GetSystemDirectoryW(system, MAX_PATH));
+    const fs::path root = std::wstring(temp) + L"r2w_files_" + std::to_wstring(GetCurrentProcessId());
+    const fs::path old = fs::path(system) / L"msvcrt.dll", recent = fs::path(system) / L"dxgi.dll";
+    const std::wstring folder = (root / L"game").native() + L"\\", file = folder + L"nvngx_dlssg.dll", kept = folder + L"nvngx_dlssg.old.dll", kept2 = folder + L"nvngx_dlssg.old2.dll";
+    const auto download = [&](const wchar_t* number, const fs::path& from) {
+        fs::create_directories(root / L"models" / L"versions" / number / L"files");
+        fs::copy_file(from, root / L"models" / L"versions" / number / L"files" / L"160_E658700.bin");
+    };
+    fs::create_directories(folder);
+    fs::copy_file(old, file);
+    REQUIRE(!newest_in(root / L"models").version);  // no such folder
+    download(L"20318480", recent);
+    download(L"20318464", old);
+    const Found newest = newest_in(root / L"models");
+    const uint64_t before = version_of(file);
+    REQUIRE(before && newest.version > before && newest.path.find(L"20318480") != std::wstring::npos);
+    const HMODULE loaded = LoadLibraryExW(file.c_str(), nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    REQUIRE(loaded && place(newest, folder) == File::placed);  // while the game has it open
+    FreeLibrary(loaded);
+    REQUIRE(version_of(file) == newest.version && version_of(kept) == before);
+    REQUIRE(place(newest, folder) == File::newest && version_of(kept) == before);
+    fs::copy_file(old, file, fs::copy_options::overwrite_existing);  // the game was repaired
+    const HMODULE loaded_again = LoadLibraryExW(file.c_str(), nullptr, LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+    REQUIRE(loaded_again && place(newest, folder) == File::placed && version_of(file) == newest.version && version_of(kept) == before && version_of(kept2) == before);  // .old is taken, so the backup goes to .old2
+    FreeLibrary(loaded_again);
+    fs::remove(kept);
+    fs::remove(kept2);
+    fs::copy_file(old, file, fs::copy_options::overwrite_existing);
+    REQUIRE(place({newest.path + L".gone", newest.version}, folder) == File::failed && version_of(file) == before && !fs::exists(kept));
+    fs::remove(file);
+    REQUIRE(place(newest, folder) == File::failed && fs::is_empty(folder));
+    fs::remove_all(root);
+    std::puts("Multiplier OK: 2x to 6x, the card's limit, off, dynamic, refused, options set once, an old plugin, and NVIDIA's newest file");
     return 0;
 }
 
@@ -3787,6 +5052,36 @@ static int check_helper_launch() {
     REQUIRE(hook_owner(kernel32_create) == before);
     REQUIRE(run_exit_7(false) == 7 && g_create_calls == 1);
     std::printf("Helper launch OK: past a hook on kernel32's CreateProcessW (named %s), exit codes, unhooked again\n", owner.c_str());
+    return 0;
+}
+
+// The game's own config keeps everything else, and a second start has nothing to change.
+static int check_game_smoothing() {
+    using namespace r2w;
+    wchar_t temp[MAX_PATH];
+    REQUIRE(GetTempPathW(MAX_PATH, temp));
+    const std::wstring folder = std::wstring(temp) + L"r2w_config_" + std::to_wstring(GetCurrentProcessId()) + L"\\";
+    REQUIRE(CreateDirectoryW(folder.c_str(), nullptr));
+    const std::wstring engine = folder + L"Engine.ini", input = folder + L"Input.ini";
+    const std::string before = "[Core.System]\r\nPaths=../../../Engine/Content\r\nPaths=%GAMEDIR%Content\r\n\r\n[Other]\r\nKey=1\r\n";
+    FILE *out = nullptr, *in = nullptr;
+    REQUIRE(!_wfopen_s(&out, engine.c_str(), L"wb") && std::fwrite(before.data(), 1, before.size(), out) == before.size() && !std::fclose(out));
+    const bool first = stop_mouse_smoothing(folder), second = stop_mouse_smoothing(folder);
+    char text[1024]{};
+    REQUIRE(!_wfopen_s(&in, engine.c_str(), L"rb"));
+    std::fread(text, 1, sizeof(text) - 1, in);
+    std::fclose(in);
+    wchar_t value[16], old[16];
+    GetPrivateProfileStringW(L"/Script/Engine.InputSettings", L"bEnableMouseSmoothing", L"", value, 16, input.c_str());
+    GetPrivateProfileStringW(L"Engine.PlayerInput", L"bEnableMouseSmoothing", L"", old, 16, input.c_str());
+    DeleteFileW(engine.c_str());
+    DeleteFileW(input.c_str());
+    RemoveDirectoryW(folder.c_str());
+    REQUIRE(first && !second);
+    REQUIRE(!std::strncmp(text, before.data(), before.size()));
+    REQUIRE(std::strstr(text, "[SystemSettings]\r\nah.Input.EnableMouseSmoothing=0\r\n"));
+    REQUIRE(!std::wcscmp(value, L"False") && !std::wcscmp(old, L"False"));
+    std::puts("Game smoothing OK: switched off in both files, the rest kept, once");
     return 0;
 }
 
@@ -4202,6 +5497,8 @@ static int check_fg_inputs(ID3D12CommandQueue* present) {
     REQUIRE(SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
     g_settings = Settings{};
     g_settings.use_depth = false;
+    ComPtr<ID3D12Fence> release;
+    REQUIRE(SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&release))));
     g_settings.hud_dilate = 4;  // even the maximum must not expand the native alpha
     g_settings.edge_blur = 0;
     g_capture.sdr = true;
@@ -4223,6 +5520,8 @@ static int check_fg_inputs(ID3D12CommandQueue* present) {
                                 x == 9 ? 0x60000000u : x == 10 ? 0x80400000u : 0x00ffffffu;
         const int a = line[stride / 4 + x] >> 24;
         line[5 * stride / 4 + x] = 0xc0000000u | (blend(0, a, 1023) << 10) | blend(x == 10 ? 64 : 0, a, 0);
+        // A faint white glyph whose alpha did not survive in the tag.
+        if (x == 11) line[5 * stride / 4 + x] = 0xc0000000u | (102u << 20) | (1023u << 10) | 102u;
         bytes[2 * stride + y * pitch + x] = x >= 26 ? 255 : x == 9 ? 96 : 0;
     }
     upload->Unmap(0, nullptr);
@@ -4268,10 +5567,17 @@ static int check_fg_inputs(ID3D12CommandQueue* present) {
         // Missing, aliased and incompatible colour references are all safe
         // alpha-only fallbacks, even after the paired slot has been reused.
         auto* reference = group == 3 ? nullptr : group == 4 ? scene.Get() : group == 5 ? ui.Get() : back.Get();
-        g_warp.on_fg_hud(list.Get(), scene.Get(), layer, only_alpha, g_fg.index - UINT(only_alpha), !only_alpha, reference);
+        g_settings.hud_repair = group != 1;
+        const auto hud = g_warp.record_fg_hud(list.Get(), scene.Get(), layer, only_alpha, reference, {});
         REQUIRE(g_fg_hud_copies.load() == recorded + 1);
-        const UINT slot = group % kFgHudSlots;
+        const UINT slot = group % kFgHudRing;
         auto& entry = g_fg_hud[slot];
+        // DLSS-G gets a repaired copy only of an SDR pair that matches, and only if wanted. Nothing is read before it is
+        // published.
+        REQUIRE(hud.slot == int(slot) && !entry.time &&
+                hud.ui == (reference == back.Get() && g_settings.hud_repair && g_capture.sdr ? entry.repaired.Get() : nullptr));
+        REQUIRE(g_warp.repaired_ui(layer) == hud.ui && !g_warp.repaired_ui(scene.Get()));
+        g_warp.publish_fg_hud(hud.slot, g_fg.index - UINT(only_alpha), !only_alpha);
         REQUIRE(entry.ticket && !copy_written(kDepthEntries + slot, entry.ticket));
         barrier(list.Get(), scene.Get(), kNpsr, dest);
         barrier(list.Get(), layer, kNpsr, dest);
@@ -4285,14 +5591,33 @@ static int check_fg_inputs(ID3D12CommandQueue* present) {
         probe.present_index = g_fg.index;
         pick_fg_input(probe);
         REQUIRE(!probe.sl_res && !probe.sl_ui.res);  // no speculative reads
+        // Only a frame that DLSS-G named, and only its own copy, may be read in GPU order.
+        g_fg.exact = true;
+        if (group) ++probe.present_index;
+        else --probe.present_index;
+        pick_fg_input(probe);
+        REQUIRE(!probe.sl_res);
+        probe.present_index = g_fg.index;
+        pick_fg_input(probe);
+        REQUIRE(bool(probe.sl_res) == !only_alpha && entry.read_until == (only_alpha ? 0 : g_dev.fence_next + 1));
+        g_fg.exact = false;
+        entry.read_until = 0;
         ID3D12CommandList* commands[] = {list.Get()};
+        // As with DLSS-G: the present queue waits for the producer, and the first picture is recorded and submitted
+        // while the producer has not even started.
+        const bool queued = group == 1;
+        if (queued) {
+            REQUIRE(!only_alpha && SUCCEEDED(producer->Wait(release.Get(), 1)));
+            REQUIRE(SUCCEEDED(present->Wait(fence.Get(), group + 1)));
+            g_fg.exact = true;
+        }
         producer->ExecuteCommandLists(1, commands);
         REQUIRE(SUCCEEDED(producer->Signal(fence.Get(), group + 1)));
-        REQUIRE(wait_fence(fence.Get(), g_dev.fence_event, group + 1, 2000));
-        REQUIRE(copy_written(kDepthEntries + slot, entry.ticket));
+        REQUIRE(queued || wait_fence(fence.Get(), g_dev.fence_event, group + 1, 2000));
+        REQUIRE(copy_written(kDepthEntries + slot, entry.ticket) == !queued);
         REQUIRE(!recent_fg_input(probe, qpc_now(), g_fg.index + 1, true));
         REQUIRE(!recent_fg_input(probe, qpc_now() - qpc_freq(), g_fg.index, true));
-        REQUIRE(!recent_fg_input(probe, qpc_now(), g_fg.index - 2, true));
+        REQUIRE(!recent_fg_input(probe, qpc_now(), g_fg.index - 3, true));
         probe.cam.reset = true;
         REQUIRE(!recent_fg_input(probe, qpc_now(), g_fg.index - 1, false));
         for (UINT i = 0; i < 6; ++i) {
@@ -4387,17 +5712,31 @@ static int check_fg_inputs(ID3D12CommandQueue* present) {
             present->ExecuteCommandLists(1, lists);
             REQUIRE(signal_present(present, st));
             p.slot->fence_value = g_dev.fence_next;
+            if (queued && !i) {
+                REQUIRE(!copy_written(kDepthEntries + slot, entry.ticket) && g_fg.early_hud);
+                REQUIRE(SUCCEEDED(release->Signal(1)));
+            }
             REQUIRE(wait_idle() && SUCCEEDED(read->Map(0, nullptr, &ptr)));
+            g_fg.exact = false;
             for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
                 const int a = opacity(x);
                 const auto* row = static_cast<const uint8_t*>(ptr) + y * pitch;
                 const auto* rgba = reinterpret_cast<const uint16_t*>(row + stride) + x * 4;
                 const UINT clean = reinterpret_cast<const UINT*>(row)[x] & 0x3fffffffu;
+                if (x == 11 && f.layer_paired) {
+                    // Every picture shows it over the clean scene, also a generated one that lacks it.
+                    const auto half = [&](int k) { return DirectX::PackedVector::XMConvertHalfToFloat(rgba[k]); };
+                    REQUIRE(clean == (1023u << 10));
+                    REQUIRE(std::fabs(half(3) - 0.1f) < 0.004f && std::fabs(half(0) - half(3)) < 0.004f &&
+                            std::fabs(half(1) - half(3)) < 0.004f && std::fabs(half(2) - half(3)) < 0.004f);
+                    continue;
+                }
                 if (!g_capture.sdr) {
-                    // The conventional HDR mask expands the last sample at
-                    // x=10 by four pixels and sends it to Latewarp as opaque.
-                    REQUIRE(clean == (x <= 14 ? 1023u << 10 : red));
-                    REQUIRE(rgba[3] == (x <= 14 ? 0x3c00 : 0));
+                    // The conventional HDR mask expands the last sample at x=10 by four pixels and sends it to
+                    // Latewarp as opaque. The faint one at x=11 stays in the scene: HDR recovers no opacity.
+                    const UINT last = 14;
+                    REQUIRE(clean == (x <= last ? 1023u << 10 : red));
+                    REQUIRE(rgba[3] == (x <= last ? 0x3c00 : 0));
                     continue;
                 }
                 const UINT unchanged = reinterpret_cast<const UINT*>(row + 3 * stride)[x];
@@ -4420,7 +5759,7 @@ static int check_fg_inputs(ID3D12CommandQueue* present) {
                     // in the input to Latewarp at its original position.
                     for (int dx : {-4, 0, 4}) {
                         const int from = int(x) + dx;
-                        if (from < 6 || from >= int(w)) continue;
+                        if (from < 6 || from >= int(w) || from == 11) continue;  // (11 is over the clean scene)
                         const UINT scene_pixel = reinterpret_cast<const UINT*>(row)[from];
                         for (int ch = 0; ch < 3; ++ch) {
                             const float fg = DirectX::PackedVector::XMConvertHalfToFloat(rgba[ch]);
@@ -4938,12 +6277,15 @@ static int check_ue4_timeline() {
 }
 
 int check_input();
+int check_input_order();
 
 int main() {
     using namespace r2w;
     REQUIRE(check_ngx_order() == 0);
     REQUIRE(check_module_folders() == 0);
+    REQUIRE(check_game_smoothing() == 0);
     REQUIRE(check_far_hooks() == 0);
+    REQUIRE(check_multiplier() == 0);
     REQUIRE(check_helper_launch() == 0);
     REQUIRE(check_input() == 0);
     ComPtr<ID3D12Debug> debug;
@@ -4958,10 +6300,15 @@ int main() {
     g_ngx_device = device;
     char why[256]{};
     REQUIRE(init_device(device.Get(), why, sizeof(why)));
+    REQUIRE(check_show_evenly(queue.Get()) == 0);
     REQUIRE(check_fg_mouse_gate(queue.Get()) == 0);  // stops the live latch before deterministic tests
     REQUIRE(check_presentation(queue.Get()) == 0);
     REQUIRE(check_edges(queue.Get()) == 0);
     REQUIRE(check_ue4_hud(queue.Get()) == 0);
+    REQUIRE(check_first_person(queue.Get()) == 0);
+    REQUIRE(check_near_scenery(queue.Get()) == 0);
+    REQUIRE(check_world_markers(queue.Get()) == 0);
+    REQUIRE(check_popups(queue.Get()) == 0);
     REQUIRE(check_relative_depth(queue.Get()) == 0);
     REQUIRE(check_fg_depth_queues(queue.Get()) == 0);
     REQUIRE(check_fg_inputs(queue.Get()) == 0);
@@ -5201,6 +6548,7 @@ int main() {
     REQUIRE(check_presenter_mouse() == 0);
     REQUIRE(check_fg_mouse() == 0);
     REQUIRE(check_off_axis_camera() == 0);
+    REQUIRE(check_input_order() == 0);
     if (messages) {
         bool ok = true;
         for (UINT64 i = 0; i < messages->GetNumStoredMessages(); ++i) {

@@ -67,8 +67,11 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | Presentation | **Own presentation**（默认）按显示器刷新率或手动设定的频率更新视角。**In the game's frames** 对游戏和帧生成提供的每张画面最多 warp 一次，保持原有的输出帧率。 |
 | Latency reduction | 只在关闭帧生成时生效。独立呈现下，匹配到当前画面的鼠标转向在 0% 时就会使用最新输入，调高可增大修正幅度。游戏帧内模式下，0% 最多追一个游戏帧的新输入，100% 追到最新输入。 |
 | Draw ahead | 默认 0.70。Page Up / Page Down 每次增减 0.10。停手或反向时镜头如果仍会回弹，请调低。 |
+| Draw ahead vertically too | 默认关闭。上下移动或画圈移动鼠标时，如果手、武器或画面边缘闪烁，请开启。 |
+| Show pictures evenly | 默认开启，用于游戏画面内模式下的帧生成。每张画面都在游戏交出后的同一固定时间显示，交出时间因此均匀。插件只在自己用游戏帧内模式 warp 时才拒绝 DLSS-G 的 flip metering 更改，因此 DLSS-G 逐张交出画面，而不是一次全部交出，这样每张画面都能用上更新的鼠标输入。 |
 | **Third-person games → Reduce character ghosting** | 默认勾选。利用游戏深度和第三人称环绕距离，减轻转动镜头或横移时的人物滑动和重影。手动开启的第一人称武器遮罩优先生效。 |
 | **Third-person games → Smooth background motion as you move** | 默认关闭。第三人称游戏需要勾选此项，走路、跑步和横移时背景才会平滑移动。关闭时只修正镜头转动。 |
+| **Frame Generation → Multiplier** | 默认 **Game's setting**（按游戏设定）。可选 2x 到 6x，即游戏每绘制一帧，屏幕上显示几张画面。适用于使用 Streamline、但菜单里只有帧生成开关的游戏。选择后立即生效，上限取决于显卡和 NVIDIA 的 `nvngx_dlssg.dll`；倍数高于 2x 需要 RTX 50 显卡。如果游戏用的是旧文件，而 NVIDIA 已经在这台电脑上下载了更新的版本，选择更高倍数时，插件会把新文件放进游戏的 Streamline 文件夹，下次启动游戏时生效。游戏原来的文件保留在同一文件夹，名为 `nvngx_dlssg.old.dll`（之后的备份依次是 `nvngx_dlssg.old2.dll`、`nvngx_dlssg.old3.dll` 等）。要还原时，先把 **Multiplier** 改回 **Game's setting**，删除新的 `nvngx_dlssg.dll`，再把 `nvngx_dlssg.old.dll` 恢复回原名。每多一张画面都会占用显卡时间，游戏本身的帧率也会下降，请选择刚好能跑满屏幕刷新率的最低倍数。 |
 | Advanced → Presentation → Warp submissions per second | 仅独立呈现生效。默认 0 跟随显示器，手动可设 1–500。在 240 Hz 屏幕上可试 360 或 480。提交频率越高，GPU 开销越大。 |
 | … Tell the NVIDIA driver the presenter runs outside the game's frames | 告诉 NVIDIA 驱动呈现队列属于带外队列，方便 Reflex 区分呈现工作与游戏帧。 |
 | … NVIDIA low-latency queue | 默认开：建呈现队列前调用 NVIDIA 的低延迟队列提示（`NvAPI_D3D12_SetCreateCommandQueueLowLatencyHint`，驱动给 DLSS 帧生成的队列用的保留接口），让呈现线程的 GPU 工作在游戏占满 GPU 时更容易排上。改了立刻重建队列 |
@@ -77,9 +80,9 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | Advanced → Camera → Use UE4 view matrices when the game supplies no camera | 实验功能，在使用标准虚幻游戏目录结构的游戏中默认开启。关闭后可与原来的鼠标和运动矢量方案对比。 |
 | Advanced → Camera → Field of view from the game | 使用 Streamline、DLSS 或已匹配的 UE4 视图提供的投影矩阵。无法获取时使用手动视野，默认为水平 90°。 |
 | Largest correction | 每张画面的最大修正角。开启帧生成时，插件还会根据视野和深度数据限制转角。 |
-| Advanced → Camera → Between frames, follow the game's camera | 两种呈现模式均默认开启。手柄转向和走动跟随游戏相机。关闭后只跟随鼠标，绕估出的环绕中心转动。 |
+| Advanced → Camera → Between frames, follow the game's camera | 两种呈现模式均默认开启。手柄转向和走动跟随游戏相机。开启帧生成并用游戏帧内模式时，只跟随 XInput 摇杆；其他控制器仍像以前一样跟随相机。关闭后只跟随鼠标，绕估出的环绕中心转动。 |
 | … and its movement (warp for movement) | 移动 Warp 总开关，默认开启。第一人称可直接使用，第三人称还需勾选主面板的 **Smooth background motion as you move**。关闭后两种视角都只修正转动。 |
-| Use the game's depth / Third-person pivot | **Auto (camera or scene depth)** 从相机或场景深度估计环绕距离。拿到匹配的 Streamline 相机和深度时，还会估计偏肩位置。缺少相机矩阵时，环绕距离是相对值，可能随投影变化。 |
+| Use the game's depth / Third-person pivot | **Auto (camera or scene depth)** 从相机或场景深度估计环绕距离。拿到匹配的 Streamline 相机和深度时，还会估计偏肩位置。缺少相机矩阵时，环绕距离是相对值，可能随投影变化。虚幻引擎游戏里，手动环绕距离的单位是米；以厘米保存的旧值应除以 100。 |
 | Use Reflex markers | 用 Reflex 标记估计游戏读取鼠标的时刻。独立呈现或开启帧生成时，如果匹配到当前画面的 Streamline 相机但缺少标记，就取相机数据到达时的鼠标计数。 |
 | Keep the HUD in place | HUD 分离总开关。建议同时开启 *HUD-less picture from Streamline or DLSS-G* 和 *Copy the picture before the HUD is drawn*，让插件在插帧前识别 UI 绘制。 |
 | HUD colour difference / border / largest share | 调整颜色差异阈值、遮罩外扩像素和 HUD 占屏上限。未开帧生成时，若之前能正常分离 HUD，超限时会按大菜单处理并暂停 Warp，否则整张画面可能一起转动。开启帧生成时，GPU 会在使用前检查每张差异遮罩。 |
@@ -87,10 +90,10 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | Advanced → Frame generation and artefacts → Warp with DLSS Frame Generation on | 默认开启。按生成画面在帧组中的位置插值相机。关掉后，帧生成运行时 Frame Warp 暂停 |
 | … Clean warp (experimental) | 默认 **Auto**，目标时刻已有相机或鼠标记录时，尝试减轻小角度转向的点状边缘。**Prefer for small turns** 也允许固定实时或预测视角，可能增加输入延迟。**Off** 始终使用矩阵缓冲区。 |
 | … Edge blur | 默认关闭（`EdgeBlur=0`），保留 Latewarp 原生边缘过渡。非零时沿转动方向柔化暴露的边缘，避开识别出的 HUD 和受保护的前景，最大值为 2。 |
-| … First-person near exclusion | 默认 0.75 个游戏单位（一般是米，0 关）：只对第一人称镜头，比这更近的东西（手、武器）不 warp |
+| … First-person near exclusion | 默认 0.75（0 关）：虚幻引擎游戏里单位是米，其他游戏是游戏单位（一般也是米）。只对第一人称镜头，比这更近的东西（手、武器）不 warp。开启帧生成、使用 DLSS 运动矢量且深度来自 DLSS 自己的副本（没有 Streamline 深度标签）时，插件会根据运动把眼前的墙或灯与武器区分开，让它们随场景一起 warp。转动时长武器的前端仍被拖动的话，可以调大 |
 | Show (Debug) | 洋红色标出 HUD，绿色标出人物或武器遮罩。选好后关掉 ReShade 菜单查看。 |
 
-`Reflex2Warp.ini` 里还有 `PresentMode`（1 独立呈现 / 0 游戏帧内）、`PresentFpsCap`（0 跟随显示器，面板范围 1–500）、`PresentLowLatencyQueue`、`PresentQueuedFrames`（1–3）、`LatencyReduction`（0–1）、`FollowGameCamera`、`WarpMovement`（1/0）、`WarpMovementThirdPerson`（1/0）、`ProtectCharacter`（1/0，默认 1）、`FrameGenerationSupport`（1/0）、`EdgeBlur`（0–2）、`NearExclusion`、`SensitivityAuto`、`TraceKey`（默认 121 = F10）。
+`Reflex2Warp.ini` 里还有 `PresentMode`（1 独立呈现 / 0 游戏帧内）、`PresentFpsCap`（0 跟随显示器，面板范围 1–500）、`PresentLowLatencyQueue`、`PresentQueuedFrames`（1–3）、`LatencyReduction`（0–1）、`DrawAheadVertical`（1/0）、`ShowEvenly`（1/0，默认 1）、`FrameGenerationMultiplier`（2–6，0 为按游戏设定）、`FollowGameCamera`、`WarpMovement`（1/0）、`WarpMovementThirdPerson`（1/0）、`ProtectCharacter`（1/0，默认 1）、`FrameGenerationSupport`（1/0）、`HudRepair`（1/0，默认 1）、`EdgeBlur`（0–2）、`NearExclusion`、`SensitivityAuto`、`GameSmoothingOff`（1/0，仅 Atomic Heart）、`ViewTrace`（1/0，默认 0：至少写满 500 张画面且帧生成停止时，把每张画面的视角依次写入 `Reflex2Warp_views0.csv` 到 `Reflex2Warp_views3.csv`）、`TraceKey`（默认 121 = F10）。
 
 ### Draw ahead
 
@@ -98,7 +101,9 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 
 手停下或反向时，已经在途的游戏画面无法撤回。因此提前量有上限：手按近期最猛的减速能停住的距离，加上 Warp 能转回的小角度。快速来回甩动时的提前量会比匀速转动时小。
 
-插件修改游戏读取的相对鼠标报告，因此游戏自己的镜头和瞄准方向都会提前。停手后，插件会精确扣回多加的计数。任何通过插件进程内 Raw Input 路径读取鼠标的引擎都能使用此功能。辅助进程和缓冲式 Raw Input 不支持预测，手柄也不参与预测。**Draw ahead vertically too** 默认关闭，因为游戏可能丢弃超过俯仰上限或下限的移动量，扣回时镜头就会回弹。
+插件修改游戏读取的相对鼠标报告，因此游戏自己的镜头和瞄准方向都会提前。停手后，插件会精确扣回多加的计数。在游戏画面内配合帧生成使用时，warp 会把每张画面修正到预测时刻鼠标的真实位置，这样预测误差不会变成忽快忽慢的步子。有些游戏会平滑鼠标：每帧只让镜头转过一部分，剩下的留给下一帧。插件会在你转动时测出这个比例，并从镜头真正到达的位置开始修正。测出这个比例需要 Streamline 相机加 Reflex 标记，这项修正只在开启帧生成或独立呈现模式下使用。任何通过插件进程内 Raw Input 路径读取鼠标的引擎都能使用此功能。辅助进程和缓冲式 Raw Input 不支持预测，手柄也不参与预测。
+
+**Draw ahead vertically too** 默认关闭，因为游戏会丢弃超过俯仰上限或下限的移动量，扣回时镜头就会回弹。插件会在你碰到上限或下限时记住它，之后不再越过它提前；俯仰上限只有在有 Streamline 相机和 Reflex 标记时才能学到。关闭时，上下方向只能靠 Warp 修正。快速画圈时所需的角度可能超过允许的修正量，手和武器周围就会闪烁。
 
 ### 如何看提交频率和相机来源
 
@@ -159,7 +164,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
   手柄转向和走动继续使用游戏相机插值，超出已知范围时最多向前预测一个游戏帧（不超过 50 ms）。相机无法匹配时，插件会根据可用数据回退到相机插值、直接读取 DLSS 或鼠标历史。
   移动按渲染时相机的水平右方、世界的上方、水平前方三个方向算，近处物体的视差来自游戏的深度。没有相机数据时，独立呈现可以在关闭帧生成且有匹配深度时估计背景转动，其余情况下依靠鼠标转向。
 - **帧生成**按 Reflex 呈现标记分组。插件按生成画面在组内的位置，在相邻两个真实帧的相机之间插值，估计这张画面的原始视角。
-  跟随匹配的 Streamline 相机时，鼠标转向以组末真实帧为基准。插件把相机、输入时刻和鼠标计数一起保存，先算出这张画面与真实帧的视角差，再叠加后续鼠标移动。Reflex 标记用于估计游戏读取鼠标的时刻，缺少标记时用相机数据到达时的采样。如果无法配对，可以跟随游戏相机的实测转动。纯鼠标模式会对参考计数做插值。
+  跟随匹配的 Streamline 相机时，鼠标转向以组末真实帧为基准。插件把相机、输入时刻和鼠标计数一起保存，先算出这张画面与真实帧的视角差，再叠加后续鼠标移动。Reflex 标记用于估计游戏读取鼠标的时刻；有些游戏（虚幻引擎 4）在标记之后才读取，插件会根据相机判断并改用稍后的计数。缺少标记时用相机数据到达时的采样。如果无法配对，可以跟随游戏相机的实测转动。纯鼠标模式会对参考计数做插值。
   **游戏帧内**模式会比较组内的实际提交间隔和预计显示间隔。若同组画面集中提交，较早显示的画面会选用较早的鼠标采样。插件在 GPU 即将执行符合条件的鼠标 Warp 时再取一次输入，无法更新时保留提交时的视角。**独立呈现**在每次刷新提交前取样。两种模式都让 Warp 和边缘补图共用同一视角。
   `ReShade.log` 中的 `FG mouse` 记录 GPU 执行前更新次数、其中实际改变转角的次数、沿用提交视角的次数和独立呈现的鼠标刷新次数。这些计数无法直接测出操作到显示的延迟。
   动态多帧生成的倍数可以逐组变化。如果 DLSS-G 提供了生成帧序号、数量和相机变换矩阵，插件会核对近期的 Streamline 相机。只有矩阵唯一匹配且呈现标记指向同一帧时，才采用该组报告的倍数。数据缺失或匹配不唯一时，仍按呈现次数估算。组内不会中途改倍数。
@@ -168,7 +173,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
   游戏没有给 Streamline 标记深度时，插件按 Reflex 呈现标记为每组画面匹配 DLSS 超分辨率深度。如果 GPU 还在写入本组深度，生成帧可以暂用上一组的深度和人物遮罩。仅限帧号相邻、镜头连续且数据不超过 100 毫秒的情况。游戏原帧不会借用上一组数据。
   如果 Streamline 提供同帧、全尺寸的 UI 透明度和无 HUD 画面，两种呈现模式都会逐像素保留透明度，**HUD border** 不会扩大文字边缘。开关帧生成都适用。生成帧中的头顶姓名等移动标签可能仍在上一帧的位置。有连续两张原帧可供比对时，插件会根据当前画面中的字形选择一张完整遮罩。刚出现的半透明文字跨过明暗交界时仍可能有色边。
   开启帧生成后，如果收不到 Streamline 的无 HUD 标签，插件可直接从 DLSS-G 采集全尺寸无 HUD 画面和 UI 透明度。使用这一路数据时，**Status** 会显示 *DLSS-G UI alpha*。如果数据短暂中断，插件可能保留原画面，避免 HUD 跟着镜头移动。
-  在 SDR 下，两种呈现模式都读取 DLSS-G 界面图层每个像素的透明度。插件对比同一次 DLSS-G 调用中带 HUD 和不带 HUD 的画面来计算界面颜色，避免单独的界面贴图颜色不匹配。接近不透明的文字保持固定，半透明底板后的场景仍能随镜头移动，**HUD border** 不会扩大这个图层。缺少带 HUD 的参考画面或格式不匹配时，插件会用当前画面和无 HUD 画面估算颜色，快速转动镜头时可能有偏差。**HUD border** 仍适用于 HDR 下直接从 DLSS-G 采集的遮罩和通过画面差异估算的遮罩。
+  在 SDR 下，两种呈现模式都读取 DLSS-G 界面图层每个像素的透明度。插件对比同一次 DLSS-G 调用中带 HUD 和不带 HUD 的画面来计算界面颜色，避免单独的界面贴图颜色不匹配。接近不透明的文字保持固定，半透明底板后的场景仍能随镜头移动，**HUD border** 不会扩大这个图层。缺少带 HUD 的参考画面或格式不匹配时，插件会用当前画面和无 HUD 画面估算颜色，快速转动镜头时可能有偏差。**HUD border** 仍适用于 HDR 下直接从 DLSS-G 采集的遮罩和通过画面差异估算的遮罩。插件只在 SDR 下、且画面是成对画面时才把修正后的 HUD 副本交给 DLSS-G，生成画面里不再留下淡色界面的点状重影（**Give Frame Generation a finer HUD mask**，`HudRepair`；HUD 闪烁时可关闭）。如果游戏 UI 遮罩漏掉的部分超过屏幕的四分之一，就当作整幅画面上的效果，留给场景画面。跟随场景中物体的界面（如物品、任务标记）会随场景移动，不再固定在屏幕上。弹窗这类大面板作为整体处理：要么固定在屏幕上，要么一起移动。
   在 `ReShade.log` 中，`FG UI inputs:` 分别统计有配对参考画面（`paired with backbuffer`）和仅使用透明度估算颜色（`alpha only`）的 SDR 画面数。如果出现卡顿，可搜索 `Latewarp NGX EvaluateFeature:`，查看耗时达到 20 毫秒的调用和相应的呈现模式。该时间包含 CPU 等待其他插件的时间。
   缺少原生 UI 透明度时，如果游戏短暂提供无 HUD 画面，随后在副本上绘制 UI，插件会在插帧前对比这两张画面。识别成功时，**Status** 会显示 *paired before interpolation*。无法配对时，插件会根据帧组时序推定原帧。生成帧共用这张差异遮罩，UI 颜色取自各自的画面。
   差异面积超限时，插件可以短暂沿用最近的有效遮罩，新出现或移动的界面元素可能稍晚才被识别。**独立呈现**下，若两张遮罩都超限，或原本可用的 HUD 数据短暂缺失，插件会保留当前画面，重复刷新时不再转动它。此时背景可能暂时没那么流畅。游戏完全不提供无 HUD 画面时，插件仍可对整张画面做 Warp。
@@ -200,6 +205,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
   切镜或缺少匹配的运动矢量时只用深度，附近的物体可能一起被固定，细发和被遮挡的部分也可能漏掉。
   人物保护对转动和移动都有效，角色动作依然按游戏或帧生成实际提供的画面更新。
   插件通过游戏给出的相机数据跟随手柄转向和走动，最多向前预测一个游戏帧（不超过 50 ms），不会直接读取摇杆。
+  在游戏画面内配合帧生成使用时，不是由鼠标或 XInput 摇杆引起的移动（过场动画、下落、鼠标静止时走动）保持帧生成画出的位置，画面才会均匀。其他控制器仍像以前一样跟随相机。
 - 默认提交频率下开着 DLSS 帧生成时，覆盖层按刷新周期提交画面。游戏帧率 × 倍数低于刷新率时，每张画面交替显示 1 次或 2 次刷新
   （240Hz 上 30 帧 × 6 = 每秒 180 张），所以动画（比如第三人称角色）看起来不如在可变刷新率显示器上只开帧生成时均匀。
   把游戏锁到"游戏帧率 × 倍数 = 刷新率"（240Hz 时 40 帧 × 6），或者把显示器刷新率设成这个乘积。
@@ -221,6 +227,7 @@ HUD 能识别出来时，HUD 保持不动，只转动 3D 画面。
 | Vodka | 开启和关闭 DLSS 帧生成时均测试过两种呈现模式，包括 6 倍多帧生成。 |
 | Stellar Blade（剑星） | 实测在 Streamline 没有提供相机常量时仍能识别 UE4 相机。可在 **Status** 中查看 **UE4 view matrices**。同时使用 DLSS 5 插件和帧生成时，请留意转镜头时的 HUD 偏色和独立呈现下的卡顿。 |
 | Warhammer 40,000: Darktide（战锤 40K：暗潮） | 关闭 DLSS 帧生成时，实测用手柄转动镜头可正常触发 Warp。请保持 **Advanced → Camera → Between frames, follow the game's camera** 开启。开启帧生成时曾出现跳过 Warp 的情况，v0.7.3 的修复仍待实机复测。 |
+| Atomic Heart（原子之心） | 虚幻引擎 4，第一人称。走动时的镜头会被误判成第三人称环绕，所以在这个游戏里 **Third-person pivot** 的 **Auto** 固定按第一人称处理，手和武器由 **First-person near exclusion** 保持不动。即使引擎的 `bEnableMouseSmoothing=False`，这个游戏仍会平滑鼠标。插件还会在 `%LOCALAPPDATA%\AtomicHeart\Saved\Config\WindowsNoEditor\Engine.ini` 里写入游戏自己的 `ah.Input.EnableMouseSmoothing=0`，并在同一文件夹的 `Input.ini` 两个段落里写入 `bEnableMouseSmoothing=False`，下次启动游戏时生效。设 `GameSmoothingOff=0` 则不改游戏文件。游戏菜单里没有倍数选项，默认安装只能 2x，更高倍数请在 **Frame Generation → Multiplier** 里选择。已在 4K 下用 2x 帧生成实际游玩。 |
 
 在别的游戏里试过？欢迎[提 issue](https://github.com/JeanueOW/reflex2warp/issues) 说一下结果，不能用也请说。
 

@@ -12,6 +12,9 @@
 //    (see camera.h). Frame tokens tell which frame a tag or camera belongs to.
 //  * nvapi64.dll: NvAPI_D3D_SetLatencyMarker, the NVIDIA Reflex markers. SIMULATION_START /
 //    INPUT_SAMPLE say when the game read the mouse for a frame, PRESENT_START which frame is presented.
+//    NvAPI_D3D12_SetAsyncFrameMarker: DLSS Frame Generation's own marker for each picture it presents.
+//    NvAPI_D3D12_SetFlipConfig: refused while its pictures are warped one by one.
+// frame_multiplier.h hooks Streamline's options for DLSS Frame Generation.
 #include "common.h"
 #include <atomic>
 #include <mutex>
@@ -93,6 +96,8 @@ struct Info {
     // Reflex markers that are not the game's: PRESENT_START of no frame it started (another swap chain's
     // presents), and any set on the add-on's own threads (its overlay's presents). Ignored.
     std::atomic<uint64_t> foreign_present_markers{0}, own_thread_markers{0};
+    std::atomic<uint64_t> fg_frame{0};               // 1 << 32 | the newest interpolated game frame, 0: not certain
+    std::atomic<uint64_t> async_present_markers{0};  // DLSS-G's, one for each picture it presents
 };
 extern Info g_info;
 
@@ -105,9 +110,29 @@ void ignore_markers_on_this_thread();
 bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc,
                int64_t* lx = nullptr, int64_t* ly = nullptr);
 
+// The same counts, read at two moments of the frame. Some games read their input before SIMULATION_START, others right
+// after it. The camera tells which one it followed (camera.cpp), and frame_ref returns that one.
+struct InputRead {
+    int64_t x = 0, y = 0, lead_x = 0, lead_y = 0;
+};
+struct FrameReads {
+    int64_t qpc = 0;
+    InputRead start, end;
+    bool ended = false;  // SIMULATION_END came
+};
+bool frame_reads(uint32_t index, FrameReads& out);
+void use_end_reads(bool on);
+bool end_reads();
+
+// What the NvAPI hook does with a marker.
+void on_reflex_marker(uint32_t type, uint64_t frame);
+
 // The index of the frame being presented (its PRESENT_START marker, the same number as its Streamline
 // frame token). Frame generation can distribute presents across several worker threads.
 bool present_frame(uint32_t& index, bool frame_generation);
+
+// The game frame DLSS-G names in its own marker for the present this thread is making. Each marker is returned once.
+bool async_present_frame(uint32_t& index);
 
 // Where nvngx_dlss.dll was loaded from (the folder nvngx_latewarp.dll has to go to), or empty.
 const wchar_t* dlss_folder();

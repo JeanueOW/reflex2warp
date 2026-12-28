@@ -27,6 +27,7 @@ target_include_directories(minhook PUBLIC ${MINHOOK_DIR}/include)
 add_library(reflex2warp SHARED
     src/main.cpp
     src/camera.cpp
+    src/frame_multiplier.cpp
     src/hooks.cpp
     src/ue4_view.cpp
     src/hud_capture.cpp

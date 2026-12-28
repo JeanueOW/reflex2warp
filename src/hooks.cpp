@@ -1,5 +1,6 @@
 #include "hooks.h"
 #include "camera.h"
+#include "frame_multiplier.h"
 #include "input_client.h"
 #include "settings.h"
 #include "ue4_view.h"
@@ -554,6 +555,8 @@ ID3D12Resource* fg_texture(const NVSDK_NGX_Parameter* params, const char* name) 
     return field("BaseX") || field("BaseY") || (w && w != d.Width) || (h && h != d.Height) ? nullptr : res;
 }
 
+bool fg_input_frame(bool matched, uint32_t& index);  // the game frame of a DLSS-G evaluation, below
+
 NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params,
                                         PFN_NVSDK_NGX_ProgressCallback callback) {
     if (!handle || !params || handle == g_own_handle.load(std::memory_order_relaxed)) {
@@ -592,6 +595,12 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
     bool batch = false;
     ID3D12Resource *scene = nullptr, *ui = nullptr, *finished = nullptr;
     bool alpha_only = false;
+    unsigned int enable = 1;
+    Warp::FgHud hud;
+    const char* ui_name = nullptr;  // the tag DLSS-G gets a repaired copy of, for this evaluation only
+    ID3D12Resource* game_ui = nullptr;
+    // Whether the first picture of this group got a repaired UI. The others never take an older group's.
+    static std::atomic<bool> group_repaired{false};
     if (feature == NVSDK_NGX_Feature_FrameGeneration && g_settings.fg_support && g_info.sl_frame_tokens.load()) {
         void* matrix = nullptr;
         batch = params->Get("DLSSG.MultiFrameIndex", &picture) == NVSDK_NGX_Result_Success && picture &&
@@ -616,11 +625,37 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
                 }
             }
         }
+        if (params->Get("DLSSG.EnableInterp", &enable) != NVSDK_NGX_Result_Success) enable = 1;
+        if (enable && scene && ui) {
+            float to_prior[16];
+            Warp::FgTurn turn;
+            if (batch) {
+                camera::prior_clip(clip_to_prev, to_prior);
+                turn.to_prior = to_prior;
+            }
+            turn.inverted = g_info.sl_depth_inverted.load() != 0;  // (unknown: most engines with DLSS use reversed Z)
+            int reset = 0;
+            turn.reset = params->Get("DLSSG.Reset", &reset) == NVSDK_NGX_Result_Success && reset;
+            hud = g_warp.record_fg_hud(list, scene, ui, alpha_only, finished, turn);
+            ui_name = alpha_only ? "DLSSG.UIAlpha" : "DLSSG.UI";
+            game_ui = ui;
+        } else if (enable && picture > 1 && group_repaired.load()) {
+            for (const char* key : {"DLSSG.UIAlpha", "DLSSG.UI"}) {
+                if (params->Get(key, &game_ui) != NVSDK_NGX_Result_Success || !game_ui) continue;
+                hud.ui = g_warp.repaired_ui(game_ui);
+                ui_name = key;
+                break;
+            }
+        }
+        if (picture == 1) group_repaired = hud.ui != nullptr;
     }
     NVSDK_NGX_Result r;
     {
         std::lock_guard<std::recursive_mutex> lock(g_ngx_mutex);
+        auto* inputs = const_cast<NVSDK_NGX_Parameter*>(params);
+        if (hud.ui) inputs->Set(ui_name, hud.ui);
         r = g_evaluate_orig(list, handle, params, callback);
+        if (hud.ui) inputs->Set(ui_name, game_ui);
     }
     if (!NVSDK_NGX_SUCCEED(r)) {
         if (is_dlss(feature)) ue4::suspend();
@@ -630,7 +665,6 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
     if (inverted < 0) inverted = 1;  // most engines that ship DLSS use reversed Z
     int64_t camera_qpc = ngx_camera ? on_ngx_camera(ngx_w2v, ngx_v2c, inverted) : 0;
     if (feature == NVSDK_NGX_Feature_FrameGeneration) {
-        unsigned int enable = 1;
         if (params->Get("DLSSG.EnableInterp", &enable) != NVSDK_NGX_Result_Success) enable = 1;
         ++g_info.fg_calls;
         if (enable) {
@@ -643,8 +677,12 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
                 if (matched) ++g_info.fg_matches;
             }
             g_info.fg_qpc = now;
-            if (scene && ui && (matched || present_frame(index, true)))
-                g_warp.on_fg_hud(list, scene, ui, alpha_only, index, matched, finished);
+            uint32_t marker = 0;
+            if (matched || present_frame(marker, true)) {
+                const bool known = fg_input_frame(matched, index);
+                g_info.fg_frame = known ? 1ull << 32 | index : 0;
+                g_warp.publish_fg_hud(hud.slot, index, known);
+            }
         }
     } else if (is_dlss(feature) && depth && list) {
         ++g_info.dlss_calls;
@@ -685,13 +723,17 @@ NVSDK_NGX_Result NVSDK_CONV hk_evaluate(ID3D12GraphicsCommandList* list, const N
             int reset = 0;
             mv.reset = params->Get(NVSDK_NGX_Parameter_Reset, &reset) == NVSDK_NGX_Result_Success && reset;
         }
-        if (!camera_qpc && g_settings.use_depth && ms_since(g_info.constants_qpc.load()) > 500.0 &&
-            ms_since(g_info.fg_qpc.load()) > 1000.0) {
+        // Without any camera, a grid of vectors stands in for one. With one, all of them tell the weapon from scenery.
+        const bool lone = !camera_qpc && g_settings.use_depth && ms_since(g_info.constants_qpc.load()) > 500.0 &&
+                          ms_since(g_info.fg_qpc.load()) > 1000.0;
+        mv.grid = lone && g_settings.present_mode && g_settings.follow_game_camera;
+        mv.every = !lone && !camera_qpc && g_settings.use_depth && g_settings.near_exclude > 0.0f && !g_settings.weapon_mask;
+        if (mv.grid || mv.every) {
             const int flags = entry.flags;
             // Camera motion is already present in DLSS SR's input. Do not interpret
             // a changing temporal jitter as a turn, or a reset as a continuous pan.
-            if (g_settings.present_mode && g_settings.follow_game_camera && !mv.reset &&
-                (flags < 0 || !(flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered)) &&
+            // (A fraction of a pixel makes no weapon out of a wall.)
+            if (!mv.reset && (mv.every || flags < 0 || !(flags & NVSDK_NGX_DLSS_Feature_Flags_MVJittered)) &&
                 params->Get(NVSDK_NGX_Parameter_MotionVectors, &mv.texture) == NVSDK_NGX_Result_Success && mv.texture) {
                 params->Get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_X, &mv.x);
                 params->Get(NVSDK_NGX_Parameter_DLSS_Input_MV_SubrectBase_Y, &mv.y);
@@ -1173,6 +1215,7 @@ int64_t on_ngx_camera(const float in_w[16], const float in_p[16], int inverted) 
     if (ms_since(g_info.constants_qpc.load()) < 500.0) return 0;
     camera::FrameCam c;
     if (!decode_camera(in_w, in_p, inverted, c)) return 0;
+    if (ue4::available()) camera::centimetres_to_metres(c);
     c.qpc = qpc_now();
     c.present = g_warp.present_count();
     ++g_info.ngx_camera_calls;
@@ -1295,6 +1338,7 @@ void handle_constants(const void* values, const void* frame, const void* viewpor
         c.position_ok = true;
         std::memcpy(c.pos, pos, sizeof(pos));
     }
+    if (ue4::available()) camera::centimetres_to_metres(c);
     camera::on_constants(c);
 
     static std::atomic<int> logged{0};
@@ -1315,6 +1359,7 @@ void handle_constants(const void* values, const void* frame, const void* viewpor
 
 int hk_set_constants(const void* values, const void* frame, const void* viewport) {
     handle_constants(values, frame, viewport);
+    multiplier::refresh();
     return g_set_constants_orig(values, frame, viewport);
 }
 
@@ -1346,23 +1391,32 @@ struct NvMarkerParams {  // NV_LATENCY_MARKER_PARAMS_V1 (nvapi.h)
 };
 static_assert(sizeof(NvMarkerParams) == 88, "NV_LATENCY_MARKER_PARAMS layout");
 constexpr uint32_t kNvSetLatencyMarkerId = 0xD9984C05u;  // NvAPI_D3D_SetLatencyMarker (nvapi_interface.h)
-enum : uint32_t { kSimulationStart = 0, kPresentStart = 4, kInputSample = 6 };
+constexpr uint32_t kNvSetAsyncMarkerId = 0x13C98F73u;    // NvAPI_D3D12_SetAsyncFrameMarker
+enum : uint32_t { kSimulationStart = 0, kSimulationEnd = 1, kPresentStart = 4, kInputSample = 6, kAsyncPresentStart = 11 };
 
 using PfnSetMarker = int (*)(IUnknown*, NvMarkerParams*);
 PfnSetMarker g_marker_orig = nullptr;
+PfnSetMarker g_async_marker_orig = nullptr;  // (a command queue; the parameters start with the same fields)
 
 struct FrameRef {
     std::atomic<uint64_t> frame{0};
     std::atomic<int64_t> x{0}, y{0}, qpc{0}, lx{0}, ly{0};
+    std::atomic<uint64_t> ended{0};  // the frame, once its simulation is over
+    std::atomic<int64_t> end_x{0}, end_y{0}, end_lx{0}, end_ly{0};
 };
 FrameRef g_refs[64];
 std::mutex g_present_mutex;
 uint64_t g_present_frame = 0;
 int64_t g_present_qpc = 0;
+std::atomic<bool> g_end_reads{false};      // the game reads its input after SIMULATION_START
 std::atomic<bool> g_input_markers{false};  // the game sends SIMULATION_START / INPUT_SAMPLE
 thread_local bool t_ignore_markers = false;
 thread_local uint64_t t_present_frame = 0;  // the newest PRESENT_START set on this thread
 thread_local int64_t t_present_qpc = 0;
+
+// DLSS-G's marker for the present this thread is about to make (sl.dlss_g sets it right before Present).
+thread_local uint32_t t_async_frame = 0;
+thread_local int64_t t_async_qpc = 0;
 
 bool frame_started(uint64_t frame) { return g_refs[frame % 64].frame.load(std::memory_order_acquire) == frame; }
 
@@ -1387,6 +1441,18 @@ void on_marker(uint32_t type, uint64_t frame) {
         r.y.store(y, std::memory_order_relaxed);
         r.qpc.store(qpc_now(), std::memory_order_relaxed);
         r.frame.store(frame, std::memory_order_release);
+    } else if (type == kSimulationEnd) {
+        // A game that handles its window messages after SIMULATION_START moves the camera by reports the first read
+        // does not have yet (Unreal Engine 4). By now it has.
+        FrameRef& r = g_refs[frame % 64];
+        if (!frame_started(frame) || r.ended.load(std::memory_order_relaxed) == frame) return;
+        int64_t x, y, lx, ly;
+        g_input.read_consumed(x, y, &lx, &ly);
+        r.end_x = x;
+        r.end_y = y;
+        r.end_lx = lx;
+        r.end_ly = ly;
+        r.ended.store(frame, std::memory_order_release);
     } else if (type == kPresentStart) {
         // A present of no frame the game started is another swap chain's.
         if (g_input_markers.load() && !frame_started(frame)) {
@@ -1430,6 +1496,37 @@ int hk_set_marker(IUnknown* device, NvMarkerParams* params) {
     return g_marker_orig(device, params);
 }
 
+void on_async_marker(uint32_t type, uint64_t frame) {
+    if (type != kAsyncPresentStart || t_ignore_markers) return;
+    if (++g_info.async_present_markers == 1)
+        logf(Log::info, "DLSS-G marks its presents: first for frame %llu, on thread %lu", static_cast<unsigned long long>(frame),
+             GetCurrentThreadId());
+    t_async_frame = uint32_t(frame);
+    t_async_qpc = qpc_now();
+}
+
+int hk_set_async_marker(IUnknown* queue, NvMarkerParams* params) {
+    uint32_t version = 0, type = 0;
+    uint64_t frame = 0;
+    if (params && read_marker(params, version, type, frame) && (version >> 16) == 1 && (version & 0xFFFF) >= 24)
+        on_async_marker(type, frame);
+    return g_async_marker_orig(queue, params);
+}
+
+// Flip metering: the driver takes all pictures of a DLSS-G group at once and spaces them out on the screen itself. The
+// warp would then turn every one of them to the same mouse position. Refused, DLSS-G hands them over one by one.
+// (NvAPI_D3D12_SetFlipConfig is not documented. It takes no more parameters than are passed on here.)
+constexpr uint32_t kNvSetFlipConfigId = 0xF3148C42u;
+using PfnSetFlipConfig = int (*)(void*, void*, void*, void*, void*, void*, void*, void*);
+PfnSetFlipConfig g_flip_config_orig = nullptr;
+
+int hk_set_flip_config(void* a, void* b, void* c, void* d, void* e, void* f, void* g, void* h) {
+    const auto& s = g_settings;
+    constexpr int kNoImplementation = -3;  // NVAPI_NO_IMPLEMENTATION, as on a card without it
+    if (s.enabled && s.fg_support && s.show_evenly && g_warp.fg_in_game_frames()) return kNoImplementation;
+    return g_flip_config_orig(a, b, c, d, e, f, g, h);
+}
+
 void install_markers() {
     HMODULE nvapi = GetModuleHandleW(L"nvapi64.dll");
     if (!nvapi) return;
@@ -1438,7 +1535,37 @@ void install_markers() {
     void* fn = query(kNvSetLatencyMarkerId);
     if (!fn) return;
     g_info.marker_hooked = install(fn, reinterpret_cast<void*>(&hk_set_marker), g_marker_orig, "NvAPI_D3D_SetLatencyMarker");
+    if (void* async = query(kNvSetAsyncMarkerId))
+        install(async, reinterpret_cast<void*>(&hk_set_async_marker), g_async_marker_orig, "NvAPI_D3D12_SetAsyncFrameMarker");
+    if (void* flip = query(kNvSetFlipConfigId))
+        install(flip, reinterpret_cast<void*>(&hk_set_flip_config), g_flip_config_orig, "NvAPI_D3D12_SetFlipConfig");
 }
+
+// DLSS-G reads the game's inputs inside the game's Present, after its marker. Camera matches prove how far the
+// marker is from the evaluated frame; then it also names the frame when a still camera cannot.
+struct EvaluatedFrame {
+    std::mutex mutex;
+    uint32_t lead = 0;
+    int votes = 0;
+    bool resolve(bool matched, uint32_t& index) {
+        uint32_t marker = 0;
+        const bool marked = present_frame(marker, true);
+        std::lock_guard<std::mutex> lock(mutex);
+        if (matched) {
+            const uint32_t now = index - marker;
+            if (marked && now <= 1) {
+                votes = now == lead ? std::min(votes + 1, 16) : 1;
+                lead = now;
+            }
+            return true;
+        }
+        const bool known = marked && votes >= 4;
+        index = known ? marker + lead : marker;
+        return known;
+    }
+} g_evaluated;
+
+bool fg_input_frame(bool matched, uint32_t& index) { return g_evaluated.resolve(matched, index); }
 
 std::wstring g_dlss_folder;
 
@@ -1485,6 +1612,7 @@ void poll() {
     if (!g_api_ready) install_ngx();
     if (!g_info.sl_hooked) install_sl();
     if (!g_info.marker_hooked) install_markers();
+    multiplier::poll();
     update_dlss_folder();
 }
 
@@ -1508,27 +1636,51 @@ void set_own_handle(const NVSDK_NGX_Handle* handle) { g_own_handle = handle; }
 
 void ignore_markers_on_this_thread() { t_ignore_markers = true; }
 
-bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc,
-               int64_t* lx, int64_t* ly) {
+bool frame_reads(uint32_t index, FrameReads& out) {
     for (const FrameRef& r : g_refs) {
         const uint64_t f = r.frame.load(std::memory_order_acquire);
         if (!f || uint32_t(f) != index) continue;
-        const int64_t t = r.qpc.load(std::memory_order_relaxed);
-        if (ms_since(t) > 500.0) return false;
-        if (lx) *lx = r.lx;
-        if (ly) *ly = r.ly;
-        acc_x = r.x.load(std::memory_order_relaxed);
-        acc_y = r.y.load(std::memory_order_relaxed);
-        qpc = t;
+        out.qpc = r.qpc.load(std::memory_order_relaxed);
+        if (ms_since(out.qpc) > 500.0) return false;
+        out.start = {r.x, r.y, r.lx, r.ly};
+        out.ended = r.ended.load(std::memory_order_acquire) == f;
+        if (out.ended) out.end = {r.end_x, r.end_y, r.end_lx, r.end_ly};
         return r.frame.load(std::memory_order_acquire) == f;  // not rewritten meanwhile
     }
     return false;
 }
 
+void use_end_reads(bool on) { g_end_reads = on; }
+bool end_reads() { return g_end_reads.load(); }
+
+bool frame_ref(uint32_t index, int64_t& acc_x, int64_t& acc_y, int64_t& qpc,
+               int64_t* lx, int64_t* ly) {
+    FrameReads reads;
+    if (!frame_reads(index, reads)) return false;
+    InputRead& r = g_end_reads.load() && reads.ended ? reads.end : reads.start;
+    // Still in its simulation: the frame has what the game consumed by now, and the next one has not started to read.
+    if (g_end_reads.load() && !reads.ended) g_input.read_consumed(r.x, r.y, &r.lead_x, &r.lead_y);
+    acc_x = r.x;
+    acc_y = r.y;
+    if (lx) *lx = r.lead_x;
+    if (ly) *ly = r.lead_y;
+    qpc = reads.qpc;
+    return true;
+}
+
+void on_reflex_marker(uint32_t type, uint64_t frame) { on_marker(type, frame); }
+
 bool present_frame(uint32_t& index, bool frame_generation) {
     const uint64_t f = presented_frame(frame_generation);
     if (!f) return false;
     index = uint32_t(f);
+    return true;
+}
+
+bool async_present_frame(uint32_t& index) {
+    const int64_t marked = std::exchange(t_async_qpc, 0);
+    if (!marked || ms_since(marked) > 100.0) return false;
+    index = t_async_frame;
     return true;
 }
 

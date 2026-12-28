@@ -1,5 +1,6 @@
 #include "warp.h"
 #include "camera.h"
+#include "flip_pace.h"
 #include "frame_generation.h"
 #include "hooks.h"
 #include "input_client.h"
@@ -54,8 +55,8 @@ namespace {
 // ----------------------------------------------------------------------------------------------------
 
 constexpr int kSlots = 4;                 // game-queue frames the add-on can have in flight
-constexpr UINT kSlotDescriptors = 52;
-constexpr int kDepthRing = 3;             // usual number of DLSS depth copies and optional motion grids
+constexpr UINT kSlotDescriptors = 60;
+constexpr int kDepthRing = 5;             // DLSS depth copies: rendered ahead, waiting for their present, being read
 constexpr int kDepthEntries = kDepthRing + kSlots;  // grow only if the GPU is still using the usual slots
 constexpr UINT kDepthSets = 16;           // descriptor sets for the depth copies recorded into game lists
 constexpr UINT kDepthSetSize = 8;
@@ -64,11 +65,16 @@ constexpr int kSets = 6;                  // captured pictures handed to the pre
                                           // DLSS Frame Generation shows several per game frame)
 constexpr int kPSlots = 4;                // presenter frames in flight (up to three queued, one being recorded)
 constexpr UINT kPSlotDescriptors = 8;
-constexpr int kFgHudSlots = 3;  // one being read, one ready and one being written
+constexpr int kFgHudRing = 3;   // one being read, one ready and one being written
+constexpr int kFgHudSlots = kFgHudRing + 2;  // more only while the GPU is frames behind the game
 constexpr UINT kFgHudBase = kDepthBase + kDepthSets * kDepthSetSize;
-constexpr UINT kPresBase = kFgHudBase + kFgHudSlots * kDepthSetSize;
+constexpr UINT kFgSpread = 15;            // passes that carry evidence to the next 8 px cell of the HUD
+constexpr UINT kFgSetSize = 16;           // t0..t3, u0..u11
+constexpr UINT kPresBase = kFgHudBase + kFgHudSlots * kFgSetSize;
 constexpr UINT kHeapSize = kPresBase + kPSlots * kPSlotDescriptors;
 constexpr UINT kRtvs = kSlots + kPSlots + 2 * kSlots;  // + two per slot: the pictures frame generation made (record_compose)
+constexpr UINT kMatrixBytes = 256;        // one set of cameras in a slot's matrix buffer (constant buffer alignment)
+constexpr UINT kStamps = 3;               // GPU timestamps of a slot's list: its start, the warp, its end
 constexpr int kLatewarpFeature = 15;      // NVSDK_NGX_Feature_Reserved15
 constexpr DXGI_FORMAT kWarpFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;  // Latewarp output and UI layer
 constexpr DXGI_FORMAT kWarpDepthFormat = DXGI_FORMAT_R32_FLOAT;  // the warp's depth (its own projection)
@@ -79,6 +85,7 @@ constexpr D3D12_RESOURCE_STATES kNpsr = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RE
 constexpr D3D12_RESOURCE_STATES kAllSrv = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
 constexpr int kProbeColumns = 13, kShoulderColumns = 25, kProbeRows = 9;
 constexpr UINT kStatsBytes = (1 + kShoulderColumns * kProbeRows) * sizeof(float);
+constexpr UINT kProofBytes = 36;
 constexpr UINT kFlowCols = 16, kFlowRows = 10;
 struct FlowSample { float u, v, depth; };
 static_assert(sizeof(FlowSample) == 12);
@@ -97,10 +104,12 @@ enum : UINT {
     kComposeSrv = 36, // t0 finished, t1 HUD-less, t2 mask, t3 counts, t4 previous mask
     kMatchSrv = 44, // t0 current alpha, t1 previous UI layer, t2 current picture
     kMatchUav = 48, // u0 HUD match counters
+    kSplitUav = 52, // u0 near scenery, u1 its proof
+    kSplitSrv = 56, // t0 the warp's depth, t1 motion vectors
 };
 bool slot_descriptor_is_uav(UINT local) {
     return (local >= kCovUav && local < kMaskSrv) || (local >= kMaskUav && local < kBlitSrv) || (local >= kFillUav && local < kConvSrv) ||
-           (local >= kConvUav && local < kComposeSrv) || local >= kMatchUav;
+           (local >= kConvUav && local < kComposeSrv) || (local >= kMatchUav && local < kSplitSrv);
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -225,7 +234,7 @@ using PfnD3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER
                                        ID3DBlob**, ID3DBlob**);
 
 struct Blobs {
-    ComPtr<ID3DBlob> depth_copy, depth_convert, fg_hud, fill, coverage, mask, near_mask, character_mask, character_phase;
+    ComPtr<ID3DBlob> depth_copy, depth_convert, fg_hud, fg_field, fg_gather, fg_settle, fg_spread, fg_mend, fill, coverage, mask, near_mask, near_split, character_mask, character_phase;
     ComPtr<ID3DBlob> match_hud, blit_vs, blit_ps, compose_ps;
     int state = 0;  // 0 not tried, 1 ready, -1 failed
 } g_blobs;
@@ -252,11 +261,17 @@ bool compile_shaders() {
     };
     const bool ok = one(shaders::kDepthCopy, "depth_copy", "main", "cs_5_1", g_blobs.depth_copy) &&
                     one(shaders::kFgHud, "fg_hud", "main", "cs_5_1", g_blobs.fg_hud) &&
+                    one(shaders::kFgHud, "fg_field", "field", "cs_5_1", g_blobs.fg_field) &&
+                    one(shaders::kFgHud, "fg_gather", "gather", "cs_5_1", g_blobs.fg_gather) &&
+                    one(shaders::kFgHud, "fg_settle", "settle", "cs_5_1", g_blobs.fg_settle) &&
+                    one(shaders::kFgHud, "fg_spread", "spread", "cs_5_1", g_blobs.fg_spread) &&
+                    one(shaders::kFgHud, "fg_mend", "mend", "cs_5_1", g_blobs.fg_mend) &&
                     one(shaders::kDepthConvert, "depth_convert", "main", "cs_5_1", g_blobs.depth_convert) &&
                     one(shaders::kFill, "fill", "main", "cs_5_1", g_blobs.fill) &&
                     one(shaders::kCoverage, "coverage", "main", "cs_5_1", g_blobs.coverage) &&
                     one(shaders::kMask, "mask", "main", "cs_5_1", g_blobs.mask) &&
                     one(shaders::kNearMask, "near_mask", "main", "cs_5_1", g_blobs.near_mask) &&
+                    one(shaders::kNearSplit, "near_split", "main", "cs_5_1", g_blobs.near_split) &&
                     one(shaders::kCharacterMask, "character_mask", "main", "cs_5_1", g_blobs.character_mask) &&
                     one(shaders::kCharacterMask, "character_phase", "phase", "cs_5_1", g_blobs.character_phase) &&
                     one(shaders::kMatchHud, "match_hud", "main", "cs_5_1", g_blobs.match_hud) &&
@@ -292,8 +307,10 @@ struct GameTarget {
 struct CamParams {
     int64_t ref_lead_x = 0, ref_lead_y = 0;  // Draw Ahead's part of ref_x and ref_y
     bool generated = false;
+    uint32_t picture_index = 0, picture_place = 0;  // game frame and place in its FG group (ViewTrace)
     int64_t ref_x = 0, ref_y = 0;   // mouse counts the frame was rendered with
     int64_t ref_qpc = 0;            // when they were read (0: unknown)
+    int64_t ahead_x = 0, ahead_y = 0;  // how far past ref_qpc Draw Ahead aimed the frame, on each axis (0: it did not)
     bool paired_input = false;      // from this token's camera, never from the present history
     float yaw_per_count = 0.0f;     // radians per count (mouse right = turn right)
     float pitch_per_count = 0.0f;   // radians per count, sign included (mouse down = look down)
@@ -539,7 +556,8 @@ struct Slot {
     ID3D12CommandList* exec = nullptr;        // executed on the native queue (the native list behind `list`)
     ComPtr<ID3D12Resource> matrix;            // Latewarp.MatrixBuffer, upload heap, persistently mapped
     float* matrix_ptr = nullptr;
-    ComPtr<ID3D12Resource> stats, readback;
+    ComPtr<ID3D12Resource> stats, readback, near_score;
+    bool near_pending = false;
     uint64_t fence_value = 0;
     bool stats_pending = false;
     int64_t probe_qpc = 0, probe_shot = 0;
@@ -549,7 +567,7 @@ struct Slot {
     uint32_t stats_index = 0;
     bool stats_native = false, stats_draw = false;
     HudSource stats_source = HudSource::none;  // where the measured frame's HUD-less picture came from
-    ComPtr<ID3D12Resource> held[8];           // game resources this slot's list reads
+    ComPtr<ID3D12Resource> held[9];           // game resources this slot's list reads
     std::mutex cam_mutex;
     CamParams cam;
     GameTarget target;
@@ -563,6 +581,18 @@ struct Slot {
         bool unavailable = false;
     } gate;
     std::atomic<bool> active{false};          // the latch thread keeps the matrix current
+    // Frame Generation: the times of this slot's picture, and the present queue's wait for `go` between the finished
+    // picture and its Present (fg::Pace). Under cam_mutex. Read when the slot is used again.
+    struct {
+        ComPtr<ID3D12Fence> go;
+        uint64_t value = 0, fence = 0;  // of `go`, and of g_dev.fence when the picture is done
+        int64_t armed = 0, due = 0;     // held since (0: not held), and until
+        int64_t read_due = 0;           // the mouse is not read before this
+        int64_t handed = 0, ready = 0, read = 0, done = 0;  // handed over, GPU free for it, mouse read, finished
+        bool generated = false, unavailable = false;
+    } show;
+    std::atomic<bool> showing{false};         // the latch thread still has to note its end or let it go
+    bool timed = false;                       // its GPU timestamps are waiting in the readback buffer
 };
 
 struct Dev {
@@ -571,6 +601,10 @@ struct Dev {
     bool proxy = false;
     ComPtr<ID3D12Fence> fence;       // signalled on the game's present queue
     HANDLE fence_event = nullptr;
+    ComPtr<ID3D12QueryHeap> ts_heap;    // kStamps for each slot, for the log
+    ComPtr<ID3D12Resource> ts_readback;
+    uint64_t ts_freq = 0;               // of the present queue (0: not asked yet)
+    uint64_t ts_gpu = 0, ts_cpu = 0;     // the same moment on the present queue's clock and as a QPC value
     uint64_t fence_next = 0;
     ID3D12CommandQueue* fence_queue = nullptr;  // identity only, never dereferenced
     bool fence_failed = false;
@@ -584,9 +618,9 @@ struct Dev {
     UINT inc = 0;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv0{};
     UINT rtv_inc = 0;
-    ComPtr<ID3D12RootSignature> cs_rs, gfx_rs;
-    ComPtr<ID3D12PipelineState> pso_depth_copy, pso_depth_convert, pso_fill, pso_coverage, pso_mask, pso_near_mask, pso_blit, pso_compose;
-    ComPtr<ID3D12PipelineState> pso_character_mask, pso_character_phase, pso_fg_hud, pso_match_hud;
+    ComPtr<ID3D12RootSignature> cs_rs, fg_rs, gfx_rs;
+    ComPtr<ID3D12PipelineState> pso_depth_copy, pso_depth_convert, pso_fill, pso_coverage, pso_mask, pso_near_mask, pso_near_split, pso_blit, pso_compose;
+    ComPtr<ID3D12PipelineState> pso_character_mask, pso_character_phase, pso_fg_hud, pso_fg_field, pso_fg_gather, pso_fg_settle, pso_fg_spread, pso_fg_mend, pso_match_hud;
     DXGI_FORMAT blit_format = DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT compose_format = DXGI_FORMAT_UNKNOWN;  // (pso_compose was made for it; null when it could not be)
     ComPtr<ID3D12Resource> zeros;
@@ -736,6 +770,12 @@ struct Frame {
     ComPtr<ID3D12Resource> fg_character;  // computed with fg_depth before the game's motion texture can be reused
     ComPtr<ID3D12Resource> fg_silhouettes;
     uint32_t character_phases = 0;
+    // First person: which of the near pixels are scenery, not the weapon (kNearSplit), from one game frame to the next.
+    ComPtr<ID3D12Resource> scenery, near_proof;
+    bool near_turn = false;
+    // Where the held ones are in the generated pictures of game frame `paths_index`: a bit for each picture.
+    ComPtr<ID3D12Resource> paths;
+    uint32_t paths_index = 0, paths_pictures = 0;
     bool character_ok = false, character_motion = false;
     bool color_ok = false, depth_ok = false, last_ui_ok = false, native_ui = false, draw_ui = false;
     int64_t scene_tag = 0, color_time = 0;
@@ -765,14 +805,25 @@ std::atomic<uint64_t> g_captures[5];
 // Owned by the add-on. Guarded by g_hud_mutex, like the frame dimensions.
 // An invalidated entry still owns its descriptors until both queues retire.
 struct FgHudEntry {
-    ComPtr<ID3D12Resource> scene, layer;
+    ComPtr<ID3D12Resource> scene, layer, repaired;
     uint32_t index = 0, ticket = 0;
     int64_t time = 0;
     uint64_t read_until = 0;
     bool matched = false, paired = false;
 };
 FgHudEntry g_fg_hud[kFgHudSlots];
-std::atomic<uint64_t> g_fg_hud_copies{0}, g_fg_hud_busy{0}, g_fg_hud_rejected{0};
+struct FgRepair {
+    ID3D12Resource* tag = nullptr;  // compared only
+    ComPtr<ID3D12Resource> ui;
+    int64_t time = 0;
+    // The step across the outline of solid UI (kFgHud), one after the other on DLSS-G's queue. `zero` clears it.
+    ComPtr<ID3D12Resource> steps, zero;
+    // What moves with the world in the HUD (kFgHud), from one evaluation to the next: always unordered access.
+    ComPtr<ID3D12Resource> hud[2], world[2], evidence, things;
+    int newest = 0;
+    int64_t tracked = 0;
+} g_fg_repair;
+std::atomic<uint64_t> g_fg_hud_copies{0}, g_fg_hud_busy{0}, g_fg_hud_rejected{0}, g_fg_hud_tracked{0};
 
 // Either valid until present or copied into a texture we own at tag time.
 struct TagEntry {
@@ -802,8 +853,8 @@ std::atomic<int64_t> g_snapshot_depth_qpc{0};
 
 struct DepthEntry {
     ComPtr<ID3D12Resource> tex;
-    ComPtr<ID3D12Resource> flow;
-    bool has_flow = false, reset = false;
+    ComPtr<ID3D12Resource> flow, vectors;
+    bool has_flow = false, has_vectors = false, reset = false;
     int64_t eval_qpc = 0;
     uint32_t tex_w = 0, tex_h = 0, w = 0, h = 0;
     bool inverted = true;
@@ -827,6 +878,11 @@ std::atomic<uint64_t> g_depth_busy{0};
 // queue can run independently, even before the game submits that list.
 bool copy_written(int k, uint32_t ticket) {
     return ticket && g_dev.depth_done && g_dev.depth_done[k] == ticket;
+}
+// A picture of game frame N is presented on the GPU only after frame N was rendered and interpolated, so work on the
+// present queue may read N's own copies although the CPU does not see them finished yet. The frame must be certain.
+bool ordered_copy(uint32_t ticket, uint32_t index, uint32_t presented, bool exact) {
+    return ticket && exact && index == presented;
 }
 bool depth_written(int k) {
     return copy_written(k, g_depth[k].ticket);
@@ -1000,10 +1056,11 @@ std::atomic<int64_t> g_steady_delay{0};
 std::atomic<int64_t> g_mouse_moved{0};  // when the mouse last moved (QPC, latch thread)
 std::atomic<int> g_turn_source{0};  // see WarpStatus::turn_source
 std::atomic<uint64_t> g_fg_mouse_late{0}, g_fg_mouse_changed{0}, g_fg_mouse_fallback{0}, g_fg_mouse_own{0};
+std::atomic<int64_t> g_fg_in_game{0};    // the last warp in the game's frames with Frame Generation (QPC)
 
 // When the own presentation captures the frame (present thread only).
 struct CaptureSchedule {
-    bool sdr = false;         // current swap chain, also used by the deferred ReShade callback
+    std::atomic<bool> sdr{false};  // current swap chain (read by the deferred ReShade callback and DLSS-G's evaluation)
     bool pending = false;     // the present event ran; reshade_present captures this frame
     bool in_present = false;  // reshade_present does not come: capture in the present event
     bool probe = false;       // captured in the present event; does reshade_present come again?
@@ -1045,6 +1102,9 @@ struct FgWindow {
 // Generated pictures precede the rendered one (chasmlol's reflex2-framewarp-reshade, MIT).
 struct FgState {
     bool on = false, by_index = false;
+    bool exact = false;  // DLSS-G itself named this picture's game frame
+    fg::PresentOrder order;
+    uint64_t exact_pictures = 0, held = 0, marked = 0, raced = 0, early_depth = 0, early_hud = 0;
     int64_t started = 0;
     uint32_t index = 0;
     fg::Cadence cadence;
@@ -1073,7 +1133,15 @@ struct FgState {
     } misses;
     uint64_t masks = 0, differences = 0, rejected = 0, lost = 0;
     uint64_t draws = 0, rejected_draws = 0, unwarped = 0;
-    uint64_t input_composed = 0, layer_paired = 0, layer_alpha = 0;
+    uint64_t input_composed = 0, layer_paired = 0, layer_alpha = 0, near_splits = 0, near_held = 0, near_own = 0, near_scenery = 0;
+    uint64_t near_moved = 0, near_travel = 0;  // masks moved to a generated picture; 1/16 px, over all held votes and own ones
+    int near_score = 0;
+    fg::Pace pace;
+    struct Times {  // of pictures since the last report, in ticks
+        uint64_t pictures = 0, late = 0, stamped = 0;
+        int64_t ready = 0, work = 0, held = 0;
+        double before = 0, warp = 0;  // GPU, ms: up to the warp, and from there on
+    } times[2];  // generated, the game's own
     uint64_t projected_masks = 0, hud_comparisons = 0;
     bool logged_draw = false;
     // The HUD-less tag of a group's game frame, looked for at the group's first picture: found there, not tagged yet,
@@ -1124,11 +1192,21 @@ int64_t fg_earlier(const fg::Cadence& cadence, const FgState::Burst& b) {
     return int64_t(cadence.size - 1 - cadence.place) * std::max<int64_t>(0, shown - b.gap);
 }
 
+// The time from one picture's hand-over to the next while they come evenly (0: in bursts, or not known yet).
+int64_t fg_gap(const fg::Cadence& cadence, const FgState::Burst& b) {
+    if (cadence.size < 2 || b.frame <= 0 || b.gaps < 4) return 0;
+    const int64_t even = b.frame / cadence.size;
+    return b.gap >= even * 7 / 10 ? even : 0;
+}
+
+void write_view_trace();
+
 void track_fg() {
     const int64_t last_fg = hooks::g_info.fg_qpc.load();
     const bool on = ms_since(last_fg) < 1000.0;
     if (on != g_fg.on) {
         if (!on) {
+            write_view_trace();
             camera::clear_batches();
             // Retain fresh game tags that arrived during the NGX activity timeout.
             std::lock_guard<std::mutex> lock(g_tags_mutex);
@@ -1139,8 +1217,10 @@ void track_fg() {
                     if (e.snapshot || e.qpc <= last_fg || ms_since(e.qpc) > 100.0) e = {};
                 }
         }
+        const fg::Pace pace = g_fg.pace;  // the GPU takes as long as it did before a menu
         g_fg = {};
         g_fg.on = on;
+        g_fg.pace = pace;
         g_fg_mouse_late = g_fg_mouse_changed = g_fg_mouse_fallback = g_fg_mouse_own = 0;
         if (on) g_fg.started = qpc_now();
         g_big_ui_until = g_hud_untrusted_until = 0;
@@ -1159,7 +1239,23 @@ void track_fg() {
         logf(Log::info, "frame generation: interpolation evaluations %s", on ? "active" : "stopped");
     }
     g_fg.by_index = hooks::present_frame(g_fg.index, on);
+    uint32_t own = 0;
+    const bool marked = hooks::async_present_frame(own);
+    g_fg.exact = false;
     if (!on) return;
+    if (g_fg.by_index) {
+        const uint32_t newest = g_fg.index;
+        const uint64_t evaluated = hooks::g_info.fg_frame.load();
+        const uint32_t evaluated_index = uint32_t(evaluated);
+        g_fg.index = g_fg.order.next(newest, marked, own, g_fg.cadence.size, evaluated ? &evaluated_index : nullptr);
+        g_fg.exact = g_fg.order.exact;
+        g_fg.marked += marked;
+        g_fg.exact_pictures += g_fg.exact;
+        g_fg.held += g_fg.order.held;
+        g_fg.raced += g_fg.exact && newest != own;
+    } else {
+        g_fg.order = {};
+    }
     auto& cadence = g_fg.cadence;
     // A missing or discontinuous marker breaks the identity of cached HUD data.
     // An indexed tag can still be picked up when the next marker arrives.
@@ -1230,6 +1326,10 @@ void track_fg() {
              g_fg.depth.cached, g_fg.depth.pending, g_fg.depth.bridged, g_fg.depth.unmatched, g_depth_busy.exchange(0),
              g_fg.depth.legacy, g_fg.depth.legacy_color);
         g_fg.depth = {};
+        logf(Log::info, "FG order: %llu pictures named by DLSS-G, %llu trusted (%llu while the game was already at the next frame), "
+             "%llu kept in their frame by count; read on the GPU before the CPU saw them finished: depth %llu, HUD %llu",
+             g_fg.marked, g_fg.exact_pictures, g_fg.raced, g_fg.held, g_fg.early_depth, g_fg.early_hud);
+        g_fg.marked = g_fg.exact_pictures = g_fg.raced = g_fg.held = g_fg.early_depth = g_fg.early_hud = 0;
         const auto& m = g_fg.misses;
         fg::Cadence first = cadence;
         first.place = 0;
@@ -1254,9 +1354,24 @@ void track_fg() {
              g_fg_hud_copies.exchange(0), g_fg.input_composed, g_fg_hud_busy.exchange(0), g_fg_hud_rejected.exchange(0),
              g_fg.layer_paired, g_fg.layer_alpha);
         g_fg.input_composed = g_fg.layer_paired = g_fg.layer_alpha = 0;
-        logf(Log::info, "FG layers: %llu projected character masks, %llu Streamline HUD position comparisons",
-             g_fg.projected_masks, g_fg.hud_comparisons);
-        g_fg.projected_masks = g_fg.hud_comparisons = 0;
+        logf(Log::info, "FG layers: %llu projected character masks, %llu Streamline HUD position comparisons, "
+             "%llu HUD frames searched for signs in the world, %llu frames searched for near scenery (proof %d, votes %llu held, %llu moving by themselves, %llu scenery)",
+             g_fg.projected_masks, g_fg.hud_comparisons, g_fg_hud_tracked.exchange(0), g_fg.near_splits, g_fg.near_score, g_fg.near_held,
+             g_fg.near_own, g_fg.near_scenery);
+        const auto each = [](const FgState::Times& t, int64_t ticks) { return t.pictures ? qpc_ms(ticks) / double(t.pictures) : 0.0; };
+        const auto gpu = [](const FgState::Times& t, double ms) { return t.stamped ? ms / double(t.stamped) : 0.0; };
+        const auto &made = g_fg.times[0], &own = g_fg.times[1];
+        logf(Log::info, "FG screen, generated/rendered pictures: GPU free %.2f/%.2f ms after the hand-over, done %.2f/%.2f ms after the mouse "
+             "read, of that GPU work %.2f/%.2f ms before the warp and %.2f/%.2f ms from there on; mouse read %.2f ms and shown %.2f ms after "
+             "the hand-over (0: as soon as possible), waited %.2f/%.2f ms, too late %llu/%llu of %llu/%llu",
+             each(made, made.ready), each(own, own.ready), each(made, made.work), each(own, own.work), gpu(made, made.before),
+             gpu(own, own.before), gpu(made, made.warp), gpu(own, own.warp), qpc_ms(g_fg.pace.read), qpc_ms(g_fg.pace.show),
+             each(made, made.held), each(own, own.held), made.late, own.late, made.pictures, own.pictures);
+        logf(Log::info, "FG near: what is held (weapon, hands) moved %.1f px per game frame, %llu masks moved to where a generated picture shows it",
+             double(g_fg.near_travel) / 16 / double(std::max<uint64_t>(1, g_fg.near_held + g_fg.near_own)), g_fg.near_moved);
+        g_fg.times[0] = g_fg.times[1] = {};
+        g_fg.projected_masks = g_fg.hud_comparisons = g_fg.near_splits = g_fg.near_held = g_fg.near_own = g_fg.near_scenery = 0;
+        g_fg.near_moved = g_fg.near_travel = 0;
         g_fg.recovered = g_fg.untimed = g_fg.paired_depth = g_fg.protected_pictures = 0;
         std::memset(g_fg.sizes, 0, sizeof(g_fg.sizes));
         g_fg.made = g_fg.own = g_fg.unknown = g_fg.lost = g_fg.unmatched = g_fg.composed = 0;
@@ -1323,6 +1438,16 @@ void write_uav_raw(UINT at, ID3D12Resource* r, UINT bytes) {
     d.Buffer.NumElements = bytes / 4;
     d.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     g_dev.dev->CreateUnorderedAccessView(r, nullptr, &d, cpu_at(at));
+}
+
+void write_srv_raw(UINT at, ID3D12Resource* r, UINT bytes) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+    d.Format = DXGI_FORMAT_R32_TYPELESS;
+    d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d.Buffer.NumElements = bytes / 4;
+    d.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    g_dev.dev->CreateShaderResourceView(r, &d, cpu_at(at));
 }
 
 ComPtr<ID3D12Resource> make_texture(uint32_t w, uint32_t h, DXGI_FORMAT f, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state,
@@ -1492,6 +1617,8 @@ struct AheadStats {
     int frames = 0, led = 0, moving = 0, paused[9]{};
     double x = 0, y = 0, peak_x = 0, peak_y = 0;
     double off = 0, past = 0, peak_past = 0;
+    int pictures = 0, full_x = 0, full_y = 0;  // generated ones too; the correction was as large as it may be
+    double warp_x = 0, warp_y = 0;
 };
 std::mutex g_ahead_mutex;
 AheadStats g_ahead_stats;
@@ -1502,10 +1629,92 @@ void reset_ahead() {
     g_ahead.reach = g_ahead.lag = g_ahead.able = g_ahead.settles = 0;
 }
 
+// ViewTrace: what each picture showed, to tell an uneven game camera from an uneven correction. Keeps the newest
+// half minute and writes it when frame generation stops (a menu), never during play.
+struct ViewTrace {
+    struct Row {
+        int64_t at = 0, ref = 0, x = 0, ref_x = 0, lead_x = 0;
+        uint32_t index = 0, place = 0;
+        float unit = 0, warp = 0, warp_pitch = 0;
+        double camera = 0;
+        bool generated = false, warped = false, posed = false;
+        int64_t y = 0, ref_y = 0, lead_y = 0;
+        float up = 0, unit_y = 0;  // the camera's angle above the horizon; per vertical count
+        float eye[3] = {};         // the correction's move, in metres
+    };
+    static constexpr size_t kRows = 4000;
+    std::mutex mutex;
+    std::vector<Row> rows;
+    size_t next = 0;
+    camera::Pose last;
+    double heading = 0;
+
+    void add(const CamParams& c, const View& v, int64_t at, bool warped) {
+        if (!g_settings.view_trace || !c.grouped) return;
+        int64_t x, y;
+        g_input.read(x, y);
+        std::lock_guard<std::mutex> lock(mutex);
+        if (c.base.ok) {
+            float yaw = 0, pitch = 0;
+            if (last.ok) camera::turn_between(last, c.base, yaw, pitch);
+            heading += yaw;
+            last = c.base;
+        }
+        const Row row{at, c.ref_qpc, x, c.ref_x, c.ref_lead_x, c.picture_index, c.picture_place, c.yaw_per_count,
+                      v.yaw, v.pitch, heading, c.generated, warped, c.base.ok, y, c.ref_y, c.ref_lead_y, c.pitch0, c.pitch_per_count,
+                      {v.eye[0], v.eye[1], v.eye[2]}};
+        if (rows.size() < kRows) rows.push_back(row);
+        else rows[next] = row;
+        next = (next + 1) % kRows;
+    }
+
+    void write() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (rows.size() < 500) return;
+        std::string text = "ms,frame,place,generated,warped,posed,camera_deg,warp_deg,warp_pitch_deg,mouse,ref_mouse,lead,ref_age_ms,deg_per_count,"
+                           "qpc_ms,camera_up_deg,mouse_y,ref_mouse_y,lead_y,deg_per_count_y,warp_right,warp_up,warp_ahead\n";
+        const size_t first = rows.size() < kRows ? 0 : next;
+        constexpr double deg = 57.295779513;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const Row& r = rows[(first + i) % rows.size()];
+            char line[384];
+            std::snprintf(line, sizeof(line), "%.3f,%u,%u,%d,%d,%d,%.4f,%.4f,%.4f,%lld,%lld,%lld,%.3f,%.6f,%.3f,%.4f,%lld,%lld,%lld,%.6f,%.4f,%.4f,%.4f\n",
+                          qpc_ms(r.at - rows[first].at), r.index, r.place, r.generated, r.warped, r.posed, r.camera * deg,
+                          r.warp * deg, r.warp_pitch * deg, r.x, r.ref_x, r.lead_x, r.ref ? qpc_ms(r.at - r.ref) : 0.0, r.unit * deg,
+                          qpc_ms(r.at), r.up * deg, r.y, r.ref_y, r.lead_y, r.unit_y * deg, r.eye[0], r.eye[1], r.eye[2]);
+            text += line;
+        }
+        static int files = 0;
+        const std::wstring path = module_folder(self_module()) + L"Reflex2Warp_views" + std::to_wstring(files++ % 4) + L".csv";
+        const HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(f, text.data(), DWORD(text.size()), &written, nullptr);
+            CloseHandle(f);
+            logf(Log::info, "view trace: %zu pictures written", rows.size());
+        }
+        rows.clear();
+        next = 0;
+        last = {};
+    }
+} g_view_trace;
+
+void write_view_trace() { g_view_trace.write(); }
+
 void ahead_frame(const CamParams& c, const View& v, int64_t at, int64_t lag) {
-    if (c.generated || !at) return;
+    if (!at) return;
+    g_view_trace.add(c, v, at, true);
     std::lock_guard<std::mutex> lock(g_ahead_mutex);
     auto& a = g_ahead;
+    {
+        auto& s = g_ahead_stats;
+        ++s.pictures;
+        s.warp_x += std::fabs(v.yaw);
+        s.warp_y += std::fabs(v.pitch);
+        s.full_x += std::fabs(v.yaw) > 0.98f * a.undo_yaw && a.undo_yaw > 0;
+        s.full_y += std::fabs(v.pitch) > 0.98f * a.undo_pitch && a.undo_pitch > 0;
+    }
+    if (c.generated) return;
     const auto smooth = [](std::atomic<int64_t>& value, int64_t sample) {
         if (sample <= 0 || sample >= qpc_freq() / 5) return;
         const auto before = value.load();
@@ -1548,6 +1757,10 @@ void ahead_frame(const CamParams& c, const View& v, int64_t at, int64_t lag) {
          double(a.share), qpc_ms(a.reach), qpc_ms(a.lag), qpc_ms(int64_t(a.ahead())), s.led, s.frames,
          s.x * mean, s.peak_x * deg, vertical, s.moving, s.off * each, s.past * each, s.peak_past * deg, a.settles.exchange(0),
          p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8]);
+    const double share = 1.0 / std::max(1, s.pictures);
+    logf(Log::info, "Turns: the warp added %.2f deg sideways and %.2f up or down per picture, as much as it may (%.2f/%.2f) in %.0f%% and %.0f%% of "
+         "%d pictures; the camera looks %.1f deg up", s.warp_x * deg * share, s.warp_y * deg * share, a.undo_yaw * deg, a.undo_pitch * deg,
+         100 * s.full_x * share, 100 * s.full_y * share, s.pictures, c.pitch0 * deg);
     s = {};
     s.start = at;
 }
@@ -1615,7 +1828,7 @@ bool camera_view_at(CamParams& c, int64_t aim, int64_t now, bool mouse, bool mov
     options.before_picture = before_picture;
     const bool separate_orbit = c.direct || c.grouped || mouse_stopped || c.base.pivot.distance > 0;
     options.orbit = separate_orbit ? c.orbit : 0.0f;
-    options.fit_local = c.direct && c.depth && c.orbit == 0 && g_settings.pivot_mode == 0;
+    options.fit_local = c.direct && c.depth && c.orbit == 0 && pivot_mode(g_settings) == 0;
     options.depth_pivot = c.depth_pivot;
     options.smooth_picture = phase && c.character_mask;
     options.smooth_travel = c.ue4 && move && c.depth && !c.grouped && c.orbit >= kThirdPersonPivot;
@@ -1867,11 +2080,14 @@ View presenter_view(int64_t at, CamParams c, GroupRefresh* step = nullptr) {
         const bool move = c.depth && movement_warped();
         const auto timing = matching && camera::follows_mouse() == 1
             ? mouse_timing(c, g_input.last_event_qpc(), g_mouse_moved.load()) : MouseTiming::inactive;
-        if (timing == MouseTiming::live) {
-            int64_t x, y;
-            g_input.read(x, y);
+        int64_t x = 0, y = 0;
+        if (matching) g_input.read(x, y);
+        // The camera is still behind the hand (it eases after the mouse): stay with its counts until it catches up,
+        // rather than stepping back to the camera and creeping forward again.
+        const bool catching_up = matching && camera::follows_mouse() == 1 &&
+            std::abs(x - c.ref_x) + std::abs(y - c.ref_y) >= 3;
+        if (timing == MouseTiming::live || catching_up)
             return presenter_mouse_view(at, c, move, float(1.0 - keep), x, y);
-        }
         // Once the game has caught up, neither rewind into the last turn
         // nor extrapolate it. Real motion from a later camera still applies.
         const bool stopped = timing == MouseTiming::stopped;
@@ -2047,7 +2263,18 @@ View fg_mouse_view(int64_t now, const CamParams& c, const GameTarget& target, in
     const int64_t aim = now - std::max<int64_t>(target.earlier, 0);
     camera::MouseTravel travel;
     if (aim <= floor || !camera::mouse_window(floor, aim, aim == now, x, y, travel)) return View{0, 0, {}, true, false};
-    const auto& r = target.real;
+    // The game itself can move the camera meanwhile: a landing, a hit, a shot. Frame Generation spreads that evenly over
+    // the group's pictures. Going to the real frame's camera would show all of it in the group's first picture and hold
+    // it in the others. Follow only what the mouse did, once the camera turned far more than the mouse can explain.
+    auto r = target.real;
+    const auto only_mouse = [&](float& to_real, int64_t reference, int64_t own, float per_count) {
+        if (!follow || !c.ref_qpc || !(per_count != 0)) return;
+        const float mouse = float(double(reference) - double(own)) * per_count;
+        const float share = std::fabs(to_real) / (std::fabs(mouse) + 0.5f * std::fabs(per_count)) - 2.0f;
+        to_real += (mouse - to_real) * std::clamp(share, 0.0f, 1.0f);
+    };
+    only_mouse(r.yaw, r.x, c.ref_x, c.yaw_per_count);
+    only_mouse(r.pitch, r.y, c.ref_y, c.pitch_per_count);
     const float ty = std::tan(c.vfov * 0.5f);
     const float yaw = turn_range(c, ty * c.aspect, true, false), pitch = turn_range(c, ty, true, false);
     if (!(yaw > 0 && pitch > 0)) return {};
@@ -2071,6 +2298,28 @@ View fg_mouse_view(int64_t now, const CamParams& c, const GameTarget& target, in
     View v{turn(follow ? r.yaw : 0, x, follow ? r.x : c.ref_x, c.yaw_per_count, travel.x, yaw, c.ref_lead_x, r.lead_x),
            turn(follow ? r.pitch : 0, y, follow ? r.y : c.ref_y, c.pitch_per_count, travel.y, pitch, c.ref_lead_y, r.lead_y),
            {}, true, false};
+    // Draw Ahead guessed where the hand would be a moment after the frame read it. By now that is known: show exactly
+    // that moment. What is left of a wrong guess jerks the view from frame to frame. Motion newer than that would use
+    // up the limit during a fast turn, just when the next error needs it.
+    const auto settle = [&](float to_real, int64_t value, int64_t reference, int64_t ahead, float per_count, float cap, bool vertical, float& out) {
+        if (!(ahead > 0) || g_overlay_mode) return;  // (the own presentation froze its picture between refreshes)
+        const int64_t then = floor + ahead;
+        int64_t known = value;
+        if (then < aim) {
+            int64_t kx, ky;
+            if (!camera::mouse_at(then, kx, ky)) return;
+            known = vertical ? ky : kx;
+        }
+        out = std::clamp(to_real + float(double(known) - double(reference)) * per_count, -cap, cap);
+    };
+    settle(follow ? r.yaw : 0, x, follow ? r.x : c.ref_x, c.ahead_x, c.yaw_per_count, yaw, false, v.yaw);
+    settle(follow ? r.pitch : 0, y, follow ? r.y : c.ref_y, c.ahead_y, c.pitch_per_count, pitch, true, v.pitch);
+    if (follow) {
+        // The game will not look further than its limit, however far the mouse goes on.
+        float low, high;
+        camera::look_limits(low, high);
+        v.pitch = v.pitch > 0 ? std::min(v.pitch, std::max(high - c.pitch0, 0.0f)) : std::max(v.pitch, std::min(low - c.pitch0, 0.0f));
+    }
     if (!std::isfinite(v.yaw) || !std::isfinite(v.pitch)) return {};
     v.fg_mouse = true;
     add_orbit(c, 0, 0, v.yaw, v.pitch, v.eye);
@@ -2083,6 +2332,14 @@ View fg_view(int64_t now, CamParams c, const GameTarget& target, int64_t x, int6
     const int64_t aim = now - std::max<int64_t>(target.earlier, 0);
     if (!c.base.ok || !c.base.t || c.missing_subject_depth || !(c.max_angle > 0)) return {};
     if (aim <= c.base.t) return View{0, 0, {}, true, false};
+    // The game moves the camera by itself: a cutscene, a fall, walking with the mouse at rest. The newest camera is the
+    // same for the whole group, so going there shows one step per game frame instead of one per picture. Frame
+    // Generation already drew the steps in between: leave them. A stick is input, like the mouse: go to the newest, as
+    // does a picture without a paired real time or with a controller the add-on cannot see.
+    if (!g_overlay_mode && target.follow && target.real.qpc && !camera::unseen_controller() && !camera::stick_in_use()) {
+        g_turn_source.store(2, std::memory_order_relaxed);
+        return View{0, 0, {}, true, false};
+    }
     View v;
     if (!camera_view_at(c, aim, now, false, target.move, v, true, nullptr, x, y)) return {};
     v.sampled = false;  // re-evaluate at submission rather than fixing this while recording
@@ -2151,18 +2408,27 @@ void finish_fg_mouse(Slot& s, bool update) {
     s.active = false;
     if (update) ++g_fg_mouse_late;
     else ++g_fg_mouse_fallback;
+    s.show.read = qpc_now();
     gate.go->Signal(gate.value);
     finish_ahead(s);
+}
+
+// Called with cam_mutex held. Lets a held picture go to the screen.
+void let_go(Slot& s) {
+    if (!s.show.armed) return;
+    s.show.armed = 0;
+    s.show.go->Signal(s.show.value);
 }
 
 // A temporarily stalled latch thread must not keep the present queue waiting.
 // Never race a matrix write or open a newer slot merely because an older one expired.
 void release_stale_fg_gates(int64_t now) {
     for (Slot& s : g_dev.slots) {
-        if (!s.active.load(std::memory_order_acquire)) continue;
+        if (!s.active.load(std::memory_order_acquire) && !s.showing.load(std::memory_order_acquire)) continue;
         std::unique_lock<std::mutex> lock(s.cam_mutex, std::try_to_lock);
         if (lock && s.gate.armed && now - s.gate.armed >= qpc_freq() / 10)
             finish_fg_mouse(s, false);
+        if (lock && now - s.show.armed >= qpc_freq() / 10) let_go(s);
     }
 }
 
@@ -2208,6 +2474,97 @@ bool arm_fg_mouse(ID3D12CommandQueue* queue, Slot& s, const CamParams& cam, cons
     return true;  // published and already accounted for, including a possible early arrival
 }
 
+// The next moment the latch thread must not miss (only that thread uses it).
+int64_t g_latch_due = INT64_MAX;
+
+// The picture's list is submitted and g_dev.fence follows it. Has the latch thread note when it is done, and keeps it
+// from the screen until `due`. DLSS-G presents on a queue of its own: the game renders on while a picture waits there.
+void time_picture(ID3D12CommandQueue* queue, Slot& s, bool generated, int64_t handed, int64_t due) {
+    if (!g_latch_thread || !g_latch_wake || g_latch_stop) return;
+    auto& show = s.show;
+    bool hold = due > qpc_now() && !show.unavailable;
+    if (hold && !show.go && FAILED(g_dev.native->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&show.go)))) {
+        show.unavailable = true;
+        hold = false;
+    }
+    const uint64_t fence = g_dev.fence_next;
+    if (FAILED(g_dev.fence->SetEventOnCompletion(fence, g_latch_wake))) return;
+    uint64_t value = 0;
+    {
+        std::lock_guard<std::mutex> lock(s.cam_mutex);
+        show.generated = generated;
+        show.handed = handed;
+        show.fence = fence;
+        show.done = 0;
+        show.due = hold ? due : 0;
+        if (hold) {
+            value = ++show.value;
+            show.armed = qpc_now();
+        }
+        s.showing.store(true, std::memory_order_release);
+    }
+    if (!hold) return;
+    if (FAILED(queue->Wait(show.go.Get(), value))) {
+        std::lock_guard<std::mutex> lock(s.cam_mutex);
+        let_go(s);
+        show.unavailable = true;
+    }
+    SetEvent(g_latch_wake);  // it may be asleep for longer than this picture waits
+}
+
+bool show_slot(Slot& s, uint64_t done, int64_t now) {
+    if (!s.showing.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lock(s.cam_mutex);
+    auto& show = s.show;
+    if (!show.done && done >= show.fence) show.done = now;
+    if (show.armed) {
+        if (now >= show.due || g_latch_stop) let_go(s);
+        else g_latch_due = std::min(g_latch_due, show.due);
+    }
+    if (show.armed || !show.done) return true;
+    s.showing.store(false, std::memory_order_release);
+    return false;
+}
+
+// Called with cam_mutex held, once the slot's last picture is done: what it took.
+void note_times(Slot& s, int index) {
+    let_go(s);
+    s.showing = false;
+    auto& show = s.show;
+    auto& t = g_fg.times[show.generated ? 0 : 1];
+    uint64_t v[kStamps] = {};
+    bool have_ts = false;
+    if (s.timed) {
+        s.timed = false;
+        void* data = nullptr;
+        const SIZE_T at = SIZE_T(index) * kStamps * sizeof(uint64_t);
+        D3D12_RANGE range{at, at + kStamps * sizeof(uint64_t)}, none{0, 0};
+        if (SUCCEEDED(g_dev.ts_readback->Map(0, &range, &data)) && data) {
+            std::memcpy(v, static_cast<const char*>(data) + at, sizeof(v));
+            g_dev.ts_readback->Unmap(0, &none);
+            have_ts = v[1] >= v[0] && v[2] >= v[1] && g_dev.ts_freq;
+        }
+    }
+    // A picture with no gate still has the time its list started on the GPU.
+    if (have_ts && g_dev.ts_cpu && !show.ready)
+        show.ready = show.read =
+            int64_t(double(g_dev.ts_cpu) + (double(v[0]) - double(g_dev.ts_gpu)) * double(qpc_freq()) / double(g_dev.ts_freq));
+    if (show.handed && show.ready && show.read && show.done > show.read) {
+        const int64_t ready = std::max<int64_t>(show.ready - show.handed, 0), work = show.done - show.read;
+        g_fg.pace.add(ready, work);
+        ++t.pictures;
+        t.ready += ready;
+        t.work += work;
+        if (show.due > show.done) t.held += show.due - show.done;
+        else if (show.due) ++t.late;
+    }
+    show.handed = show.ready = show.read = show.done = show.due = show.read_due = 0;
+    if (!have_ts) return;
+    ++t.stamped;
+    t.before += double(v[1] - v[0]) * 1000 / double(g_dev.ts_freq);
+    t.warp += double(v[2] - v[1]) * 1000 / double(g_dev.ts_freq);
+}
+
 bool latch_slot(Slot& s, uint64_t done, int64_t now, int64_t x, int64_t y) {
     if (!s.active.load(std::memory_order_acquire)) return false;
     std::lock_guard<std::mutex> lock(s.cam_mutex);
@@ -2216,6 +2573,13 @@ bool latch_slot(Slot& s, uint64_t done, int64_t now, int64_t x, int64_t y) {
         const uint64_t ready = s.gate.ready->GetCompletedValue();
         const bool stale = ready == UINT64_MAX || g_latch_stop || now - s.gate.armed >= qpc_freq() / 10;
         if (!stale && ready < s.gate.value) return true;
+        if (!stale) {
+            if (!s.show.ready) s.show.ready = now;
+            if (now < s.show.read_due) {
+                g_latch_due = std::min(g_latch_due, s.show.read_due);
+                return true;
+            }
+        }
         finish_fg_mouse(s, !stale);
         return false;
     }
@@ -2267,7 +2631,10 @@ bool latch_once() {
             report_device_loss();
             return false;
         }
-        for (Slot& s : g_dev.slots) any |= latch_slot(s, done, now, x, y);
+        for (Slot& s : g_dev.slots) {
+            any |= latch_slot(s, done, now, x, y);
+            any |= show_slot(s, done, now);
+        }
     }
     std::lock_guard<std::mutex> lock(g_pres_latch_mutex);
     if (g_pres.ready.load(std::memory_order_acquire)) {
@@ -2283,9 +2650,21 @@ DWORD WINAPI latch_main(void* module) {
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (!timer) timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
     while (!g_latch_stop.load()) {
+        g_latch_due = INT64_MAX;
         const bool busy = latch_once();
+        int64_t wait = busy ? 5000 : 10000;  // 0.5 ms while a frame waits for the GPU, else 1 ms
+        if (g_latch_due != INT64_MAX) {
+            // The timer can be half a millisecond late: spend the last stretch awake.
+            const double left = qpc_ms(g_latch_due - qpc_now());
+            if (left < 0.7) {
+                while (qpc_now() < g_latch_due && !g_latch_stop.load() && WaitForSingleObject(g_latch_wake, 0) == WAIT_TIMEOUT)
+                    YieldProcessor();
+                continue;
+            }
+            wait = std::min(wait, int64_t((left - 0.4) * 10000));
+        }
         LARGE_INTEGER due;
-        due.QuadPart = busy ? -5000 : -10000;  // 0.5 ms while a frame waits for the GPU, else 1 ms
+        due.QuadPart = -wait;
         if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
             const HANDLE waits[] = {timer, g_latch_wake};
             WaitForMultipleObjects(g_latch_wake ? 2 : 1, waits, FALSE, 20);
@@ -2328,6 +2707,7 @@ void stop_latch() {
     for (Slot& s : g_dev.slots) {
         std::lock_guard<std::mutex> lock(s.cam_mutex);
         finish_fg_mouse(s, false);
+        let_go(s);
     }
     WaitForSingleObject(g_latch_thread, 2000);
     CloseHandle(g_latch_thread);
@@ -2556,6 +2936,7 @@ void teardown() {
         std::lock_guard<std::mutex> sets_lock(g_sets_mutex);
         g_frame = Frame{};
         for (auto& e : g_fg_hud) e = {};
+        g_fg_repair = {};
         g_hud_latest = -1;
         g_pub.latest = g_pub.reading = -1;
         g_pub.wanted_until = 0;
@@ -2593,11 +2974,16 @@ void teardown() {
     for (Slot& s : g_dev.slots) {
         s.active = false;
         s.gate = {};
+        s.show = {};
+        s.showing = false;
+        s.timed = false;
         if (s.matrix && s.matrix_ptr) s.matrix->Unmap(0, nullptr);
         s.matrix_ptr = nullptr;
         s.matrix.Reset();
         s.stats.Reset();
         s.readback.Reset();
+        s.near_score.Reset();
+        s.near_pending = false;
         s.list.Reset();
         s.allocator.Reset();
         s.exec = nullptr;
@@ -2608,6 +2994,11 @@ void teardown() {
     }
     g_dev.pso_depth_copy.Reset();
     g_dev.pso_fg_hud.Reset();
+    g_dev.pso_fg_mend.Reset();
+    g_dev.pso_fg_field.Reset();
+    g_dev.pso_fg_gather.Reset();
+    g_dev.pso_fg_settle.Reset();
+    g_dev.pso_fg_spread.Reset();
     g_dev.pso_depth_convert.Reset();
     g_dev.pso_fill.Reset();
     g_dev.pso_coverage.Reset();
@@ -2615,16 +3006,22 @@ void teardown() {
     g_dev.pso_blit.Reset();
     g_dev.pso_compose.Reset();
     g_dev.pso_near_mask.Reset();
+    g_dev.pso_near_split.Reset();
     g_dev.pso_character_mask.Reset();
     g_dev.pso_character_phase.Reset();
     g_dev.pso_match_hud.Reset();
     g_dev.compose_format = DXGI_FORMAT_UNKNOWN;
     g_dev.blit_format = DXGI_FORMAT_UNKNOWN;
     g_dev.cs_rs.Reset();
+    g_dev.fg_rs.Reset();
     g_dev.gfx_rs.Reset();
     g_dev.heap.Reset();
     g_dev.rtv_heap.Reset();
     g_dev.zeros.Reset();
+    g_dev.ts_heap.Reset();
+    g_dev.ts_readback.Reset();
+    g_dev.ts_freq = 0;
+    g_dev.ts_gpu = g_dev.ts_cpu = 0;
     g_dev.fence.Reset();
     if (g_dev.fence_event) CloseHandle(g_dev.fence_event);
     g_dev.fence_event = nullptr;
@@ -2697,8 +3094,10 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
         bool uav = false;
         if (i < kDepthBase) {
             uav = slot_descriptor_is_uav(i % kSlotDescriptors);
-        } else if (i < kPresBase) {
+        } else if (i < kFgHudBase) {
             uav = (i - kDepthBase) % kDepthSetSize >= 4;
+        } else if (i < kPresBase) {
+            uav = (i - kFgHudBase) % kFgSetSize >= 4;
         }
         if (uav)
             write_uav(i, nullptr, DXGI_FORMAT_R32_FLOAT);
@@ -2712,21 +3111,29 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
     if (FAILED(hr = dev->CreateRootSignature(0, g_blobs.blit_vs->GetBufferPointer(), g_blobs.blit_vs->GetBufferSize(),
                                              IID_PPV_ARGS(&g_dev.gfx_rs))))
         return fail("CreateRootSignature (graphics)", hr);
-    const auto compute_pso = [&](ID3DBlob* cs, ComPtr<ID3D12PipelineState>& out) {
+    const auto compute_pso = [&](ID3DBlob* cs, ComPtr<ID3D12PipelineState>& out, ID3D12RootSignature* signature = nullptr) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-        d.pRootSignature = g_dev.cs_rs.Get();
+        d.pRootSignature = signature ? signature : g_dev.cs_rs.Get();
         d.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
         return dev->CreateComputePipelineState(&d, IID_PPV_ARGS(&out));
     };
     if (FAILED(hr = compute_pso(g_blobs.depth_copy.Get(), g_dev.pso_depth_copy))) return fail("CreateComputePipelineState (depth)", hr);
-    if (FAILED(hr = compute_pso(g_blobs.fg_hud.Get(), g_dev.pso_fg_hud)))
+    if (FAILED(hr = dev->CreateRootSignature(0, g_blobs.fg_hud->GetBufferPointer(), g_blobs.fg_hud->GetBufferSize(),
+                                             IID_PPV_ARGS(&g_dev.fg_rs))) ||
+        FAILED(hr = compute_pso(g_blobs.fg_field.Get(), g_dev.pso_fg_field, g_dev.fg_rs.Get())) ||
+        FAILED(hr = compute_pso(g_blobs.fg_gather.Get(), g_dev.pso_fg_gather, g_dev.fg_rs.Get())) ||
+        FAILED(hr = compute_pso(g_blobs.fg_settle.Get(), g_dev.pso_fg_settle, g_dev.fg_rs.Get())) ||
+        FAILED(hr = compute_pso(g_blobs.fg_spread.Get(), g_dev.pso_fg_spread, g_dev.fg_rs.Get())) ||
+        FAILED(hr = compute_pso(g_blobs.fg_mend.Get(), g_dev.pso_fg_mend, g_dev.fg_rs.Get())) ||
+        FAILED(hr = compute_pso(g_blobs.fg_hud.Get(), g_dev.pso_fg_hud, g_dev.fg_rs.Get())))  // last: the others exist too
         logf(Log::warning, "DLSS-G HUD snapshot unavailable (0x%08X)", unsigned(hr));
     if (FAILED(hr = compute_pso(g_blobs.depth_convert.Get(), g_dev.pso_depth_convert)))
         return fail("CreateComputePipelineState (depth conversion)", hr);
     if (FAILED(hr = compute_pso(g_blobs.fill.Get(), g_dev.pso_fill))) return fail("CreateComputePipelineState (fill)", hr);
     if (FAILED(hr = compute_pso(g_blobs.coverage.Get(), g_dev.pso_coverage))) return fail("CreateComputePipelineState (coverage)", hr);
     if (FAILED(hr = compute_pso(g_blobs.mask.Get(), g_dev.pso_mask))) return fail("CreateComputePipelineState (mask)", hr);
-    if (FAILED(hr = compute_pso(g_blobs.near_mask.Get(), g_dev.pso_near_mask))) return fail("CreateComputePipelineState (near mask)", hr);
+    if (FAILED(hr = compute_pso(g_blobs.near_mask.Get(), g_dev.pso_near_mask)) ||
+        FAILED(hr = compute_pso(g_blobs.near_split.Get(), g_dev.pso_near_split))) return fail("CreateComputePipelineState (near mask)", hr);
     if (FAILED(hr = compute_pso(g_blobs.character_mask.Get(), g_dev.pso_character_mask)))
         return fail("CreateComputePipelineState (character mask)", hr);
     if (FAILED(hr = compute_pso(g_blobs.character_phase.Get(), g_dev.pso_character_phase)))
@@ -2739,13 +3146,16 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
             return fail("CreateCommandAllocator", hr);
         if (FAILED(hr = make_list(s.allocator.Get(), s.list, s.exec))) return fail("creating a command list", hr);
         s.exec->SetName(L"Reflex2Warp game frame or capture");
-        s.matrix = make_buffer(256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
+        // (The warp's cameras, then those record_compose fills the holes behind the HUD with.)
+        s.matrix = make_buffer(2 * kMatrixBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
                                L"Reflex2Warp matrix buffer");
         s.stats = make_buffer(kStatsBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
                               L"Reflex2Warp statistics");
         s.readback = make_buffer(kStatsBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
                                  L"Reflex2Warp statistics readback");
-        if (!s.matrix || !s.stats || !s.readback) return fail("creating buffers", E_OUTOFMEMORY);
+        s.near_score = make_buffer(kProofBytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+                                   L"Reflex2Warp near scenery readback");
+        if (!s.matrix || !s.stats || !s.readback || !s.near_score) return fail("creating buffers", E_OUTOFMEMORY);
         void* p = nullptr;
         D3D12_RANGE none{0, 0};
         if (FAILED(hr = s.matrix->Map(0, &none, &p)) || !p) return fail("mapping the matrix buffer", hr);
@@ -2768,6 +3178,15 @@ bool init_device(ID3D12Device* native, char* why, size_t why_size) {
     if (FAILED(hr = g_dev.native->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_dev.fence)))) return fail("CreateFence", hr);
     g_dev.fence_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_dev.fence_next = 0;
+    {
+        // (Measurements only: without them the warp works the same.)
+        D3D12_QUERY_HEAP_DESC qh{};
+        qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        qh.Count = kSlots * kStamps;
+        g_dev.ts_readback = make_buffer(qh.Count * sizeof(uint64_t), D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
+                                        D3D12_RESOURCE_STATE_COPY_DEST, L"Reflex2Warp timestamps");
+        if (g_dev.ts_readback) dev->CreateQueryHeap(&qh, IID_PPV_ARGS(&g_dev.ts_heap));
+    }
     D3D12_FEATURE_DATA_D3D12_OPTIONS3 options{};
     if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &options, sizeof(options))) &&
         options.WriteBufferImmediateSupportFlags) {
@@ -3150,7 +3569,7 @@ struct Prep {
     DXGI_FORMAT ui_format = DXGI_FORMAT_UNKNOWN;
     bool alpha_only = false;
     ComPtr<ID3D12Resource> depth_tex;  // DLSS depth copy (the game's depth values, top-left depth_w x depth_h)
-    ComPtr<ID3D12Resource> flow;
+    ComPtr<ID3D12Resource> flow, vectors;
     bool relative_depth = false;
     int64_t picture_period = 0, depth_time = 0, depth_shot = 0;
     uint32_t depth_w = 0, depth_h = 0;
@@ -3423,24 +3842,30 @@ bool pick_ui(Prep& p, TagRing& ring, bool alpha_only) {
     return true;
 }
 
-// Without a unique camera match the last present marker can precede the
-// evaluated frame by one. Keep that bound separate from a confirmed index.
+// While the GPU is frames behind the game, the newest finished input can be two frames old. The HUD hardly moves in
+// that time; without a mask it would turn with the scene in every other picture.
 bool recent_fg_input(const Prep& p, int64_t time, uint32_t index, bool matched) {
     const uint32_t age = p.present_index - index;
-    return time && p.by_index && age <= (matched ? 1u : 2u) && (!p.cam.reset || (matched && age == 0)) &&
+    return time && p.by_index && age <= kFgReuse && (!p.cam.reset || (matched && age == 0)) &&
            ms_since(time) <= 100.0;
 }
 
 void pick_fg_input(Prep& p) {
     std::lock_guard<std::mutex> lock(g_hud_mutex);
     FgHudEntry* best = nullptr;
+    bool early = false;
     for (int i = 0; i < kFgHudSlots; ++i) {
         auto& e = g_fg_hud[i];
-        if (!recent_fg_input(p, e.time, e.index, e.matched) || !copy_written(kDepthEntries + i, e.ticket) ||
-            (g_frame.color_ok && e.time <= g_frame.fg_input_time)) continue;
-        if (!best || e.time > best->time) best = &e;
+        if (!recent_fg_input(p, e.time, e.index, e.matched) || (g_frame.color_ok && e.time <= g_frame.fg_input_time)) continue;
+        const bool written = copy_written(kDepthEntries + i, e.ticket);
+        if (!written && !(e.matched && ordered_copy(e.ticket, e.index, p.present_index, g_fg.exact))) continue;
+        if (!best || e.time > best->time) {
+            best = &e;
+            early = !written;
+        }
     }
     if (!best) return;
+    g_fg.early_hud += early;
     best->read_until = g_dev.fence_next + 1;
     p.sl_res = best->scene;
     p.sl_copy.ok = true;
@@ -3600,7 +4025,7 @@ bool snapshot_fg_tag(TagRing& ring, const SlTag& t, int64_t scene_tag = 0) {
 
 // How far in front of the camera it turns around (0: around itself).
 float chosen_pivot() {
-    switch (g_settings.pivot_mode) {
+    switch (pivot_mode(g_settings)) {
         case 0: return camera::pivot_estimate();
         case 2: return std::max(0.0f, g_settings.pivot_distance);
         default: return 0.0f;
@@ -3609,8 +4034,9 @@ float chosen_pivot() {
 
 // The camera is a first-person one (it turns around itself).
 bool first_person() {
-    if (g_settings.pivot_mode == 1) return true;
-    if (g_settings.pivot_mode == 2) return g_settings.pivot_distance < kThirdPersonPivot;
+    const int mode = pivot_mode(g_settings);
+    if (mode == 1) return true;
+    if (mode == 2) return g_settings.pivot_distance < kThirdPersonPivot;
     int samples = 0;
     const float d = camera::pivot_estimate(&samples);
     return samples >= 5 && d < kThirdPersonPivot;
@@ -3639,10 +4065,13 @@ void read_depth_probes(int oldest, uint64_t done) {
 // A generated picture lies between two real poses. While the game's list for
 // the second pose is pending, the first endpoint is usable on the present
 // queue. Never borrow the next camera, or extend the snapshot's age/index.
+// In first person the hands barely move on the screen between two frames: the
+// rendered picture can use it as well, rather than dragging them with the scenery.
 bool bridge_depth(const Frame& f, const Prep& p, const DepthEntry& pending) {
-    if (!p.generated || !p.by_index || p.depth_match || p.cam_match != 2 || p.cam.ngx || !p.cam.depth_ok ||
+    const bool subject = first_person() || (p.generated && character_protection(g_settings) && f.character_ok);
+    if (!subject || !p.by_index || p.depth_match || p.cam_match != 2 || p.cam.ngx || !p.cam.depth_ok ||
         !p.cam.has_index || p.cam.index != p.present_index || p.cam.reset || pending.reset ||
-        !character_protection(g_settings) || !f.depth_ok || !f.character_ok || f.depth_source != DepthSource::dlss ||
+        !f.depth_ok || f.depth_source != DepthSource::dlss ||
         f.depth_index + 1 != p.present_index || !f.depth_eval || ms_since(f.depth_eval) > 100.0) return false;
     const auto& prev = f.depth_camera;
     if (!prev.has_index || prev.index != f.depth_index || prev.inverted != p.cam.inverted ||
@@ -3674,9 +4103,24 @@ bool begin_frame(Prep& p, WarpStatus& st) {
         std::lock_guard<std::mutex> lock(s.cam_mutex);
         finish_ahead(s);
         s.active = false;
+        note_times(s, slot_index);
     }
     for (auto& r : s.held) r.Reset();
     read_depth_probes(slot_index, done);
+    if (s.near_pending) {
+        void* ptr = nullptr;
+        D3D12_RANGE range{0, kProofBytes}, none{0, 0};
+        if (SUCCEEDED(s.near_score->Map(0, &range, &ptr)) && ptr) {
+            const auto* v = static_cast<const int32_t*>(ptr);
+            g_fg.near_score = v[0];
+            g_fg.near_held += v[1] + v[5];
+            g_fg.near_scenery += v[2] + v[6];
+            g_fg.near_own += v[3] + v[7];
+            g_fg.near_travel += v[4] + v[8];
+            s.near_score->Unmap(0, &none);
+        }
+        s.near_pending = false;
+    }
     if (s.stats_pending) {
         void* ptr = nullptr;
         D3D12_RANGE range{0, 4};
@@ -3833,7 +4277,7 @@ bool begin_frame(Prep& p, WarpStatus& st) {
 
     // Depth: the Streamline depth tag, else the newest DLSS depth copy (also what the weapon mask uses). With frame
     // generation: the group's snapshot, else its game frame's tag, else the snapshot of a frame before.
-    p.orbit = g_settings.pivot_mode == 0 && p.cam_match == 2 && p.cam.pivot.distance > 0 &&
+    p.orbit = pivot_mode(g_settings) == 0 && p.cam_match == 2 && p.cam.pivot.distance > 0 &&
               !p.cam.reset && p.cam.orientation_ok && ms_since(p.cam.qpc) < 250.0
         ? p.cam.pivot.distance : chosen_pivot();
     if (g_settings.use_depth && !p.cam.ngx && !g_fg.on) {
@@ -3864,9 +4308,13 @@ bool begin_frame(Prep& p, WarpStatus& st) {
         std::lock_guard<std::mutex> lock(g_depth_mutex);
         bool paired = false;
         const int k = depth_copy_for(p, &paired);
+        const bool written = k >= 0 && depth_written(k);
+        const bool early = g_fg.on && paired && !written &&
+                           ordered_copy(g_depth[k].ticket, g_depth[k].after_present + 1, p.present_index, g_fg.exact);
+        g_fg.early_depth += early;
         if (g_fg.on && k < 0) {
             ++g_fg.depth.unmatched;
-        } else if (g_fg.on && !depth_written(k)) {
+        } else if (g_fg.on && !written && !early) {
             ++g_fg.depth.pending;
             if (paired && bridge_depth(f, p, g_depth[k])) {
                 p.fg_depth_cached = p.fg_depth_bridge = true;
@@ -3878,6 +4326,9 @@ bool begin_frame(Prep& p, WarpStatus& st) {
             // the entry pinned only until the next successful submission.
             g_depth[k].read_until = g_dev.fence_next + 1;
             p.depth_tex = g_depth[k].tex;
+            // Only the camera of the same frame says how its scenery moved.
+            if (g_depth[k].has_vectors && p.cam_match == 2 && (g_fg.on ? paired : std::fabs(qpc_ms(g_depth[k].eval_qpc - p.cam.qpc)) < 10.0))
+                p.vectors = g_depth[k].vectors;
             p.depth_w = g_depth[k].w;
             p.depth_h = g_depth[k].h;
             p.depth_inverted = g_depth[k].inverted;
@@ -3907,8 +4358,8 @@ bool begin_frame(Prep& p, WarpStatus& st) {
         p.depth_time = p.cam.qpc;
         p.depth_shot = p.cam.shot;
     }
-    if (p.relative_depth && g_settings.pivot_mode == 0) p.orbit = 0.0f;
-    if (p.depth_time && p.depth_tex && g_settings.pivot_mode == 0 &&
+    if (p.relative_depth && pivot_mode(g_settings) == 0) p.orbit = 0.0f;
+    if (p.depth_time && p.depth_tex && pivot_mode(g_settings) == 0 &&
         character_protection(g_settings) && !first_person() && p.orbit < kThirdPersonPivot) {
         const float z = f.depth_pivot.get(p.depth_shot, p.depth_time);
         if (z >= kThirdPersonPivot) {
@@ -4086,6 +4537,71 @@ void record_character_mask(Prep& p, ID3D12Resource* depth, ID3D12Resource* mask)
     }
 }
 
+// First person: finds the scenery among what is nearer than the limit (kNearSplit), once for each game frame whose own
+// depth, motion vectors and camera are at hand. Later pictures of the frame use what it found.
+void split_near(Prep& p, ID3D12Resource* depth) {
+    Frame& f = g_frame;
+    if (!p.vectors || p.fg_depth_cached || !p.cam.clip_ok || !p.cam.depth_ok || p.cam.reset || !p.depth_w || !p.depth_h) return;
+    if (!f.scenery) {
+        f.scenery = make_texture(p.w, p.h, kMaskFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kNpsr, L"Reflex2Warp near scenery");
+        f.near_proof = make_buffer(kProofBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                   D3D12_RESOURCE_STATE_COMMON, L"Reflex2Warp near scenery proof");
+        if (!f.scenery || !f.near_proof) {
+            f.scenery.Reset();
+            return;
+        }
+    }
+    auto* L = p.L;
+    const UINT base = p.base;
+    const auto ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    // Where what is held will be in the frame's generated pictures. The first of them comes here, the others use it too.
+    uint32_t pictures = p.generated ? std::min(g_fg.cadence.size, 8u) : 0;
+    if (pictures > 1 && !f.paths)
+        f.paths = make_texture((p.w + 1) / 2, (p.h + 1) / 2, DXGI_FORMAT_R32_UINT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kNpsr,
+                               L"Reflex2Warp near paths");
+    if (!f.paths) pictures = 0;
+    struct {
+        uint32_t w, h;
+        float near_o, far_o, limit, lin_a, lin_b;
+        uint32_t turn;
+        float to_previous[16];
+        uint32_t source_w, source_h, pictures, begin;
+    } c{p.w, p.h, p.near_o, p.far_o, g_settings.near_exclude, p.cam.lin_a, p.cam.lin_b, uint32_t(f.near_turn ^= true), {},
+        p.depth_w, p.depth_h, pictures, 1};
+    std::memcpy(c.to_previous, p.cam.clip_to_prev, sizeof(c.to_previous));
+    write_srv(base + kSplitSrv, depth, kWarpDepthFormat);
+    write_srv(base + kSplitSrv + 1, p.vectors.Get(), DXGI_FORMAT_R16G16_FLOAT);
+    write_uav(base + kSplitUav, f.scenery.Get(), kMaskFormat);
+    write_uav_raw(base + kSplitUav + 1, f.near_proof.Get(), kProofBytes);
+    write_uav(base + kSplitUav + 2, pictures ? f.paths.Get() : nullptr, DXGI_FORMAT_R32_UINT);
+    barrier(L, f.scenery.Get(), kNpsr, ua);
+    barrier(L, f.near_proof.Get(), D3D12_RESOURCE_STATE_COMMON, ua);
+    L->SetPipelineState(g_dev.pso_near_split.Get());
+    L->SetComputeRootDescriptorTable(1, gpu_at(base + kSplitSrv));
+    L->SetComputeRootDescriptorTable(2, gpu_at(base + kSplitUav));
+    if (pictures) barrier(L, f.paths.Get(), kNpsr, ua);
+    L->SetComputeRoot32BitConstants(0, sizeof(c) / 4, &c, 0);
+    L->Dispatch(pictures ? ((p.w + 1) / 2 + 15) / 16 : 1, pictures ? ((p.h + 1) / 2 + 15) / 16 : 1, 1);
+    D3D12_RESOURCE_BARRIER order{};
+    order.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;  // no resource named: both the score and `paths`
+    L->ResourceBarrier(1, &order);
+    c.begin = 0;
+    L->SetComputeRoot32BitConstants(0, sizeof(c) / 4, &c, 0);
+    L->Dispatch((p.w + 15) / 16, (p.h + 15) / 16, 1);
+    if (pictures) {
+        barrier(L, f.paths.Get(), ua, kNpsr);
+        f.paths_index = p.present_index;
+        f.paths_pictures = pictures;
+    }
+    barrier(L, f.scenery.Get(), ua, kNpsr);
+    barrier(L, f.near_proof.Get(), ua, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    L->CopyBufferRegion(p.slot->near_score.Get(), 0, f.near_proof.Get(), 0, kProofBytes);
+    barrier(L, f.near_proof.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    p.slot->held[8] = p.vectors;
+    p.slot->near_pending = true;
+    ++g_fg.near_splits;
+}
+
 // A difference mask has an adjacent R8 fallback. For native Streamline
 // UI we already retained the previous render's measured colour and alpha.
 void prepare_fg_mask(Frame& f, uint32_t index, bool native, bool streamline) {
@@ -4205,7 +4721,7 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
             write_uav(base + kConvUav, depth_target, kWarpDepthFormat);
             const bool shoulders = p.relative_depth || p.cam.ue4;
             const bool probe = p.depth_shot && !p.grouped_camera &&
-                               g_settings.pivot_mode == 0 && character_protection(g_settings) && !first_person() &&
+                               pivot_mode(g_settings) == 0 && character_protection(g_settings) && !first_person() &&
                                (p.depth_pivot || p.orbit < kThirdPersonPivot) &&
                                p.w >= UINT(shoulders ? kShoulderColumns : kProbeColumns) && p.h >= kProbeRows;
             write_uav_raw(base + kConvUav + 1, probe ? s.stats.Get() : nullptr, kStatsBytes);
@@ -4410,12 +4926,19 @@ void record_common(Prep& p, ID3D12Resource* ui_target, ID3D12Resource* mask_targ
     // 6. First-person cameras: what is nearer than the limit (the hands, the weapon) stays where it is, from the warp's
     //    own depth. (After chasmlol's reflex2-framewarp-reshade, MIT.)
     if (near_mask) {
+        split_near(p, depth_target);
         write_srv(base + kMaskSrv + 0, depth_target, kWarpDepthFormat);
+        write_srv(base + kMaskSrv + 1, f.scenery.Get(), kMaskFormat);
+        write_srv_raw(base + kMaskSrv + 2, f.scenery ? f.near_proof.Get() : nullptr, kProofBytes);
+        const bool moved = p.generated && f.paths && f.paths_index == p.present_index && f.paths_pictures == g_fg.cadence.size;
+        write_srv(base + kMaskSrv + 3, moved ? f.paths.Get() : nullptr, DXGI_FORMAT_R32_UINT);
+        g_fg.near_moved += moved;
         struct {
             uint32_t w, h;
             float near_o, far_o, limit;
-            uint32_t pad[3];
-        } c{p.w, p.h, p.near_o, p.far_o, g_settings.near_exclude, {0, 0, 0}};
+            uint32_t radius, place, pad;
+        } c{p.w, p.h, p.near_o, p.far_o, g_settings.near_exclude, (p.h >= 1400 ? 3u : p.h >= 1080 ? 2u : 1u) + moved,
+            moved ? 1u << g_fg.cadence.place : 0u, 0};
         L->SetPipelineState(g_dev.pso_near_mask.Get());
         L->SetComputeRoot32BitConstants(0, 8, &c, 0);
         L->SetComputeRootDescriptorTable(1, gpu_at(base + kMaskSrv));
@@ -4474,8 +4997,13 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
     g_ahead.pitch = c.pitch_per_count;
     g_ahead.trust_x = !g_settings.sens_auto || measured.yaw_ok;
     g_ahead.trust_y = !g_settings.sens_auto || measured.pitch_ok;
-    g_ahead.angle = p.cam_match && p.cam.orientation_ok ? p.cam.pitch : NAN;
+    g_ahead.looks(p.cam_match && p.cam.orientation_ok ? p.cam.pitch : NAN, p.cam.input_y);
     g_ahead.follows = camera::follows_mouse() == 1;
+    if (g_ahead.pause(qpc_now()) == 0) {
+        const auto ahead = int64_t(g_ahead.ahead());
+        if (g_ahead.trust_x) c.ahead_x = ahead;
+        if (g_ahead.vertical && g_ahead.trust_y) c.ahead_y = ahead;
+    }
     st.sens_yaw = yaw;
     st.sens_pitch = pitch;
     std::snprintf(st.sens_source, sizeof(st.sens_source), "%s", source);
@@ -4504,7 +5032,7 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
     // Never substitute a full-screen raw mouse turn for one missing depth
     // image during a protected orbit. A sustained loss returns to mouse mode.
     const bool gap = !c.depth && !g_fg.on && !p.cam_match && !p.cam.ngx && character_protection(g_settings) &&
-                     g_settings.pivot_mode == 0 && g_frame.relative_shot && p.frame > g_frame.relative_frame &&
+                     pivot_mode(g_settings) == 0 && g_frame.relative_shot && p.frame > g_frame.relative_frame &&
                      p.frame - g_frame.relative_frame <= 2 &&
                      ms_since(g_frame.relative_time) <= 100.0 && g_frame.depth_pivot.get(g_frame.relative_shot, g_frame.relative_time) > 0;
     c.hold_picture |= gap;
@@ -4515,14 +5043,14 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
     // Do not use a future/previous camera as this frame's or fall back to a large raw turn.
     if ((p.cam_match == 2 || current_direct_camera(p)) &&
         p.cam.orientation_ok && ms_since(p.cam.qpc) < (c.direct ? 100.0 : 250.0)) c.base = camera::pose_of(p.cam);
-    if (g_settings.pivot_mode != 0 || c.depth_pivot || !c.depth || c.direct || p.cam_match != 2 || p.cam.reset)
+    if (pivot_mode(g_settings) != 0 || c.depth_pivot || !c.depth || c.direct || p.cam_match != 2 || p.cam.reset)
         c.base.pivot = {};
     else if (c.base.pivot.distance > 0) c.orbit = c.base.pivot.distance;
     if (g_fg.on && !c.direct && character_protection(g_settings) && p.orbit >= kThirdPersonPivot &&
         (!c.depth || p.unmatched_snapshot())) c.missing_subject_depth = true;
     if (c.relative_depth) {
         const auto& probe = g_frame.depth_pivot;
-        g_frame.protection.record(p.depth_shot, g_settings.pivot_mode == 0 && character_protection(g_settings),
+        g_frame.protection.record(p.depth_shot, pivot_mode(g_settings) == 0 && character_protection(g_settings),
                                   c.depth, c.character_mask, c.depth_pivot && probe.confirmed < probe.last);
         static int64_t last_relative_log = 0;
         if (!last_relative_log || ms_since(last_relative_log) > 5000.0) {
@@ -4537,7 +5065,7 @@ CamParams make_cam(const Prep& p, WarpStatus& st) {
     if (c.direct) {
         if (g_fg.on && p.by_index && g_fg.cadence.size) c.base.present_step = g_fg.cadence.size;
         const auto& probe = g_frame.depth_pivot;
-        const bool automatic = g_settings.pivot_mode == 0 && character_protection(g_settings) && !first_person();
+        const bool automatic = pivot_mode(g_settings) == 0 && character_protection(g_settings) && !first_person();
         c.missing_subject_depth = automatic && !c.depth && probe.get(p.cam) >= kThirdPersonPivot;
         g_frame.protection.record(p.cam.shot, automatic,
                                   c.depth, c.character_mask, c.depth_pivot && probe.confirmed < probe.last);
@@ -4621,9 +5149,13 @@ void fg_camera(const Prep& p, CamParams& c) {
                     g_fg.prev.base = pose;
                     g_fg.prev.pitch0 = old.pitch;
                     g_fg.prev.vfov = c.vfov;
-                    if (g_settings.use_markers)
-                        hooks::frame_ref(old.index, g_fg.prev.ref_x, g_fg.prev.ref_y, g_fg.prev.ref_qpc,
-                                         &g_fg.prev.ref_lead_x, &g_fg.prev.ref_lead_y);
+                    if (g_settings.use_markers && old.input_marker) {
+                        g_fg.prev.ref_x = old.input_x;
+                        g_fg.prev.ref_y = old.input_y;
+                        g_fg.prev.ref_qpc = old.input_qpc;
+                        g_fg.prev.ref_lead_x = old.input_lead_x;
+                        g_fg.prev.ref_lead_y = old.input_lead_y;
+                    }
                     g_fg.prev_ok = true;
                     ++g_fg.recovered;
                 }
@@ -4663,6 +5195,8 @@ CamParams picture_camera(const Prep& p, WarpStatus& st) {
     CamParams c = make_cam(p, st);
     fg_camera(p, c);
     c.generated = p.generated;
+    c.picture_index = p.present_index;
+    c.picture_place = g_fg.cadence.place;
     st.pivot = c.orbit;
     st.pivot_side = c.base.pivot.side * c.base.screen_sign;
     st.pivot_up = c.base.pivot.up;
@@ -4723,11 +5257,12 @@ bool game_target(const Prep& p, const CamParams& c, GameTarget& target) {
 
 // The blit's root parameters: its constants, the warp's matrix buffer (the edge smear works out where the warp made
 // pixels up with it) and its textures.
-// For composition, the GPU checks each difference mask against the coverage limit.
+// For composition, the GPU checks each difference mask against the coverage limit. `turned`: the buffer's second
+// block holds the cameras that place the HUD-less scene behind this picture (scene_matrix).
 void set_blit_params(ID3D12GraphicsCommandList* L, uint32_t view, uint32_t convert, uint32_t w, uint32_t h, ID3D12Resource* matrix,
                      D3D12_GPU_DESCRIPTOR_HANDLE table, bool hud_limit = true, uint32_t mask_slot = 0, bool previous = false,
                      bool protect_repeats = false, bool blend_ui = false, bool layer_paired = false,
-                     bool streamline_alpha = false, bool generated = false) {
+                     bool streamline_alpha = false, bool generated = false, bool turned = false) {
     struct {
         uint32_t view, convert;
         float w, h, strength;
@@ -4736,10 +5271,31 @@ void set_blit_params(ID3D12GraphicsCommandList* L, uint32_t view, uint32_t conve
         hud_limit ? uint32_t(w * h * std::clamp(g_settings.hud_max_coverage, 0.0f, 1.0f)) : 0xFFFFFFFFu, mask_slot,
         uint32_t(previous) | (protect_repeats ? 2u : 0u) | (blend_ui ? 4u : 0u) | (layer_paired ? 8u : 0u) |
         (streamline_alpha ? 16u : 0u) | (streamline_alpha && typed_format(g_frame.format) == kWarpFormat ? 32u : 0u) |
-        (generated ? 64u : 0u)};
+        (generated ? 64u : 0u) | (turned ? 128u : 0u)};
     L->SetGraphicsRoot32BitConstants(0, 8, &c, 0);
-    L->SetGraphicsRootConstantBufferView(1, matrix->GetGPUVirtualAddress());
+    L->SetGraphicsRootConstantBufferView(1, matrix->GetGPUVirtualAddress() + (turned ? kMatrixBytes : 0));
     L->SetGraphicsRootDescriptorTable(2, table);
+}
+
+// The HUD-less scene is a rendered frame's: during a turn, a generated picture (or one that has to use the frame
+// before's) shows another view. The cameras from this picture to that frame, for its distant scenery; false when
+// they are the same, unknown, or a cut apart.
+bool scene_matrix(const Prep& p, const CamParams& c, float (&out)[32]) {
+    if (!p.sl_has_index || !c.base.ok) return false;
+    const auto has_scene = [&](bool ok, const CamParams& k) {
+        return ok && k.base.ok && k.base.has_index && k.base.index == p.sl_index;
+    };
+    const camera::Pose* scene = has_scene(g_fg.current_ok, g_fg.current) ? &g_fg.current.base :
+                                has_scene(g_fg.prev_ok, g_fg.prev) ? &g_fg.prev.base : nullptr;
+    if (!scene) return false;
+    View v;
+    camera::turn_between(c.base, *scene, v.yaw, v.pitch);
+    const float turn = std::max(std::fabs(v.yaw), std::fabs(v.pitch));
+    if (!(turn > 1e-5f && turn < 0.4f)) return false;
+    CamParams still = c;
+    still.extra_yaw = 0.0f;
+    build_matrix(out, still, v);
+    return finite_matrix(out);
 }
 
 // The two coverage counts must survive. Only reset the three words used
@@ -4768,7 +5324,8 @@ void match_hud(const Prep& p, Frame& f, DXGI_FORMAT typed) {
 
 // Extract each picture's UI and replace only the covered pixels with the cached scene.
 // (Based on chasmlol's reflex2-framewarp-reshade, MIT.)
-bool record_compose(Prep& p, ID3D12Resource* color_target, ID3D12Resource* ui_target, D3D12_RESOURCE_STATES color_rest) {
+bool record_compose(Prep& p, ID3D12Resource* color_target, ID3D12Resource* ui_target, D3D12_RESOURCE_STATES color_rest,
+                    const CamParams* cam = nullptr) {
     Frame& f = g_frame;
     if (!p.hud_used || !color_target || !ui_target || !p.hudless || !f.last_ui || !f.mask_count) return false;
     if (!(color_target->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
@@ -4825,8 +5382,11 @@ bool record_compose(Prep& p, ID3D12Resource* color_target, ID3D12Resource* ui_ta
     L->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     // The game's own UI alpha marks its UI, however much of the screen that is (a menu opening: it stays in place
     // until the menu check pauses Frame Warp). A difference mask that large compared the wrong pictures.
+    float scene[32];
+    const bool turned = cam && f.layer_valid && scene_matrix(p, *cam, scene);
+    if (turned) store_matrix(p.slot->matrix_ptr + kMatrixBytes / sizeof(float), scene);
     set_blit_params(L, 0, 0, p.w, p.h, p.slot->matrix.Get(), gpu_at(table), !f.native_ui, f.mask_slot, previous,
-                    g_overlay_mode, p.blend_ui, f.layer_paired, f.streamline_alpha, p.generated);
+                    g_overlay_mode, p.blend_ui, f.layer_paired, f.streamline_alpha, p.generated, turned);
     L->DrawInstanced(3, 1, 0, 0);
     {
         D3D12_RESOURCE_BARRIER a[] = {transition(color_target, D3D12_RESOURCE_STATE_RENDER_TARGET, color_rest),
@@ -4960,6 +5520,22 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
         std::snprintf(st.state, sizeof(st.state), "Frame Warp is not available: %s", g_lw.status);
         return;
     }
+    if (g_fg.on) {
+        g_fg_in_game.store(qpc_now(), std::memory_order_release);
+        // The GPU's clock against QPC drifts a little: calibrated again every second.
+        if (!g_dev.ts_cpu || qpc_now() - int64_t(g_dev.ts_cpu) >= qpc_freq()) {
+            uint64_t gpu = 0, cpu = 0;
+            if (!g_dev.ts_freq) native_queue->GetTimestampFrequency(&g_dev.ts_freq);
+            if (g_dev.ts_freq && SUCCEEDED(native_queue->GetClockCalibration(&gpu, &cpu))) {
+                g_dev.ts_gpu = gpu;
+                g_dev.ts_cpu = cpu;
+            }
+        }
+    }
+    const auto stamp = [&](UINT i) {
+        if (g_dev.ts_heap) L->EndQuery(g_dev.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, UINT(p.slot_index) * kStamps + i);
+    };
+    stamp(0);
     Frame& f = g_frame;
     record_common(p, f.ui.Get(), f.mask.Get(), f.depth.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
     CamParams cam = picture_camera(p, st);
@@ -4967,7 +5543,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     const bool timed = game_target(p, cam, target);
     if (!timed) ++g_fg.untimed;
     if (target.grouped) target.earlier = fg_earlier(g_fg.cadence, g_fg.group_timing);
-    const bool composed = g_fg.on && record_compose(p, f.gen.Get(), f.ui.Get(), kNpsr);
+    const bool composed = g_fg.on && record_compose(p, f.gen.Get(), f.ui.Get(), kNpsr, &cam);
     if (g_fg.on && !composed) p.hud_used = cam.blend_ui = false;
     if (g_fg.on && g_settings.hud_enable && !p.hud_used) ++g_fg.bare;
     write_srv(p.base + kBlitSrv + 0, f.out.Get(), kWarpFormat);
@@ -4998,6 +5574,7 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
             return submitted;
         });
     }
+    stamp(1);
     const bool warped = can_warp && evaluate_latewarp(L, in);
     st.movement_warped = warped && target.move;
     const bool clean = warped && in.route == WarpRoute::clean;
@@ -5027,9 +5604,15 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
         barrier(L, f.out.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
     barrier(L, bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+    if (g_fg.on && g_dev.ts_heap && (g_dev.ts_freq || SUCCEEDED(native_queue->GetTimestampFrequency(&g_dev.ts_freq))) && g_dev.ts_freq) {
+        const UINT first = UINT(p.slot_index) * kStamps;
+        stamp(2);
+        L->ResolveQueryData(g_dev.ts_heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, kStamps, g_dev.ts_readback.Get(), first * sizeof(uint64_t));
+        s.timed = true;
+    }
     if (FAILED(L->Close())) {
         g_frame.depth_ok = g_frame.character_ok = false;
-        s.stats_pending = false;
+        s.stats_pending = s.timed = false;
         s.probe_qpc = 0;
         std::snprintf(st.state, sizeof(st.state), "could not close the command list");
         return;
@@ -5038,6 +5621,18 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     // Submit on the present queue, after anything ReShade still has queued. (The blit's edge smear reads the slot's
     // matrix buffer: after a clean pass it holds that pass's view and stays as it is.)
     queue->flush_immediate_command_list();
+    int64_t show_due = 0;
+    if (g_fg.on) {
+        auto& pace = g_fg.pace;
+        if (g_settings.show_evenly) {
+            pace.step(fg_gap(g_fg.cadence, g_fg.group_timing), qpc_freq());
+            if (pace.show > 0) show_due = t0 + pace.show;
+        } else {
+            pace.read = pace.show = 0;
+        }
+        std::lock_guard<std::mutex> lock(s.cam_mutex);
+        s.show.read_due = pace.read > 0 ? t0 + pace.read : 0;
+    }
     bool view_ok = clean;
     if (clean) {
         store_matrix(s.matrix_ptr, g_lw.fixed.matrix);
@@ -5066,6 +5661,8 @@ void warp_in_band(reshade::api::command_queue* queue, ID3D12Resource* bb, uint64
     ID3D12CommandList* lists[] = {s.exec};
     native_queue->ExecuteCommandLists(1, lists);
     if (!signal_present(native_queue, st)) return;
+    if (g_fg.on) time_picture(native_queue, s, p.generated, t0, show_due);
+    if (!warped) g_view_trace.add(cam, {}, qpc_now(), false);
     if (warped) g_lw.routes.submitted(in.route, frame, qpc_now());
     if (warped && cam.direct && g_settings.follow_game_camera) record_game_turn(submitted, cam, h, frame);
     {
@@ -5217,9 +5814,10 @@ void capture_for_presenter(reshade::api::command_queue* queue, ID3D12Resource* b
     record_common(p, W.ui.Get(), W.mask.Get(), W.depth.Get(), D3D12_RESOURCE_STATE_PRESENT);
     record_motion_samples(p, W);
     st.background_motion = W.has_flow;
+    CamParams cam = picture_camera(p, st);
     // (A picture DLSS Frame Generation made: what Latewarp moves and its HUD layer are put together, see record_compose.)
-    if (!(g_fg.on && record_compose(p, W.color.Get(), W.ui.Get(), kNpsr))) {
-        if (g_fg.on) p.hud_used = false;
+    if (!(g_fg.on && record_compose(p, W.color.Get(), W.ui.Get(), kNpsr, &cam))) {
+        if (g_fg.on) p.hud_used = cam.blend_ui = false;
         record_copy(p.L, p.hud_used ? p.hudless : g_frame.bb_copy.Get(), kNpsr, W.color.Get());
     }
     if (FAILED(p.L->Close())) {
@@ -5229,8 +5827,6 @@ void capture_for_presenter(reshade::api::command_queue* queue, ID3D12Resource* b
         std::snprintf(st.state, sizeof(st.state), "could not close the command list");
         return;
     }
-    CamParams cam = picture_camera(p, st);
-
     const bool keep_picture = protect_unmasked_picture(p, cam);
     st.hud_guarded = keep_picture;
     if (keep_picture) {
@@ -6251,6 +6847,11 @@ void log_camera_changes() {
 
 uint64_t Warp::present_count() const { return g_presents.load(std::memory_order_relaxed); }
 
+bool Warp::fg_in_game_frames() const {
+    const int64_t at = g_fg_in_game.load(std::memory_order_acquire);
+    return at && qpc_now() - at < qpc_freq();
+}
+
 WarpStatus Warp::status() const {
     std::lock_guard<std::mutex> lock(g_status_mutex);
     WarpStatus st = g_status;
@@ -6403,12 +7004,13 @@ void Warp::on_sl_tag(const SlTag& t) {
     }
 }
 
-void Warp::on_fg_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* scene, ID3D12Resource* ui, bool alpha_only,
-                     uint32_t index, bool matched, ID3D12Resource* finished) {
+Warp::FgHud Warp::record_fg_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* scene, ID3D12Resource* ui, bool alpha_only,
+                                ID3D12Resource* finished, const FgTurn& camera) {
+    FgHud out;
     if (!list || !scene || !ui || scene == ui || !g_settings.enabled || !g_settings.fg_support ||
-        !g_settings.hud_enable || !g_settings.hud_streamline || t_own_commands) return;
+        !g_settings.hud_enable || !g_settings.hud_streamline || t_own_commands) return out;
     std::shared_lock<std::shared_mutex> device(g_dev_lock, std::try_to_lock);
-    if (!device.owns_lock() || !g_dev.ready.load() || g_dev.removed.load()) return;
+    if (!device.owns_lock() || !g_dev.ready.load() || g_dev.removed.load()) return out;
     ComPtr<ID3D12Device> dev;
     ComPtr<ID3D12GraphicsCommandList2> marker;
     const auto type = list->GetType();
@@ -6417,14 +7019,14 @@ void Warp::on_fg_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* scene, ID3
         FAILED(list->GetDevice(IID_PPV_ARGS(&dev))) || (dev.Get() != g_dev.dev.Get() && dev.Get() != g_dev.native) ||
         FAILED(list->QueryInterface(IID_PPV_ARGS(&marker)))) {
         ++g_fg_hud_rejected;
-        return;
+        return out;
     }
     const auto sd = scene->GetDesc(), ud = ui->GetDesc();
     const auto ui_fmt = ui_view(ud.Format, alpha_only);
     std::unique_lock<std::mutex> lock(g_hud_mutex, std::try_to_lock);
     if (!lock.owns_lock()) {
         ++g_fg_hud_busy;
-        return;
+        return out;
     }
     const auto fmt = typed_format(g_frame.format);
     const auto w = g_frame.w, h = g_frame.h;
@@ -6436,19 +7038,20 @@ void Warp::on_fg_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* scene, ID3
         sd.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
         (fmt != DXGI_FORMAT_R10G10B10A2_UNORM && fmt != DXGI_FORMAT_R8G8B8A8_UNORM && fmt != DXGI_FORMAT_R16G16B16A16_FLOAT)) {
         ++g_fg_hud_rejected;
-        return;
+        return out;
     }
     const uint64_t done = g_dev.fence->GetCompletedValue();
-    if (done == UINT64_MAX) return;
+    if (done == UINT64_MAX) return out;
     int k = -1;
     for (int i = 0; i < kFgHudSlots; ++i) {
         const auto& e = g_fg_hud[i];
+        if (i == kFgHudRing && k >= 0) break;
         if (e.read_until > done || (e.ticket && !copy_written(kDepthEntries + i, e.ticket))) continue;
         if (k < 0 || e.time < g_fg_hud[k].time) k = i;
     }
     if (k < 0) {
         ++g_fg_hud_busy;
-        return;
+        return out;
     }
     auto& e = g_fg_hud[k];
     if (!e.scene || !e.layer || e.scene->GetDesc().Format != fmt || !valid(e.scene->GetDesc())) {
@@ -6456,14 +7059,14 @@ void Warp::on_fg_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* scene, ID3
         if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &caps, sizeof(caps))) ||
             !(caps.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)) {
             ++g_fg_hud_rejected;
-            return;
+            return out;
         }
         e = {};
         e.scene = make_texture(w, h, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kNpsr, L"Reflex2Warp FG input scene");
         e.layer = make_texture(w, h, kFgLayerFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kNpsr, L"Reflex2Warp FG input UI");
         if (!e.scene || !e.layer) {
             ++g_fg_hud_rejected;
-            return;
+            return out;
         }
     }
     // The colour reference is optional. Keep only inputs in the same
@@ -6473,36 +7076,150 @@ void Warp::on_fg_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* scene, ID3
         const auto fd = finished->GetDesc();
         paired = valid(fd) && typed_format(fd.Format) == fmt && fd.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     }
-    // NGX inputs are shader-readable here. Only bind them on this list,
-    // after evaluation and before the caller restores its descriptor heaps.
+    // The opacity that the tag leaves out is recovered in SDR only. The warp in HDR holds all of its UI as solid.
+    const bool sdr = g_capture.sdr;
+    // The tag's own format, except for one that has only two bits of alpha itself.
+    const auto better = ui_fmt == DXGI_FORMAT_R10G10B10A2_UNORM ? DXGI_FORMAT_R8G8B8A8_UNORM : ui_fmt;
+    if (paired && sdr && (!e.repaired || e.repaired->GetDesc().Format != better)) {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT caps{better};
+        e.repaired = SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &caps, sizeof(caps))) &&
+                     (caps.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE)
+            ? make_texture(w, h, better, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kNpsr, L"Reflex2Warp repaired FG UI") : nullptr;
+    }
+    auto& fix = g_fg_repair;
+    const UINT step_bytes = (w + 31) / 32 * ((h + 31) / 32) * 32 + 16;  // (then the count of untagged UI)
+    if (paired && (!fix.steps || fix.steps->GetDesc().Width != step_bytes)) {
+        bury(std::move(fix.steps));
+        bury(std::move(fix.zero));
+        fix.steps = make_buffer(step_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_COMMON, L"Reflex2Warp HUD outline steps");
+        fix.zero = make_buffer(step_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON,
+                               L"Reflex2Warp zeroed steps");  // (a new committed resource is zeroed)
+    }
+    const bool measure = paired && fix.steps && fix.zero;
+    const bool recover = measure && sdr;  // (the count is in `steps`)
+    bool track = camera.to_prior != nullptr;
+    const UINT small_w = (w + 15) / 16 * 4, small_h = (h + 15) / 16 * 4;
+    const UINT thing_bytes = 28 * (small_w / 2) * (small_h / 2);
+    if (track && (!fix.evidence || fix.hud[0]->GetDesc().Width != small_w || fix.hud[0]->GetDesc().Height != small_h)) {
+        const auto own = [&](ComPtr<ID3D12Resource>& r, UINT width, UINT height, DXGI_FORMAT format, const wchar_t* name) {
+            bury(std::move(r));  // (a new committed resource is zeroed)
+            r = make_texture(width, height, format, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, name);
+            track = track && r;
+        };
+        for (auto& r : fix.hud) own(r, small_w, small_h, DXGI_FORMAT_R32_UINT, L"Reflex2Warp small HUD");
+        for (auto& r : fix.world) own(r, small_w / 2, small_h / 2, DXGI_FORMAT_R32_FLOAT, L"Reflex2Warp signs in the world");
+        own(fix.evidence, small_w / 2, small_h / 2, DXGI_FORMAT_R32_UINT, L"Reflex2Warp HUD evidence");
+        bury(std::move(fix.things));
+        fix.things = make_buffer(thing_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                 D3D12_RESOURCE_STATE_COMMON, L"Reflex2Warp things in the HUD");
+        track = track && fix.things;
+        if (!track) fix.evidence.Reset();
+        fix.tracked = 0;
+    }
+    const bool known = track && !camera.reset && fix.tracked && ms_since(fix.tracked) < 250.0;
+    auto* repaired = recover ? e.repaired.Get() : nullptr;
+    // NGX inputs are shader-readable here. Only bind them on this list, before
+    // an evaluation: the caller restores its descriptor heaps after one anyway.
     OwnCommands own;
-    const UINT set = kFgHudBase + k * kDepthSetSize;
+    const UINT set = kFgHudBase + k * kFgSetSize;
     write_srv(set, scene, fmt);
     write_srv(set + 1, ui, ui_fmt);
     write_srv(set + 2, paired ? finished : nullptr, fmt);
     write_uav(set + 4, e.scene.Get(), fmt);
     write_uav(set + 5, e.layer.Get(), kFgLayerFormat);
+    write_uav(set + 6, repaired, repaired ? better : kFgLayerFormat);  // (an sRGB tag gets no UAV)
+    write_uav_raw(set + 7, measure ? fix.steps.Get() : nullptr, step_bytes);
+    if (track) fix.newest ^= 1;
+    for (int i = 0; i < 2; ++i) {
+        write_uav(set + 8 + i, track ? fix.hud[fix.newest ^ i].Get() : nullptr, DXGI_FORMAT_R32_UINT);
+        write_uav(set + 10 + i, track ? fix.world[i].Get() : nullptr, DXGI_FORMAT_R32_FLOAT);
+    }
+    write_uav(set + 12, track ? fix.evidence.Get() : nullptr, DXGI_FORMAT_R32_UINT);
+    write_uav_raw(set + 13, track ? fix.things.Get() : nullptr, thing_bytes);
     ID3D12DescriptorHeap* heaps[] = {g_dev.heap.Get()};
     list->SetDescriptorHeaps(1, heaps);
-    list->SetComputeRootSignature(g_dev.cs_rs.Get());
+    list->SetComputeRootSignature(g_dev.fg_rs.Get());
     list->SetPipelineState(g_dev.pso_fg_hud.Get());
-    const UINT constants[] = {w, h, UINT(alpha_only), UINT(paired)};
-    list->SetComputeRoot32BitConstants(0, 4, constants, 0);
+    struct {
+        UINT w, h, alpha_only, paired, track, known;
+        float distant;
+        UINT turn;
+        float to_prior[16];
+        UINT recover;
+    } constants{w, h, UINT(alpha_only), UINT(paired), UINT(track), UINT(known), camera.inverted ? 0.0f : 1.0f, 0, {}, UINT(recover)};
+    if (track) std::memcpy(constants.to_prior, camera.to_prior, sizeof(constants.to_prior));
+    list->SetComputeRoot32BitConstants(0, sizeof(constants) / 4, &constants, 0);
     list->SetComputeRootDescriptorTable(1, gpu_at(set));
     list->SetComputeRootDescriptorTable(2, gpu_at(set + 4));
-    D3D12_RESOURCE_BARRIER b[] = {transition(e.scene.Get(), kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                                  transition(e.layer.Get(), kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-    list->ResourceBarrier(2, b);
+    constexpr auto ua = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    if (measure) {  // (a buffer starts every submission in the common state and takes its first use's)
+        list->CopyResource(fix.steps.Get(), fix.zero.Get());
+        barrier(list, fix.steps.Get(), D3D12_RESOURCE_STATE_COPY_DEST, ua);
+    }
+    D3D12_RESOURCE_BARRIER b[3] = {transition(e.scene.Get(), kNpsr, ua), transition(e.layer.Get(), kNpsr, ua)};
+    const UINT barriers = repaired ? 3 : 2;
+    if (repaired) b[2] = transition(repaired, kNpsr, ua);
+    list->ResourceBarrier(barriers, b);
+    D3D12_RESOURCE_BARRIER order{};
+    order.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;  // each pass reads what the one before wrote
+    if (track) list->ResourceBarrier(1, &order);
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
+    if (track) {
+        const UINT gx = (small_w / 2 + 7) / 8, gy = (small_h / 2 + 7) / 8;
+        list->ResourceBarrier(1, &order);
+        list->SetPipelineState(g_dev.pso_fg_field.Get());
+        list->Dispatch(gx, gy, 1);
+        for (UINT i = 0; i < 6; ++i) {  // three rounds of both
+            list->ResourceBarrier(1, &order);
+            list->SetPipelineState(i % 2 ? g_dev.pso_fg_settle.Get() : g_dev.pso_fg_gather.Get());
+            list->SetComputeRoot32BitConstant(0, i / 2, 7);
+            list->Dispatch(gx, gy, 1);
+        }
+        list->SetPipelineState(g_dev.pso_fg_spread.Get());
+        static_assert(kFgSpread % 2 == 1);  // the last one writes what stays
+        for (UINT i = 0; i < kFgSpread; ++i) {
+            list->ResourceBarrier(1, &order);
+            list->SetComputeRoot32BitConstant(0, i % 2, 7);
+            list->Dispatch(gx, gy, 1);
+        }
+        fix.tracked = qpc_now();
+        ++g_fg_hud_tracked;
+    }
+    if (measure || track) {
+        list->ResourceBarrier(1, &order);
+        list->SetPipelineState(g_dev.pso_fg_mend.Get());
+        list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
+    }
+    if (measure) barrier(list, fix.steps.Get(), ua, D3D12_RESOURCE_STATE_COPY_DEST);
     for (auto& barrier : b) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    list->ResourceBarrier(2, b);
+    list->ResourceBarrier(barriers, b);
     e.ticket = mark_copy(marker.Get(), kDepthEntries + k);
     e.paired = paired;
     e.read_until = 0;
+    e.time = 0;  // until it is published
+    ++g_fg_hud_copies;
+    fix.tag = ui;
+    fix.ui = g_settings.hud_repair ? repaired : nullptr;
+    fix.time = qpc_now();
+    out.slot = k;
+    out.ui = fix.ui.Get();
+    return out;
+}
+
+void Warp::publish_fg_hud(int slot, uint32_t index, bool matched) {
+    if (slot < 0) return;
+    std::lock_guard<std::mutex> lock(g_hud_mutex);
+    auto& e = g_fg_hud[slot];
+    if (!e.scene) return;  // released meanwhile
     e.index = index;
     e.matched = matched;
     e.time = qpc_now();
-    ++g_fg_hud_copies;
+}
+
+ID3D12Resource* Warp::repaired_ui(ID3D12Resource* tag) {
+    std::lock_guard<std::mutex> lock(g_hud_mutex);
+    return tag == g_fg_repair.tag && ms_since(g_fg_repair.time) < 100.0 ? g_fg_repair.ui.Get() : nullptr;
 }
 
 void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t bx, uint32_t by, uint32_t w, uint32_t h,
@@ -6546,6 +7263,7 @@ void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth,
     if (!e.tex || e.tex_w < w || e.tex_h < h) {
         bury(std::move(e.tex));
         bury(std::move(e.flow));
+        bury(std::move(e.vectors));
         e = DepthEntry{};
         e.tex = make_texture(uint32_t(dd.Width), dd.Height, kDepthCopyFormat, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, kNpsr,
                              L"Reflex2Warp depth copy");
@@ -6563,9 +7281,10 @@ void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth,
     struct {
         uint32_t w, h, bx, by, mw, mh, mx, my;
         float sx, sy;
+        uint32_t grid, every;
     } c{w, h, bx, by};
-    static_assert(sizeof(c) == 10 * sizeof(uint32_t));
-    e.has_flow = false;
+    static_assert(sizeof(c) == 12 * sizeof(uint32_t));
+    e.has_flow = e.has_vectors = false;
     e.reset = motion.reset;
     e.eval_qpc = qpc_now();
     DXGI_FORMAT mv_format = DXGI_FORMAT_R16G16_FLOAT;
@@ -6586,11 +7305,17 @@ void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth,
             mw >= kFlowCols && mh >= kFlowRows && uint64_t(motion.x) + mw <= md.Width && uint64_t(motion.y) + mh <= md.Height &&
             std::fabs((double(mw) * h) / (double(mh) * w) - 1.0) < 0.05 &&
             scale_ok(motion.scale_x, mw) && scale_ok(motion.scale_y, mh)) {
-            if (!e.flow) e.flow = make_buffer(kFlowBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                                              D3D12_RESOURCE_STATE_COMMON, L"Reflex2Warp DLSS motion samples");
-            if (e.flow) {
+            if (motion.grid && !e.flow) e.flow = make_buffer(kFlowBytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                                             D3D12_RESOURCE_STATE_COMMON, L"Reflex2Warp DLSS motion samples");
+            e.has_flow = motion.grid && e.flow;
+            const bool every = motion.every && first_person();
+            if (every && !e.vectors) e.vectors = make_texture(e.tex_w, e.tex_h, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                                              kNpsr, L"Reflex2Warp DLSS motion vectors");
+            e.has_vectors = every && e.vectors;
+            if (e.has_flow || e.has_vectors) {
                 mv_format = view_format;
-                e.has_flow = true;
+                c.grid = e.has_flow;
+                c.every = e.has_vectors;
                 c.mw = mw;
                 c.mh = mh;
                 c.mx = motion.x;
@@ -6600,21 +7325,24 @@ void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth,
             }
         }
     }
-    write_srv(set + 1, e.has_flow ? motion.texture : nullptr, mv_format);
+    write_srv(set + 1, e.has_flow || e.has_vectors ? motion.texture : nullptr, mv_format);
     write_uav_raw(set + 5, e.has_flow ? e.flow.Get() : nullptr, kFlowBytes);
+    write_uav(set + 6, e.has_vectors ? e.vectors.Get() : nullptr, DXGI_FORMAT_R16G16_FLOAT);
 
     t_own_commands = true;
     ID3D12DescriptorHeap* heaps[] = {g_dev.heap.Get()};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(g_dev.cs_rs.Get());
     list->SetPipelineState(g_dev.pso_depth_copy.Get());
-    list->SetComputeRoot32BitConstants(0, 10, &c, 0);
+    list->SetComputeRoot32BitConstants(0, 12, &c, 0);
     list->SetComputeRootDescriptorTable(1, gpu_at(set + 0));
     list->SetComputeRootDescriptorTable(2, gpu_at(set + 4));
     if (e.has_flow) barrier(list, e.flow.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     barrier(list, e.tex.Get(), kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (e.has_vectors) barrier(list, e.vectors.Get(), kNpsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     list->Dispatch((w + 15) / 16, (h + 15) / 16, 1);
     barrier(list, e.tex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNpsr);
+    if (e.has_vectors) barrier(list, e.vectors.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kNpsr);
     if (e.has_flow) barrier(list, e.flow.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
     e.ticket = marker_list ? mark_copy(marker_list.Get(), k) : 0;
     e.read_until = 0;
@@ -6632,13 +7360,13 @@ void Warp::on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth,
     static int64_t last_inputs = 0;  // under g_depth_mutex
     static bool logged_grid = false;
     if (!camera_qpc && !tagged && g_settings.use_depth &&
-        (!last_inputs || (e.has_flow && !logged_grid) || ms_since(last_inputs) >= 15000.0)) {
+        (!last_inputs || ((e.has_flow || e.has_vectors) && !logged_grid) || ms_since(last_inputs) >= 15000.0)) {
         last_inputs = e.eval_qpc;
-        logged_grid = e.has_flow;
+        logged_grid = e.has_flow || e.has_vectors;
         logf(Log::info, "DLSS depth %ux%u format %d, reversed %d, motion texture %ux%u format %d, region %ux%u, "
-             "scale %.4f/%.4f, motion grid %d, reset %d",
+             "scale %.4f/%.4f, motion grid %d, every vector %d, reset %d",
              w, h, int(dd.Format), int(inverted), UINT(md.Width), md.Height, int(md.Format), c.mw, c.mh,
-             motion.scale_x, motion.scale_y, int(e.has_flow), int(motion.reset));
+             motion.scale_x, motion.scale_y, int(e.has_flow), int(e.has_vectors), int(motion.reset));
     }
 }
 
@@ -6651,6 +7379,7 @@ void Warp::on_present(reshade::api::command_queue* queue, reshade::api::swapchai
     if (!rdev || !queue || rdev->get_api() != reshade::api::device_api::d3d12) return;
 
     hooks::poll();
+    camera::poll_controllers();
     track_fg();
     dig(frame);
     if (frame % 120 == 0) g_latewarp_dll = GetModuleHandleW(L"nvngx_latewarp.dll") != nullptr;

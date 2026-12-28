@@ -2,6 +2,7 @@
 // Single-player games only: the add-on hooks the game's NVIDIA libraries.
 #include "rs.h"
 #include "camera.h"
+#include "frame_multiplier.h"
 #include "hooks.h"
 #include "hud_capture.h"
 #include "input_client.h"
@@ -180,6 +181,34 @@ void draw_third_person_settings(Settings& s) {
         ImGui::TextWrapped("Warp for movement is off in Advanced > Camera.");
 }
 
+// The multiplier, for games whose menu only switches Frame Generation on and off.
+void draw_frame_generation_settings(Settings& s) {
+    using multiplier::File;
+    const multiplier::State fg = multiplier::state();
+    if (!fg.found) return;
+    ImGui::SeparatorText("Frame Generation");
+    // A newer file may take the card further than the loaded one.
+    const bool open = !fg.most || fg.file == File::newer || fg.file == File::placed;
+    const int top = open ? multiplier::kMost : std::min(fg.most, multiplier::kMost);
+    char game[32] = "Game's setting";
+    if (fg.asked) std::snprintf(game, sizeof(game), "Game's setting (%dx)", fg.asked);
+    const char* names[multiplier::kMost] = {game, "2x", "3x", "4x", "5x", "6x"};
+    int choice = s.fg_multiplier < 2 ? 0 : std::min(s.fg_multiplier, top) - 1;
+    if (ImGui::Combo("Multiplier", &choice, names, top, -1)) {
+        s.fg_multiplier = choice ? choice + 1 : 0;
+        changed(true);
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip))
+        ImGui::SetTooltip("How many pictures you see for each one the game draws. More look smoother, but every extra one takes\n"
+                          "graphics card time, so the game itself runs slower. Pick the lowest that fills your screen's refresh rate.");
+    if (!fg.asked) ImGui::TextDisabled("Turn Frame Generation on in the game's settings first.");
+    else if (fg.most && s.fg_multiplier > fg.most && fg.file == File::placed)
+        ImGui::TextColored(kWarn, "Restart the game to get more than %dx (more than 2x needs an RTX 50 card).", fg.most);
+    else if (fg.most && s.fg_multiplier > fg.most && fg.file == File::failed)
+        ImGui::TextWrapped("More than %dx needs a newer NVIDIA file in the game's folder. It could not be put there (see ReShade.log).", fg.most);
+    else if (top < multiplier::kMost) ImGui::TextDisabled("This game and card go up to %dx.", top);
+}
+
 void draw_clean_warp(Settings& s) {
     const char* modes[] = {"Off", "Auto (default)", "Prefer for small turns"};
     int mode = std::clamp(s.clean_warp, 0, 2);
@@ -286,7 +315,16 @@ void draw_overlay(reshade::api::effect_runtime*) {
             changed(true);
         }
         changed(ImGui::Checkbox("Draw ahead vertically too", &s.draw_vertical));
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game may discard motion at vertical limits. Returning it can bounce the view back.");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Without it the warp alone follows you up and down, so moving the mouse in a circle shows more artefacts.\n"
+                              "Where the game stops looking further up or down, the view can bounce once. After that the limit is known.\n"
+                              "The vertical limit is learnt only with the Streamline camera.");
+        if (st.fg_on && !own) {
+            changed(ImGui::Checkbox("Show pictures evenly", &s.show_evenly));
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Generated pictures take the GPU longer than the game's own, so they reach the screen unevenly.\n"
+                                  "This shows every picture the same time after the game hands it over, about 1 ms later on average.");
+        }
         if (const int paused = g_ahead.pause(qpc_now()))
             ImGui::TextWrapped("Draw ahead: paused (%s)", DrawAhead::reason(paused));
         else
@@ -296,6 +334,7 @@ void draw_overlay(reshade::api::effect_runtime*) {
     }
 
     draw_third_person_settings(s);
+    draw_frame_generation_settings(s);
 
     if (ImGui::CollapsingHeader("Status", ImGuiTreeNodeFlags_DefaultOpen)) {
         if (st.overlay_mode) {
@@ -422,8 +461,10 @@ void draw_overlay(reshade::api::effect_runtime*) {
             if (st.character_mask)
                 ImGui::Text("Last character mask  %s", st.character_motion ? "depth + motion vectors" : "depth only");
             else if (st.relative_depth)
-                ImGui::TextWrapped(s.pivot_mode == 1 ? "Character mask off. The pivot is set to first person."
+                ImGui::TextWrapped(pivot_mode(s) == 1 ? "Character mask off. The pivot is set to first person."
                                                      : "No character mask yet. Waiting for a stable foreground in DLSS depth.");
+            else if (pivot_mode(s) == 1 && s.near_exclude > 0.0f && !s.weapon_mask)
+                ImGui::TextWrapped("First-person camera: hands and weapon are held by the near exclusion (Advanced > Frame generation and artefacts).");
             else
                 ImGui::TextWrapped("Character ghosting reduction is waiting for a third-person camera and depth data.");
         }
@@ -538,7 +579,8 @@ void draw_overlay(reshade::api::effect_runtime*) {
         changed(ImGui::SliderFloat("Edge blur", &s.edge_blur, 0.0f, 2.0f, s.edge_blur <= 0.0f ? "off" : "%.2f", 0));
         ImGui::TextDisabled("Off by default (0). Higher values soften exposed edges along the direction of the turn.");
         changed(ImGui::SliderFloat("First-person near exclusion", &s.near_exclude, 0.0f, 2.0f, s.near_exclude < 0.01f ? "off" : "%.2f units", 0));
-        ImGui::TextDisabled("First-person cameras only: what is nearer (hands, weapon) is not warped. Game units, usually metres.");
+        ImGui::TextDisabled("First-person cameras only: what is nearer (hands, weapon) is not warped. Metres in Unreal Engine games, "
+                            "elsewhere game units (usually metres).");
     }
 
     if (ImGui::CollapsingHeader("Presentation", 0)) {
@@ -604,8 +646,10 @@ void draw_overlay(reshade::api::effect_runtime*) {
             const char* pivots[] = {"Auto (camera or scene depth)", "Off: turn around the camera (first person)", "Manual distance"};
             changed(ImGui::Combo("Third-person pivot", &s.pivot_mode, pivots, 3, -1));
             if (s.pivot_mode == 2)
-                changed(ImGui::DragFloat(st.relative_depth ? "Pivot distance (relative)" : "Pivot distance (game units)",
+                changed(ImGui::DragFloat(st.relative_depth ? "Pivot distance (relative)"
+                                         : ue4::available() ? "Pivot distance (metres)" : "Pivot distance (game units)",
                                          &s.pivot_distance, 0.01f, 0.0f, 1000.0f, "%.2f", 0));
+            if (s.pivot_mode == 0 && g_first_person_game) ImGui::TextDisabled("This game is first person: Auto turns around the camera.");
             if (st.relative_depth) {
                 if (st.depth_pivot) ImGui::TextDisabled("Estimated from scene depth: %.2f (relative)", st.pivot);
             } else {
@@ -624,6 +668,8 @@ void draw_overlay(reshade::api::effect_runtime*) {
         changed(ImGui::Checkbox("Keep the HUD in place", &s.hud_enable));
         ImGui::BeginDisabled(!s.hud_enable);
         changed(ImGui::Checkbox("HUD-less picture from Streamline or DLSS-G", &s.hud_streamline));
+        changed(ImGui::Checkbox("Give Frame Generation a finer HUD mask", &s.hud_repair));
+        ImGui::SetItemTooltip("Removes dotted doubles of faint HUD. Turn it off if the HUD flickers or breaks up with Frame Generation on.");
         changed(ImGui::Checkbox("Copy the picture before the HUD is drawn", &s.hud_patterns));
         ImGui::SetItemTooltip("With Frame Generation, leave both HUD sources on to detect UI draws before interpolation.");
         changed(ImGui::SliderFloat("HUD colour difference", &s.hud_threshold, 0.005f, 0.2f, "%.3f", 0));
