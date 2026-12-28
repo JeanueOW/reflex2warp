@@ -1,4 +1,5 @@
 #include "input_client.h"
+#include "camera.h"
 #include "draw_ahead.h"
 #include "hooks.h"
 #include <mutex>
@@ -22,7 +23,7 @@ int DrawAhead::pause(int64_t now) const {
     if (calibrating) return 3;
     if (!able || now - able > qpc_freq() / 4) return 4;
     if (!follows) return 5;
-    if (!trust_x && !(vertical && trust_y && std::isfinite(angle.load()))) return 6;
+    if (!trust_x && !(vertical && trust_y && std::isfinite(looks_at(0)))) return 6;
     // The original caps reach at 100 ms. At 26-46 fps input to warp can take 65-110 ms.
     if (reach < qpc_freq() / 1000 || reach > qpc_freq() / 5) return 7;
     return ahead() > 0 ? 0 : 8;
@@ -231,26 +232,31 @@ decltype(&GetRawInputBuffer) get_buffer = nullptr;
 // Leading the game's read after chasmlol/reflex2-framewarp-reshade (MIT), framewarp.cpp:2277-2339.
 // At the game's read the pump already has the queued reports. Predict only beyond them.
 struct Lead { int64_t x = 0, y = 0; };
-Lead lead_target(int64_t now) {
+// `hand_y`: the vertical counts up to and including the report the game reads now.
+Lead lead_target(int64_t now, int64_t hand_y) {
     auto& a = g_ahead;
     const auto& hand = mouse.hand;
     const double second = double(qpc_freq());
     const double since = std::max(0.0, double(now - hand.t) / second), horizon = a.ahead() / second;
     if (a.pause(now) || ahead::rests(hand, since)) return {};
-    auto predict = [&](const ahead::Axis& axis, double scale, double undo, double angle) -> int64_t {
-        if (!std::isfinite(scale) || std::abs(scale) < 1e-9) return 0;
+    const auto predict = [&](const ahead::Axis& axis, double scale, double undo) {
         const double unit = std::abs(scale);
-        double turn = ahead::lead(axis, since, horizon, undo / unit, 0.35 / unit) * scale;
-        turn = std::clamp(angle + turn, -1.4, 1.4) - angle;
-        return std::abs(turn) < 1e-6 ? 0 : std::llround(turn / scale);
+        return std::isfinite(scale) && unit > 1e-9 ? ahead::lead(axis, since, horizon, undo / unit, 0.35 / unit) * scale : 0.0;
     };
+    const auto counts = [](double turn, double scale) { return std::abs(turn) < 1e-6 ? int64_t(0) : int64_t(std::llround(turn / scale)); };
     Lead result;
-    if (a.trust_x) result.x = predict(hand.x, a.yaw, a.undo_yaw, 0);
-    // Most turning is horizontal. A game can discard excess pitch at an unknown
-    // limit, so returning it would bounce away from the limit. Vertical is opt-in.
-    const double angle = a.angle;
-    if (a.vertical && a.trust_y && std::abs(angle) <= 1.4)
-        result.y = predict(hand.y, a.pitch, a.undo_pitch, angle);
+    if (a.trust_x) result.x = counts(predict(hand.x, a.yaw, a.undo_yaw), a.yaw);
+    const double angle = a.looks_at(hand_y);
+    if (a.vertical && a.trust_y && std::isfinite(angle)) {
+        // A game throws away motion past its limit, so returning a lead that went there would bounce the view off it.
+        // Until the limit is known, stay away from straight up and down.
+        float low, high;
+        camera::look_limits(low, high);
+        const double room = 0.0035;  // 0.2 degrees, for the error of the angle
+        const double down = std::max(double(low) + room, -1.4), up = std::min(double(high) - room, 1.4);
+        const double turn = predict(hand.y, a.pitch, a.undo_pitch);
+        result.y = counts(turn > 0 ? std::clamp(up - angle, 0.0, turn) : -std::clamp(angle - down, 0.0, -turn), a.pitch);
+    }
     return result;
 }
 
@@ -298,7 +304,7 @@ UINT WINAPI on_get_raw_input_data(HRAWINPUT handle, UINT command, LPVOID data, P
         if (mouse.pending == token) mouse.pending = 0;
         auto& m = packet.raw.data.mouse;
         if (!(m.usFlags & MOUSE_MOVE_ABSOLUTE)) {
-            const Lead target = lead_target(qpc_now());
+            const Lead target = lead_target(qpc_now(), packet.sum_y);
             m.lLastX += LONG(target.x - g_ahead.x.exchange(target.x));
             m.lLastY += LONG(target.y - g_ahead.y.exchange(target.y));
         }
@@ -406,7 +412,7 @@ void forward_mouse(UINT msg, WPARAM wp, LPARAM lp, bool settle = false) {
     if (settle) {
         if (!mouse.newest || now - mouse.last_qpc < qpc_freq() / 1000 ||
             (mouse.pending && now - mouse.posted < qpc_freq() / 10)) return;
-        const auto goal = lead_target(now);
+        const auto goal = lead_target(now, mouse.acc_y.load());
         if (goal.x == g_ahead.x && goal.y == g_ahead.y) return;
     }
     HWND target = mouse.game.hwndTarget;

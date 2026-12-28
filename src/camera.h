@@ -35,8 +35,10 @@ struct FrameCam {
     float pitch = 0.0f;                // radians above the world's horizontal plane
     int up_axis = 1;                   // the world's up axis (1: y, 2: z)
     int64_t input_qpc = 0;             // when the frame read its input (its Reflex marker), else when its constants arrived
-    int64_t input_lead_x = 0, input_lead_y = 0;
-    int64_t input_x = 0, input_y = 0;  // same snapshot as input_qpc, never from a later repeat of the marker
+    int64_t input_lead_x = 0, input_lead_y = 0;  // Draw Ahead's part of input_x and input_y
+    // The counts the camera turned by: those read at input_qpc (never from a later repeat of the marker), less what a
+    // game that eases its camera leaves for later frames.
+    int64_t input_x = 0, input_y = 0;
     bool input_marker = false;
     Pivot pivot;  // captured with this picture, including repeats of its frame token
     // View distance of a depth buffer value d: w = |lin_b / (d - lin_a)|.
@@ -50,6 +52,14 @@ struct FrameCam {
     uint32_t batch_size = 0;  // generated pictures plus the original, if this camera was uniquely matched
 };
 
+// Unreal hands over positions and depth in centimetres. The add-on's distances (the near exclusion, the third-person
+// limit, how far a step may be) are metres. Scales the projection's distances too, so depth and movement keep agreeing.
+inline void centimetres_to_metres(FrameCam& c) {
+    for (float& x : c.pos) x *= 0.01f;
+    c.lin_b *= 0.01f;
+    c.near_dist *= 0.01f;
+}
+
 // Hook side (a game thread).
 void on_constants(const FrameCam& c);
 // Discard a retired view source without disturbing a native camera that
@@ -59,6 +69,8 @@ void release_ue4();
 // Use a frame-generation evaluation only when its transform identifies one
 // recent Streamline camera. The present marker must still name that camera.
 bool note_batch(const float clip_to_prev[16], uint32_t picture, uint32_t generated, int64_t now, uint32_t* index = nullptr);
+// DLSS-G's transform for row vectors, as Streamline has it (reports can be transposed).
+void prior_clip(const float report[16], float out[16]);
 uint32_t batch_size(uint32_t index, int64_t now);
 void clear_batches();
 
@@ -76,6 +88,13 @@ int follows_mouse();
 const char* follow_reason();
 // Marks player input (used by tests; the add-on polls the mouse, XInput and movement keys itself).
 void note_input_activity();
+// A stick moved within the last 0.3 s.
+bool stick_in_use();
+// A HID controller (joystick, gamepad or multi-axis stick) that is not XInput: the add-on reads XInput pads itself
+// and cannot see this one's stick.
+bool unseen_controller();
+// Refresh unseen_controller() from the Raw Input device list (at most every 2 s; the present path calls it).
+void poll_controllers();
 
 // How far the game's camera turns per raw mouse count, measured from its orientation in consecutive frames
 // against the mouse position each frame read (Reflex markers): the median of recent short stretches of
@@ -94,6 +113,9 @@ void sensitivity(float& yaw, float& pitch, const char** source = nullptr);
 
 // The measured sensitivity changed enough to be saved (cleared by the call).
 bool take_sensitivity_update();
+
+// How far down and up the game lets the player look, in radians above the horizon (a quarter turn while not known).
+void look_limits(float& low, float& high);
 
 // A frame's camera, to warp its picture to where the game's camera was at another moment.
 struct Pose {

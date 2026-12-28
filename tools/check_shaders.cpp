@@ -24,9 +24,12 @@ static bool compile(const char* src, const char* name, const char* entry, const 
 
 int main() {
     using namespace r2w::shaders;
-    ComPtr<ID3DBlob> depth_copy, depth_convert, fg_hud, fill, coverage, mask, near_mask, character_mask, character_phase, match_hud, vs, ps, compose;
+    ComPtr<ID3DBlob> depth_copy, depth_convert, fg_hud, fg_field, fg_spread, fg_mend, fill, coverage, mask, near_mask, near_split, character_mask, character_phase, match_hud, vs, ps, compose;
     bool ok = compile(kDepthCopy, "depth_copy", "main", "cs_5_1", depth_copy);
     ok &= compile(kFgHud, "fg_hud", "main", "cs_5_1", fg_hud);
+    ok &= compile(kFgHud, "fg_mend", "mend", "cs_5_1", fg_mend);
+    ok &= compile(kFgHud, "fg_field", "field", "cs_5_1", fg_field);
+    ok &= compile(kFgHud, "fg_spread", "spread", "cs_5_1", fg_spread);
     ok &= compile(kDepthConvert, "depth_conv", "main", "cs_5_1", depth_convert);
     ok &= compile(kFill, "fill", "main", "cs_5_1", fill);
     ok &= compile(kCoverage, "coverage", "main", "cs_5_1", coverage);
@@ -34,6 +37,7 @@ int main() {
     ok &= compile(kBlit, "blit_vs", "vs_main", "vs_5_1", vs);
     ok &= compile(kBlit, "blit_ps", "ps_main", "ps_5_1", ps);
     ok &= compile(kNearMask, "near_mask", "main", "cs_5_1", near_mask);
+    ok &= compile(kNearSplit, "near_split", "main", "cs_5_1", near_split);
     ok &= compile(kCharacterMask, "character_mask", "main", "cs_5_1", character_mask);
     ok &= compile(kCharacterMask, "character_phase", "phase", "cs_5_1", character_phase);
     ok &= compile(kMatchHud, "match_hud", "main", "cs_5_1", match_hud);
@@ -44,20 +48,24 @@ int main() {
     HRESULT hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
     std::printf("device       0x%08X\n", unsigned(hr));
     if (FAILED(hr)) return 1;
-    ComPtr<ID3D12RootSignature> cs_rs, gfx_rs;
+    ComPtr<ID3D12RootSignature> cs_rs, fg_rs, gfx_rs;
     hr = dev->CreateRootSignature(0, coverage->GetBufferPointer(), coverage->GetBufferSize(), IID_PPV_ARGS(&cs_rs));
     std::printf("compute RS   0x%08X\n", unsigned(hr));
+    ok &= SUCCEEDED(hr);
+    hr = dev->CreateRootSignature(0, fg_hud->GetBufferPointer(), fg_hud->GetBufferSize(), IID_PPV_ARGS(&fg_rs));
+    std::printf("FG HUD RS    0x%08X\n", unsigned(hr));
     ok &= SUCCEEDED(hr);
     hr = dev->CreateRootSignature(0, vs->GetBufferPointer(), vs->GetBufferSize(), IID_PPV_ARGS(&gfx_rs));
     std::printf("graphics RS  0x%08X\n", unsigned(hr));
     ok &= SUCCEEDED(hr);
     if (!ok) return 1;
 
-    ID3DBlob* cs[] = {depth_copy.Get(), depth_convert.Get(), fg_hud.Get(), fill.Get(), coverage.Get(), mask.Get(), near_mask.Get(),
+    ID3DBlob* cs[] = {fg_hud.Get(), fg_field.Get(), fg_spread.Get(), fg_mend.Get(), depth_copy.Get(), depth_convert.Get(), fill.Get(), coverage.Get(), mask.Get(), near_mask.Get(), near_split.Get(),
                       character_mask.Get(), character_phase.Get(), match_hud.Get()};
-    for (ID3DBlob* b : cs) {
+    for (UINT i = 0; i < sizeof(cs) / sizeof(*cs); ++i) {
+        ID3DBlob* b = cs[i];
         D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-        d.pRootSignature = cs_rs.Get();
+        d.pRootSignature = i < 4 ? fg_rs.Get() : cs_rs.Get();
         d.CS = {b->GetBufferPointer(), b->GetBufferSize()};
         ComPtr<ID3D12PipelineState> pso;
         hr = dev->CreateComputePipelineState(&d, IID_PPV_ARGS(&pso));

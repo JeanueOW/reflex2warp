@@ -43,6 +43,7 @@ struct DlssMotion {
     uint32_t x = 0, y = 0, width = 0, height = 0;
     float scale_x = 1.0f, scale_y = 1.0f; // raw vectors to pixels
     bool reset = false;
+    bool grid = false, every = false;  // what they are for: a few samples, or each pixel's
 };
 
 // A resource the game tagged for Streamline (slSetTag / slSetTagForFrame).
@@ -183,10 +184,22 @@ public:
     // From the NGX hook, right after a successful DLSS evaluation on a game render thread.
     void on_dlss_depth(ID3D12GraphicsCommandList* list, ID3D12Resource* depth, uint32_t bx, uint32_t by, uint32_t w, uint32_t h,
                        bool inverted, int64_t camera_qpc = 0, const DlssMotion& motion = {});
-    // Borrowed inputs, valid only on the evaluating list. The index is the
-    // matched camera token or, for ambiguous views, the last present marker.
-    void on_fg_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* scene, ID3D12Resource* ui, bool alpha_only,
-                   uint32_t index, bool matched, ID3D12Resource* finished);
+    // Borrowed inputs, valid only on the evaluating list, right before DLSS-G reads them.
+    struct FgHud {
+        int slot = -1;                 // publish_fg_hud takes it after a successful evaluation
+        ID3D12Resource* ui = nullptr;  // the UI with the opacity the game's tag lost: DLSS-G should read this one
+    };
+    // How the camera moved since the evaluation before: tells HUD parts that belong to something in the world.
+    struct FgTurn {
+        const float* to_prior = nullptr;  // clip space to the frame before's, for row vectors (null: unknown)
+        bool inverted = true, reset = false;
+    };
+    FgHud record_fg_hud(ID3D12GraphicsCommandList* list, ID3D12Resource* scene, ID3D12Resource* ui, bool alpha_only,
+                        ID3D12Resource* finished, const FgTurn& camera);
+    // The index is the matched camera token or, for ambiguous views, the last present marker.
+    void publish_fg_hud(int slot, uint32_t index, bool matched);
+    // The replacement recorded for this tag at the first picture of its group (null: none).
+    ID3D12Resource* repaired_ui(ID3D12Resource* tag);
     // From the Streamline hook: the game's depth and HUD-less colour.
     void on_sl_tag(const SlTag& tag);
 
@@ -199,6 +212,8 @@ public:
     void invalidate_capture(HudSource source);
 
     uint64_t present_count() const;
+    // Frame Generation is being warped in the game's frames (a warp under a second ago).
+    bool fg_in_game_frames() const;
 
     // F9 calibration: turn exactly 360 degrees in the game between start and finish.
     void toggle_calibration();

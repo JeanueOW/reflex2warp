@@ -3,6 +3,7 @@
 #include "common.h"
 #include "input_shared.h"
 #include <atomic>
+#include <cmath>
 
 namespace r2w {
 
@@ -16,10 +17,24 @@ std::string hook_owner(const void* function);
 DWORD launch_process(const std::wstring& exe, std::wstring cmdline, const std::wstring& folder, PROCESS_INFORMATION& pi);
 
 struct DrawAhead {
-    std::atomic<float> share{0}, yaw{0}, pitch{0}, angle{0};
+    std::atomic<float> share{0}, yaw{0}, pitch{0};
     std::atomic<float> undo_yaw{0}, undo_pitch{0};  // radians the warp can take back of a lead that was too long
     std::atomic<bool> vertical{false}, follows{false}, calibrating{false}, trust_x{false}, trust_y{false};
     std::atomic<int64_t> reach{0}, lag{0}, able{0}, x{0}, y{0}, settles{0};
+    // The newest shown camera's angle above the horizon (low half, in billionths of a radian) and the lowest 32 bits of
+    // the counts it was drawn with, in one value so that they always belong together.
+    static constexpr int32_t kUnseen = INT32_MIN;
+    std::atomic<uint64_t> look{uint32_t(kUnseen)};
+    void looks(float angle, int64_t counts) {
+        const int32_t up = std::fabs(angle) < 2 ? int32_t(double(angle) * 1e9) : kUnseen;  // (also when it is NaN)
+        look = uint64_t(uint32_t(counts)) << 32 | uint32_t(up);
+    }
+    // Where the game looks once it has turned by all counts up to `counts` (NaN: not known).
+    double looks_at(int64_t counts) const {
+        const uint64_t v = look;
+        const int32_t up = int32_t(uint32_t(v));
+        return up == kUnseen ? NAN : up * 1e-9 + double(int32_t(uint32_t(counts) - uint32_t(v >> 32))) * pitch.load();
+    }
     double ahead() const { return double(share.load()) * reach.load() - lag.load(); }
     int pause(int64_t now) const;
     static const char* reason(int i);

@@ -43,6 +43,69 @@ struct Cadence {
     float fraction() const { return generated() ? float(place + 1) / float(size) : 1.0f; }
 };
 
+// Which game frame a presented picture belongs to. DLSS-G presents on its own thread: the game's newest
+// PRESENT_START can already be the next frame's while the last picture of this one is still to come. Its own
+// marker for the present (Streamline's asynchronous PRESENT_START) names the frame. Without it, a picture that is
+// still missing from the current group stays in it, unless that happens to group after group: then the count is off.
+//
+// Streamline 2.4's sl.dlss_g gives the generated pictures and the rendered one the same frame, that of the game's
+// PRESENT_START, on the presenting thread right before Present. The name is used once the pictures bear it out:
+// in order, close behind the game and never ahead of the interpolation that makes them ("evaluated"). With the GPU
+// a frame behind, most pictures belong to the frame before the game's newest marker (Atomic Heart: 9 in 10).
+struct PresentOrder {
+    static constexpr int kTrusted = 16, kMostTrust = 48;
+    static constexpr unsigned kMaxLate = 3, kMostBehind = 3;
+    uint32_t index = 0, last_own = 0;
+    unsigned shown = 0, late = 0;
+    int trust = 0;
+    bool have = false, have_own = false, held = false, group_held = false, exact = false, free_run = false;
+
+    uint32_t next(uint32_t newest, bool has_own, uint32_t own, uint32_t size, const uint32_t* evaluated = nullptr) {
+        held = exact = false;
+        if (has_own) {
+            const uint32_t behind = newest - own;
+            const bool fits = behind <= kMostBehind && have_own && own - last_own <= 1 &&
+                              !(evaluated && int32_t(*evaluated - own) < 0);
+            trust = fits ? (trust < kMostTrust ? trust + 1 : trust) : (trust > 8 ? trust - 8 : 0);
+            last_own = own;
+            have_own = true;
+            exact = trust >= kTrusted && behind <= kMostBehind;
+        }
+        uint32_t frame = exact ? own : newest;
+        if (!exact && have && frame != index) {
+            const uint32_t ahead = frame - index;
+            const bool missing = size >= 2 && shown < size;
+            if (ahead > 2) {
+                late = 0;
+            } else if (!missing) {
+                if (ahead == 2) frame = index + 1;  // both of its markers came before its first picture
+                if (!group_held) {
+                    late = 0;
+                    free_run = false;
+                }
+            } else if (!free_run) {
+                if (!group_held) ++late;
+                if (late <= kMaxLate) {
+                    held = group_held = true;
+                    ++shown;
+                    return index;
+                }
+                free_run = true;
+                late = 0;
+            }
+        }
+        if (have && frame == index) {
+            ++shown;
+        } else {
+            shown = 1;
+            group_held = false;
+        }
+        index = frame;
+        have = true;
+        return index;
+    }
+};
+
 // The presenter's next picture among the sets the GPU has finished (`seq`: their publication numbers, 0 for none),
 // newer than the one on screen (`shown`): the newest; with frame generation (`in_order`) the oldest not shown yet,
 // so that two pictures finished within one refresh are both shown (the newest alone would leave one out and show

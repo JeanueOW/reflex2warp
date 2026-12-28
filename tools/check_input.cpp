@@ -2,6 +2,9 @@
 // Do not install input hooks or change the user's mouse registration.
 #define R2W_TEST_READER
 #include "../src/input_client.cpp"
+#include "../src/camera.h"
+#include "../src/hooks.h"
+#include "../src/settings.h"
 
 #define REQUIRE(x) do { if (!(x)) { std::fprintf(stderr, "Mouse test failed at line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
@@ -115,7 +118,7 @@ int check_input() {
         REQUIRE(read(last, RID_INPUT, &out) == bytes && !std::memcmp(&first, &out, bytes));
         send(now + ms);
         REQUIRE(g_ahead.x == 100);
-        REQUIRE(lead_target(now + 10 * ms).x == 0);
+        REQUIRE(lead_target(now + 10 * ms, 0).x == 0);
         // Advance the reports' clock without sleeping in the test.
         for (auto& report : mouse.arrivals) if (report.t) report.t -= 10 * ms;
         mouse.hand.t -= 10 * ms;
@@ -138,5 +141,167 @@ int check_input() {
     mouse.window = nullptr;
     register_devices = nullptr;
     std::puts("Raw Input OK: registration, buttons, wheel, absolute motion, size, header, short buffer, duplicate, reordered and skipped reads, timeout, re-registration, Draw Ahead and settle");
+    return 0;
+}
+
+// Which read of the mouse a game's camera follows: one that handles its messages before its simulation marker, and one
+// that does so after it (UE4). Run last: it leaves a camera history behind.
+int check_input_order() {
+    using namespace r2w;
+    register_devices = [](PCRAWINPUTDEVICE, UINT, UINT) -> BOOL { return TRUE; };
+    mouse.window = HWND_MESSAGE;
+    mouse.enabled = true;
+    const RAWINPUTDEVICE device{1, 2, RIDEV_NOLEGACY, nullptr};
+    REQUIRE(on_register_raw_input_devices(&device, 1, sizeof(device)) && g_input.in_process_active());
+    RAWINPUT packet{}, out{};
+    packet.header.dwType = RIM_TYPEMOUSE;
+    packet.header.dwSize = sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE);
+    auto& m = packet.data.mouse;
+    UINT bytes = 0;
+    uint32_t index = 700;
+    double turned = 0;
+    int64_t before = 0, unused;
+    g_input.read_consumed(before, unused);
+    double left = 0;  // counts a game that eases its camera has not turned by yet
+    const auto play = [&](bool after, double share = 0) {
+        int wrong = 0;
+        for (int i = 0; i < 200; ++i, ++index) {
+            // A hand that swings: the counts of neighbouring frames differ.
+            m.usFlags = MOUSE_MOVE_RELATIVE;
+            m.usButtonFlags = 0;
+            m.lLastX = LONG(std::lround(60 * std::sin(i * 0.4)));
+            m.lLastY = 0;
+            const auto report = reinterpret_cast<HRAWINPUT>(store_packet(packet, qpc_now()));
+            if (after) hooks::on_reflex_marker(0, index);
+            bytes = sizeof(out);
+            on_get_raw_input_data(report, RID_INPUT, &out, &bytes, sizeof(RAWINPUTHEADER));
+            if (!after) hooks::on_reflex_marker(0, index);
+            int64_t now;
+            g_input.read_consumed(now, unused);
+            const double owed = left + double(now - before);
+            left = share * owed;
+            turned += (owed - left) * 0.05 / 57.29577951308232;
+            before = now;
+            camera::FrameCam c;
+            c.has_index = c.orientation_ok = true;
+            c.index = index;
+            c.vfov = 0.9f;
+            c.aspect = 1.6f;
+            c.qpc = qpc_now();
+            c.fwd[0] = float(std::sin(turned));
+            c.fwd[2] = c.right[0] = float(std::cos(turned));
+            c.right[2] = -float(std::sin(turned));
+            c.up[1] = 1;
+            if (i % 2) hooks::on_reflex_marker(1, index);  // the render thread can be faster than the game's
+            camera::on_constants(c);
+            hooks::on_reflex_marker(1, index);
+            int64_t x, y, t;
+            camera::FrameCam seen;
+            REQUIRE(hooks::frame_ref(index, x, y, t) && camera::find(true, index, seen) == 2);
+            // The camera's entry has the counts it really turned by.
+            if (i >= 150) wrong += x != now || std::fabs(double(seen.input_x) - (double(now) - left)) > 0.51;
+        }
+        return wrong;
+    };
+    g_settings = Settings{};
+    g_settings.sens_auto = false;  // no time passes between these frames to measure it
+    g_settings.sens_yaw = 0.05f;
+    REQUIRE(play(false) == 0 && !hooks::end_reads());
+    REQUIRE(play(true) == 0 && hooks::end_reads());
+    // Both reads are right for a game that is done with its messages by then. Nothing to change.
+    REQUIRE(play(false) == 0);
+    // A game that leaves a quarter of each turn for the next frame.
+    for (int i = 0; i < 3; ++i) play(false, 0.25);
+    REQUIRE(play(false, 0.25) == 0);
+    hooks::use_end_reads(false);
+    // A game that looks down to half a radian and no further. The camera goes there with the mouse and still turns
+    // sideways when the hand goes on.
+    {
+        double up = 0;
+        int64_t before_y;
+        g_input.read_consumed(before, before_y);
+        g_settings.sens_pitch = 0.05f;
+        const auto look = [&](int frames, int dy, bool menu) {
+            for (int i = 0; i < frames; ++i, ++index) {
+                m.lLastX = 20;
+                m.lLastY = dy;
+                bytes = sizeof(out);
+                on_get_raw_input_data(reinterpret_cast<HRAWINPUT>(store_packet(packet, qpc_now())), RID_INPUT, &out, &bytes, sizeof(RAWINPUTHEADER));
+                hooks::on_reflex_marker(0, index);
+                int64_t x, y;
+                g_input.read_consumed(x, y);
+                if (!menu) {
+                    turned += double(x - before) * 0.05 / 57.29577951308232;
+                    up = std::max(-0.5, up - double(y - before_y) * 0.05 / 57.29577951308232);
+                }
+                before = x;
+                before_y = y;
+                camera::FrameCam c;
+                c.has_index = c.orientation_ok = true;
+                c.index = index;
+                c.vfov = 0.9f;
+                c.aspect = 1.6f;
+                c.qpc = qpc_now();
+                c.pitch = float(up);
+                c.fwd[0] = float(std::cos(up) * std::sin(turned));
+                c.fwd[1] = float(std::sin(up));
+                c.fwd[2] = float(std::cos(up) * std::cos(turned));
+                c.right[0] = float(std::cos(turned));
+                c.right[2] = -float(std::sin(turned));
+                c.up[0] = -float(std::sin(up) * std::sin(turned));
+                c.up[1] = float(std::cos(up));
+                c.up[2] = -float(std::sin(up) * std::cos(turned));
+                camera::on_constants(c);
+                hooks::on_reflex_marker(1, index);
+            }
+        };
+        float low, high;
+        look(40, 0, false);
+        look(10, 16, false);
+        look(10, 16, true);  // a menu opens: the camera stands still while the hand goes on
+        camera::look_limits(low, high);
+        REQUIRE(low < -1.5f && high > 1.5f && up > -0.2);
+        look(40, 0, false);
+        look(60, 16, false);
+        camera::look_limits(low, high);
+        REQUIRE(up == -0.5 && std::fabs(low + 0.5f) < 0.001f && high > 1.5f);
+
+        // Draw Ahead: 10 counts a millisecond for 10 ms, a thousandth of a radian each.
+        const auto lead = [&](double angle, double speed) {
+            const auto now = qpc_now();
+            g_ahead.share = 0.5f;
+            g_ahead.reach = qpc_freq() / 50;
+            g_ahead.able = now;
+            g_ahead.follows = g_ahead.trust_y = true;
+            g_ahead.pitch = -0.001f;
+            g_ahead.looks(float(angle), before_y - 7);  // drawn seven counts ago
+            mouse.hand = {};
+            mouse.hand.y.speed = speed;
+            mouse.hand.interval = 0.001;
+            mouse.hand.t = now;
+            return lead_target(now, before_y).y;
+        };
+        g_ahead.vertical = false;
+        REQUIRE(lead(0, 10000) == 0);
+        g_ahead.vertical = true;
+        REQUIRE(lead(0, 10000) == 100 && lead(0, -10000) == -100);
+        // At -0.407 with those seven counts, 0.0895 is left to the limit less its margin: 89 or 90 counts.
+        REQUIRE(std::abs(lead(-0.4, 10000) - 89) <= 1);
+        REQUIRE(lead(-0.5, 10000) == 0 && lead(-0.6, 10000) == 0);  // never the other way
+        REQUIRE(lead(-0.5, -10000) == -100);
+        REQUIRE(lead(NAN, 10000) == 0);
+        g_ahead.vertical = g_ahead.follows = g_ahead.trust_y = false;
+        g_ahead.share = 0;
+        g_ahead.pitch = 0;
+        g_ahead.reach = g_ahead.able = 0;
+        g_ahead.looks(NAN, 0);
+        mouse.hand = {};
+    }
+    g_settings = Settings{};
+    restore_mouse();
+    mouse.enabled = false;
+    mouse.window = nullptr;
+    register_devices = nullptr;
+    std::puts("Input order OK: a game that reads the mouse after its simulation marker is found and gets that read, one that reads it before keeps its own, one that eases its camera gets the counts it turned by. Draw Ahead stops at the angle the game looks down to");
     return 0;
 }

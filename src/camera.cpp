@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <vector>
 #ifndef VK_W
 #include <winuser.h>
 #endif
@@ -47,7 +48,14 @@ int g_next = 0;
 FrameCam g_prev;
 int64_t g_prev_x = 0, g_prev_y = 0;
 bool g_prev_marker = false;
+// What either read of the counts (hooks::FrameReads) leaves unexplained of the camera's turns, squared, and the turns
+// themselves: decaying sums over frame pairs.
+double g_read_error[2] = {}, g_read_turns = 0;
+int g_read_pairs = 0;
 input::FollowState g_response;
+input::Easing g_ease_x, g_ease_y;
+input::LookLimit g_look;
+std::atomic<float> g_look_low{-1.5707963f}, g_look_high{1.5707963f};  // g_look for other threads, in radians
 float g_pivots[kPivots] = {};
 int g_pivot_count = 0, g_pivot_next = 0;
 Stretch g_stretch;
@@ -55,7 +63,10 @@ Ratios g_yaw_ratios, g_pitch_ratios;
 
 std::atomic<int64_t> g_last_qpc{0};
 std::atomic<int64_t> g_last_input_qpc{0};  // gamepad or movement-key activity only
+std::atomic<int64_t> g_last_stick_qpc{0};  // gamepad activity only
 std::atomic<int> g_follow{-1};
+std::atomic<bool> g_unseen_controller{false};
+std::atomic<int64_t> g_controller_poll{0};
 
 // A controller supplies camera motion while the mouse rests (a gamepad). Poll XInput directly so an idle pad
 // does not make a scripted cutscene camera look like player input.
@@ -124,8 +135,9 @@ MouseSample g_mouse[kMouse];
 int g_mouse_next = 0, g_mouse_n = 0;
 
 void judge(const Step& step, bool direct) {
-    const bool active = gamepad_active() || movement_key_active();
+    const bool stick = gamepad_active(), active = stick || movement_key_active();
     if (active) g_last_input_qpc = qpc_now();
+    if (stick) g_last_stick_qpc = qpc_now();
     const bool recent = ms_since(g_last_input_qpc.load()) < 300.0;
     float yaw = 0.0f, pitch = 0.0f;
     sensitivity(yaw, pitch);
@@ -308,7 +320,70 @@ Pivot fit_offset(const FrameCam& current, const FrameCam& previous) {
     return {float(side), float(up), float(distance), !full};
 }
 
-void step(const FrameCam& a, const FrameCam& b, int64_t dx, int64_t dy, bool aligned) {
+const FrameCam* recent(uint32_t index) {
+    for (const FrameCam& f : g_frames)
+        if (f.valid && f.has_index && f.index == index) return &f;
+    return nullptr;
+}
+
+// Did the camera of the last two finished frames follow the counts at the start of their simulation or those at its end?
+// A game that reads its input in between is one read of motion ahead of the first. With Draw Ahead that difference
+// showed as a jump at every change of speed. True when the answer changed.
+bool judge_reads(uint32_t index) {
+    const FrameCam *a = recent(index - 2), *b = recent(index - 1);
+    hooks::FrameReads ra, rb;
+    if (!a || !b || a->ngx || b->ngx || !a->orientation_ok || !b->orientation_ok || b->reset || a->up_axis != b->up_axis ||
+        !a->input_marker || !b->input_marker || !hooks::frame_reads(a->index, ra) || !hooks::frame_reads(b->index, rb) ||
+        !ra.ended || !rb.ended) return false;
+    double yaw = 0;
+    for (int i = 0; i < 3; ++i) yaw += (double(b->fwd[i]) - a->fwd[i]) * a->right[i];
+    yaw = yaw / std::max(0.2, std::cos(double(a->pitch))) * kDegrees;
+    if (std::fabs(yaw) < 0.05 || std::fabs(yaw) > kCut * kDegrees) return false;
+    float expected = 0, unused = 0;
+    sensitivity(expected, unused);
+    if (g_sens_yaw_n.load() >= 5 && g_sens_yaw.load() < 0) expected = -expected;  // (see judge)
+    const double error[2] = {std::fabs(yaw - expected * double(rb.start.x - ra.start.x)),
+                             std::fabs(yaw - expected * double(rb.end.x - ra.end.x))};
+    // A scripted camera, a gamepad or a sensitivity not known yet: says nothing about either.
+    if (!(std::min(error[0], error[1]) < 0.25 * std::fabs(yaw))) return false;
+    constexpr double keep = 0.98;
+    for (int i = 0; i < 2; ++i) g_read_error[i] = keep * g_read_error[i] + error[i] * error[i];
+    g_read_turns = keep * g_read_turns + yaw * yaw;
+    if (++g_read_pairs < 60) return false;
+    const bool end = hooks::end_reads();
+    const double now = g_read_error[end] / g_read_turns, other = g_read_error[!end] / g_read_turns;
+    if (!(other < 0.6 * now && now > 0.01)) return false;
+    logf(Log::info, "Input: the camera follows the mouse as read %s the simulation marker (%.1f%% of its turns unexplained, %.1f%% with the other)",
+         end ? "at" : "after", 100 * other, 100 * now);
+    hooks::use_end_reads(!end);
+    g_read_pairs = 0;
+    return true;
+}
+
+// The counts and lead the newest camera turned by, out of those its frame read.
+void drop_behind(FrameCam& f) {
+    f.input_x -= std::llround(g_ease_x.behind);
+    f.input_y -= std::llround(g_ease_y.behind);
+    if (g_ease_x.share > 0) f.input_lead_x = std::llround(g_ease_x.lead);
+    if (g_ease_y.share > 0) f.input_lead_y = std::llround(g_ease_y.lead);
+}
+
+// What the frame says about how far the game lets the player look.
+void note_look(int64_t dx, int64_t dy, double yaw, double pitch, double angle) {
+    float per_x, per_y;
+    sensitivity(per_x, per_y);
+    if (g_sens_yaw_n.load() >= 5 && g_sens_yaw.load() < 0) per_x = -per_x;  // (see judge)
+    const double low = g_look.low, high = g_look.high;
+    g_look.observe(double(dx) * per_x, yaw, double(dy) * per_y, pitch, angle);
+    if (g_look.low == low && g_look.high == high) return;
+    g_look_low = float(g_look.low / kDegrees);
+    g_look_high = float(g_look.high / kDegrees);
+    if (std::fabs(g_look.low - low) > 0.5 || std::fabs(g_look.high - high) > 0.5)
+        logf(Log::info, "Input: the game looks down to %.1f and up to %.1f deg (90: no limit seen yet)", g_look.low, g_look.high);
+}
+
+// `b` is the camera's entry in g_frames. Its counts become those the camera really turned by.
+void step(const FrameCam& a, FrameCam& b, int64_t dx, int64_t dy, bool aligned) {
     double dF[3], n2 = 0.0;
     for (int i = 0; i < 3; ++i) {
         dF[i] = double(b.fwd[i]) - double(a.fwd[i]);
@@ -324,7 +399,22 @@ void step(const FrameCam& a, const FrameCam& b, int64_t dx, int64_t dy, bool ali
     const double yaw = along_right / std::max(0.2, std::cos(double(a.pitch))) * kDegrees;
     const double pitch = along_up * kDegrees;
     const int previous_follow = g_follow.load();
-    const Step sample{b.qpc, double(dx), double(dy), yaw, pitch, degrees};
+    const double behind_x = g_ease_x.behind, behind_y = g_ease_y.behind;
+    if (!b.ngx && b.input_marker && aligned) {
+        const bool next = previous_follow == 1 && b.has_index && b.index == a.index + 1 && a.up_axis == b.up_axis;
+        const double known = g_ease_x.share;
+        g_ease_x.observe(double(dx), double(b.input_lead_x), yaw, next);
+        g_ease_y.observe(double(dy), double(b.input_lead_y), pitch, next);
+        if ((known > 0) != (g_ease_x.share > 0))
+            logf(Log::info, "Input: the game %s its camera after the mouse (each frame leaves %.0f%% of the turn for the next)",
+                 known > 0 ? "no longer eases" : "eases", 100 * g_ease_x.share);
+        if (next) note_look(dx, dy, yaw, pitch, double(b.pitch) * kDegrees);
+        drop_behind(b);
+    } else {
+        g_ease_x.restart();
+        g_ease_y.restart();
+    }
+    const Step sample{b.qpc, double(dx) - (g_ease_x.behind - behind_x), double(dy) - (g_ease_y.behind - behind_y), yaw, pitch, degrees};
     judge(sample, b.ngx);
     if (aligned && a.up_axis == b.up_axis && degrees < kCut * kDegrees) measure(a, b, sample);
     else g_stretch = {};
@@ -357,6 +447,8 @@ void step(const FrameCam& a, const FrameCam& b, int64_t dx, int64_t dy, bool ali
 void reset_shot() {
     std::fill_n(g_frames, kFrames, FrameCam{});
     g_response = {};
+    g_ease_x.restart();
+    g_ease_y.restart();
     g_prev = {};
     g_stretch = {};
     g_follow = -1;
@@ -378,6 +470,22 @@ void on_constants(const FrameCam& c) {
     const bool marker = c.has_index && g_settings.use_markers && hooks::frame_ref(c.index, x, y, marker_qpc, &lx, &ly);
     if (!marker) g_input.read_consumed(x, y, &lx, &ly);
     std::lock_guard<std::mutex> lock(g_mutex);
+    if (marker && !(g_prev.valid && g_prev.has_index && g_prev.index == c.index) && judge_reads(c.index)) {
+        // The frames on their way get the other read too: no jump between two kinds of counts.
+        for (FrameCam& f : g_frames) {
+            int64_t qpc;
+            if (f.valid && f.has_index && f.input_marker)
+                hooks::frame_ref(f.index, f.input_x, f.input_y, qpc, &f.input_lead_x, &f.input_lead_y);
+        }
+        int64_t qpc;
+        if (g_prev.valid && g_prev.input_marker && hooks::frame_ref(g_prev.index, g_prev_x, g_prev_y, qpc)) {
+            g_prev.input_x = g_prev_x;
+            g_prev.input_y = g_prev_y;
+        }
+        hooks::frame_ref(c.index, x, y, marker_qpc, &lx, &ly);
+        g_stretch = {};
+        g_ease_x = g_ease_y = {};  // learned from the other read
+    }
     // Don't extrapolate the previous shot through a direct camera's cut or projection change.
     // Filtering the new sample out of motion_at would still leave the old velocity available.
     const bool direct_cut = c.ngx && g_prev.valid && g_prev.ngx && c.orientation_ok &&
@@ -427,9 +535,10 @@ void on_constants(const FrameCam& c) {
             same = std::fabs(c.pos[i] - g_prev.pos[i]) <= 0.001f &&
                    std::fabs(c.fwd[i] - g_prev.fwd[i]) < 0.0002f && std::fabs(c.right[i] - g_prev.right[i]) < 0.0002f;
         g_frames[slot].pivot = same ? g_prev.pivot : Pivot{};
+        if (marker && !c.ngx) drop_behind(g_frames[slot]);
         return;
     }
-    if (g_prev.valid) step(g_prev, c, x - g_prev_x, y - g_prev_y, marker == g_prev_marker);
+    if (g_prev.valid) step(g_prev, g_frames[slot], x - g_prev_x, y - g_prev_y, marker == g_prev_marker);
     g_frames[slot].pivot = g_prev.valid ? fit_offset(g_frames[slot], g_prev) : Pivot{};
     g_prev = g_frames[slot];
     g_prev.valid = true;
@@ -468,6 +577,24 @@ bool note_batch(const float clip_to_prev[16], uint32_t picture, uint32_t generat
     if (match->batch_size && match->batch_size != generated + 1) match->batch_size = ~0u;
     if (index && match->batch_size == generated + 1) *index = match->index;
     return match->batch_size == generated + 1;
+}
+
+void prior_clip(const float report[16], float out[16]) {
+    std::memcpy(out, report, 16 * sizeof(float));
+    std::lock_guard<std::mutex> lock(g_mutex);
+    for (const FrameCam& f : g_frames) {
+        if (!f.valid || !f.clip_ok || ms_since(f.qpc) > 100.0) continue;
+        bool row = true, col = true;
+        for (int j = 0; j < 16; ++j) {
+            row &= std::fabs(f.clip_to_prev[j] - report[j]) <= 1e-5f;
+            col &= std::fabs(f.clip_to_prev[j] - report[(j % 4) * 4 + j / 4]) <= 1e-5f;
+        }
+        if (row) return;
+        if (col) {
+            std::memcpy(out, f.clip_to_prev, 16 * sizeof(float));
+            return;
+        }
+    }
 }
 
 uint32_t batch_size(uint32_t index, int64_t now) {
@@ -514,7 +641,51 @@ const char* follow_reason() {
     return g_response.reason;
 }
 
-void note_input_activity() { g_last_input_qpc = qpc_now(); }
+void note_input_activity() { g_last_input_qpc = g_last_stick_qpc = qpc_now(); }
+
+bool stick_in_use() { return ms_since(g_last_stick_qpc.load()) < 300.0; }
+
+bool unseen_controller() { return g_unseen_controller.load(); }
+
+// A HID controller that is not XInput (its device name has no "IG_"): the add-on reads XInput pads itself, so this
+// one's stick never reaches it and a camera it turns would look scripted. At most every 2 s, from the present path.
+void poll_controllers() {
+    const int64_t now = qpc_now();
+    const int64_t last = g_controller_poll.load();
+    if (last && now - last < qpc_freq() * 2) return;
+    int64_t claimed = last;
+    if (!g_controller_poll.compare_exchange_strong(claimed, now)) return;  // another thread is polling
+    UINT count = 0;
+    GetRawInputDeviceList(nullptr, &count, sizeof(RAWINPUTDEVICELIST));
+    if (!count) return;
+    std::vector<RAWINPUTDEVICELIST> devices(count);
+    if (GetRawInputDeviceList(devices.data(), &count, sizeof(RAWINPUTDEVICELIST)) == UINT(-1)) return;
+    devices.resize(count);
+    bool found = false;
+    for (const RAWINPUTDEVICELIST& device : devices) {
+        if (device.dwType != RIM_TYPEHID) continue;
+        RID_DEVICE_INFO info{};
+        info.cbSize = sizeof(info);
+        UINT bytes = sizeof(info);
+        if (GetRawInputDeviceInfoW(device.hDevice, RIDI_DEVICEINFO, &info, &bytes) == UINT(-1)) continue;
+        const RID_DEVICE_INFO_HID& hid = info.hid;
+        if (info.dwType != RIM_TYPEHID || hid.usUsagePage != 1 ||
+            (hid.usUsage != 4 && hid.usUsage != 5 && hid.usUsage != 8))
+            continue;
+        wchar_t name[512];
+        UINT name_bytes = sizeof(name);
+        if (GetRawInputDeviceInfoW(device.hDevice, RIDI_DEVICENAME, name, &name_bytes) == UINT(-1)) continue;
+        name[511] = L'\0';
+        if (!std::wcsstr(name, L"IG_")) {
+            found = true;
+            break;
+        }
+    }
+    if (found == g_unseen_controller.load()) return;
+    g_unseen_controller.store(found);
+    logf(Log::info, "%s", found ? "Input: a controller the add-on cannot see is connected"
+                                : "Input: the unseen controller is gone");
+}
 
 Sensitivity measured() {
     Sensitivity s;
@@ -525,6 +696,11 @@ Sensitivity measured() {
     s.yaw = g_sens_yaw.load();
     s.pitch = g_sens_pitch.load();
     return s;
+}
+
+void look_limits(float& low, float& high) {
+    low = g_look_low.load();
+    high = g_look_high.load();
 }
 
 void sensitivity(float& yaw, float& pitch, const char** source) {

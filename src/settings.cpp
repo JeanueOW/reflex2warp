@@ -11,6 +11,7 @@
 namespace r2w {
 
 Settings g_settings;
+bool g_first_person_game = false;
 
 namespace {
 constexpr const char* kSection = "Reflex2Warp";
@@ -27,6 +28,8 @@ void each(Settings& s, F&& f) {
     f("DrawAheadVertical", s.draw_vertical);
     f("DrawAheadMoreKey", s.ahead_more);
     f("DrawAheadLessKey", s.ahead_less);
+    f("ShowEvenly", s.show_evenly);
+    f("FrameGenerationMultiplier", s.fg_multiplier);
     f("LatencyReduction", s.latency_reduction);
     f("OutOfBandQueue", s.out_of_band_queue);
     f("PresentLowLatencyQueue", s.present_low_latency_queue);
@@ -53,6 +56,7 @@ void each(Settings& s, F&& f) {
     f("SkipWhenNoDlss", s.skip_when_no_dlss);
     f("HudEnable", s.hud_enable);
     f("HudStreamline", s.hud_streamline);
+    f("HudRepair", s.hud_repair);
     f("HudPatterns", s.hud_patterns);
     f("HudThreshold", s.hud_threshold);
     f("HudDilate", s.hud_dilate);
@@ -63,6 +67,8 @@ void each(Settings& s, F&& f) {
     f("CleanWarp", s.clean_warp);
     f("EdgeBlur", s.edge_blur);
     f("NearExclusion", s.near_exclude);
+    f("GameSmoothingOff", s.game_smoothing_off);
+    f("ViewTrace", s.view_trace);
 }
 
 // Reflex2Warp.ini next to the add-on's file (the game's folder; see module_folder).
@@ -79,6 +85,15 @@ void parse(const char* text, float& v) { v = float(std::atof(text)); }
 void format(char* out, size_t n, bool v) { std::snprintf(out, n, "%d", v ? 1 : 0); }
 void format(char* out, size_t n, int v) { std::snprintf(out, n, "%d", v); }
 void format(char* out, size_t n, float v) { std::snprintf(out, n, "%.6g", double(v)); }
+
+// Atomic Heart (AtomicHeart-Win64-Shipping.exe): the estimate wandered between 0.3 and 2.6 m while walking.
+bool first_person_executable() {
+    wchar_t path[MAX_PATH * 2];
+    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH * 2);
+    if (!n || n >= MAX_PATH * 2) return false;
+    const wchar_t* slash = std::wcsrchr(path, L'\\');
+    return _wcsnicmp(slash ? slash + 1 : path, L"AtomicHeart-", 12) == 0;
+}
 
 }  // namespace
 
@@ -111,8 +126,42 @@ static void read_settings() {
     });
 }
 
+bool stop_mouse_smoothing(const std::wstring& folder) {
+    struct Line {
+        const wchar_t *file, *section, *key, *value;
+    };
+    static constexpr Line lines[] = {
+        // The game has a switch of its own, on by default. With only the engine's off, its camera still eased.
+        {L"Engine.ini", L"SystemSettings", L"ah.Input.EnableMouseSmoothing", L"0"},
+        {L"Input.ini", L"/Script/Engine.InputSettings", L"bEnableMouseSmoothing", L"False"},
+        {L"Input.ini", L"Engine.PlayerInput", L"bEnableMouseSmoothing", L"False"},
+    };
+    bool was_on = false;
+    for (const Line& line : lines) {
+        const std::wstring path = folder + line.file;
+        wchar_t now[32];
+        GetPrivateProfileStringW(line.section, line.key, L"", now, 32, path.c_str());
+        if (_wcsicmp(now, line.value) == 0) continue;
+        if (!WritePrivateProfileStringW(line.section, line.key, line.value, path.c_str())) {
+            logf(Log::warning, "could not turn off the game's mouse smoothing in %s (error %lu)", utf8(path).c_str(), GetLastError());
+            continue;
+        }
+        was_on |= &line == lines;
+    }
+    return was_on;
+}
+
 void load_settings() {
     read_settings();
+    g_first_person_game = first_person_executable();
+    wchar_t local[MAX_PATH];
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    if (g_first_person_game && g_settings.game_smoothing_off && n && n < MAX_PATH) {
+        const std::wstring folder = std::wstring(local) + L"\\AtomicHeart\\Saved\\Config\\WindowsNoEditor\\";
+        if (exists(folder) && stop_mouse_smoothing(folder))
+            logf(Log::info, "turned off the game's mouse smoothing in %sEngine.ini, from its next start", utf8(folder).c_str());
+    }
+    if (g_first_person_game) logf(Log::info, "first-person game: the automatic third-person pivot is off, nearer than %.2f m is not warped", g_settings.near_exclude);
     auto& share = g_settings.draw_ahead;
     share = std::isfinite(share) ? std::round(std::clamp(share, 0.0f, 2.0f) * 100) / 100 : 0;
 }

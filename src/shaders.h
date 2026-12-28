@@ -8,34 +8,430 @@ namespace r2w::shaders {
     "#define RS \"RootConstants(num32BitConstants=32, b0), DescriptorTable(SRV(t0, numDescriptors=4)), " \
     "DescriptorTable(UAV(u0, numDescriptors=4))\"\n"
 
+#define R2W_FG_RS                                                                                          \
+    "#define RS \"RootConstants(num32BitConstants=32, b0), DescriptorTable(SRV(t0, numDescriptors=4)), " \
+    "DescriptorTable(UAV(u0, numDescriptors=12))\"\n"
+
 // Calibrate the layer while the input backbuffer and HUD-less scene still
 // refer to the same pose. A later interpolated picture cannot be that pair.
-constexpr const char* kFgHud = R2W_CS_RS R"hlsl(
-cbuffer Params : register(b0) { uint2 size; uint separate_alpha; uint paired; };
+//
+// Some HUD parts belong to something in the world (an objective, an item to pick up): the game draws them where its
+// camera sees that thing. They already sit right in every picture and have to turn with the scene, so they stay in it.
+// Only what holds its place on the screen while the camera turns goes into the layer. The passes: main, field (compares
+// the HUD with the frame before's), gather and settle (large things), spread (several times) and mend.
+constexpr const char* kFgHud = R2W_FG_RS R"hlsl(
+cbuffer Params : register(b0) {
+    uint2 size; uint separate_alpha; uint paired;
+    uint track;     // tell the signs in the world from the rest
+    uint known;     // the frame before's HUD is there and to_prior leads to it
+    float distant;  // the depth of the far plane
+    uint turn;      // spread: which way round; gather, settle: what they are for (see there)
+    row_major float4x4 to_prior;  // this frame's clip space -> the frame before's
+    uint recover;   // the pair shows what the tag leaves out (SDR)
+};
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> ui : register(t1);
 Texture2D<float4> finished : register(t2);
 RWTexture2D<float4> background : register(u0);
 RWTexture2D<float4> layer_out : register(u1);
-[RootSignature(RS)]
-[numthreads(16, 16, 1)]
-void main(uint3 id : SV_DispatchThreadID)
+RWTexture2D<float4> repaired : register(u2);  // the same UI for DLSS-G itself, in the format of the game's tag
+RWByteAddressBuffer steps : register(u3);     // 32 px tiles, two sides: sums of the step in rgb, count. Then untagged UI
+RWTexture2D<uint> hud_now : register(u4);     // a quarter of the size: opacity, brightness (16 bits each)
+RWTexture2D<uint> hud_before : register(u5);  // (mend clears it for the next frame)
+// 8 px cells. -1: holds its place on the screen, 1: moves with the world. `world` is kept for the next frame.
+RWTexture2D<float> world : register(u6);
+RWTexture2D<float> world_next : register(u7);
+RWTexture2D<uint> evidence : register(u8);    // half floats: evidence * weight, weight (0: no HUD here)
+// What hangs together. For each cell, 28 bytes: the first cell of its thing (kNone: no HUD), 1 if the game's tag leaves it
+// out, and how much closer the HUD is to having moved with the world (kDecided: settled, 1 or -1 times that). Then, in the
+// first cell, sums over the thing: its cells (and kTouches: some lie against a settled thing), what speaks for the screen,
+// what speaks for the world (1/64), and the frame before's answers (1/64).
+globallycoherent RWByteAddressBuffer things : register(u9);
+static const uint kNone = 0xffffffff, kTouches = 0x80000000;
+static const float kDecided = 1000;
+groupshared uint sums[36];
+groupshared uint covered;  // which of the group's four cells show HUD, then where the game tagged it
+groupshared uint untagged;  // how many of the group's pixels show UI that the tag leaves out
+static const int2 kSides[4] = {int2(0, -1), int2(-1, 0), int2(0, 1), int2(1, 0)};
+
+float tagged(int2 at)
 {
-    if (any(id.xy >= size)) return;
-    const int3 p = int3(id.xy, 0);
-    const float4 h = scene.Load(p);
-    const float4 tag = ui.Load(p);
-    background[id.xy] = h;
-    const float a = saturate(separate_alpha ? tag.r : tag.a);
+    const float4 tag = ui.Load(int3(at, 0));
+    return saturate(separate_alpha ? tag.r : tag.a);
+}
+float opacity(int2 at, out bool missed, out float tag)
+{
+    const int3 p = int3(at, 0);
+    tag = tagged(at);
+    float a = tag;
+    // UI drawn into a 10-bit picture leaves only two bits of alpha: a glow, a soft edge or thin glass is tagged as
+    // scene (Atomic Heart). The pair still shows it. Take the smallest opacity that can explain the difference,
+    // beyond a rounding step of the picture.
+    missed = false;
+    [branch] if (recover && a < 1) {
+        const float3 h = scene.Load(p).rgb;
+        const float3 d = finished.Load(p).rgb - h;
+        const float3 sure = max(abs(d) - 1.5 / 1023, 0);
+        const float3 least = sure / max(d < 0 ? h : 1 - h, 1e-5);
+        const float need = saturate(max(least.r, max(least.g, least.b)));
+        // (Fainter than that does not show. An effect over much of the picture is no UI either: see mend.)
+        if (need > a + 0.01 && max(abs(d.r), max(abs(d.g), abs(d.b))) > 0.008) {
+            missed = true;
+            a = need;
+        }
+    }
+    return a;
+}
+float opacity(int2 at) { bool missed; float tag; return opacity(at, missed, tag); }
+bool inside(int2 at) { return all(at >= 0) && all(at < int2(size)); }
+// After the tiles of `steps`: how many pixels show UI that the tag leaves out.
+uint untagged_at() { return 32 * ((size.x + 31) / 32) * ((size.y + 31) / 32); }
+
+void split(uint2 id)
+{
+    const int2 at = id;
+    const float3 h = scene.Load(int3(at, 0)).rgb;
+    background[at] = scene.Load(int3(at, 0));
+    bool missed;
+    float tag;
+    const float a = opacity(at, missed, tag);
+    const bool left_out = missed && tag <= 0.01;
+    if (left_out) InterlockedAdd(untagged, 1);
     float3 ink = 0;
-    [branch] if (paired && a > 0 && a < 1) {
+    [branch] if (paired && a > 0) {
         // A UI texture can have valid coverage but RGB from a different
         // colour space or processing stage. Measure the contribution in the
         // backbuffer's encoding. Never subtract the tag's RGB from a picture.
-        const float3 m = finished.Load(p).rgb;
-        ink = clamp(m - (1 - a) * h.rgb, 0, a);
+        ink = clamp(finished.Load(int3(at, 0)).rgb - (1 - a) * h, 0, a);
     }
-    layer_out[id.xy] = float4(ink, a);
+    // Premultiplied ink never exceeds its opacity. Inverted, it tells ps_compose that DLSS-G did not know this UI.
+    layer_out[at] = float4(left_out && a < 0.48 ? 1 - ink : ink, a);
+    if (paired) repaired[at] = separate_alpha ? a.xxxx : float4(ink, a);
+    [branch] if (track && a > 0) {
+        InterlockedOr(covered, (tag > 0.15 ? 17 : 1) << ((id.y & 8) / 4 + (id.x & 8) / 8));
+        // Shared by the four nearest, or a thin line could move by a few pixels and leave no trace.
+        const float2 part = (float2(id % 16) + 2.5) / 4;
+        const uint2 whole = uint2(part);
+        const float2 f = part - whole;
+        const float bright = dot(ink, float3(0.3, 0.6, 0.1));
+        [unroll] for (uint k = 0; k < 4; ++k) {
+            const uint2 c = uint2(k & 1, k >> 1);
+            const float share = (c.x ? f.x : 1 - f.x) * (c.y ? f.y : 1 - f.y) * 3750;  // 60000 for all 16
+            InterlockedAdd(sums[(whole.y + c.y) * 6 + whole.x + c.x], uint(a * share + 0.5) | uint(bright * share + 0.5) << 16);
+        }
+    }
+
+    // The HUD-less picture can contain a faint copy of the HUD itself, hidden under its solid parts (Atomic Heart's
+    // health bar), until the warp moves it out from behind them. Measure the step in the scene across their outline.
+    [branch] if (paired && a >= 0.9) {
+        [loop] for (int k = 0; k < 4; ++k) {
+            const int2 d = kSides[k];
+            const int2 far = at + 3 * d, deep = at - 4 * d;
+            [branch] if (inside(far) && inside(deep) && opacity(at + d) < 0.9) {
+                [branch] if (opacity(far) < 0.02 && opacity(deep) >= 0.9) {
+                    const int3 step = int3(round((scene.Load(int3(deep, 0)).rgb - scene.Load(int3(far, 0)).rgb) * 1023));
+                    const uint tile = 32 * (id.y / 32 * ((size.x + 31) / 32) + id.x / 32) + (k < 2 ? 0 : 16);
+                    steps.InterlockedAdd(tile, uint(step.r));
+                    steps.InterlockedAdd(tile + 4, uint(step.g));
+                    steps.InterlockedAdd(tile + 8, uint(step.b));
+                    steps.InterlockedAdd(tile + 12, 1);
+                }
+            }
+        }
+    }
+}
+
+uint2 cells() { return (size + 15) / 16 * 2; }
+uint place(uint2 cell) { return 28 * (cell.y * cells().x + cell.x); }
+
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : SV_GroupIndex)
+{
+    if (index < 36) sums[index] = 0;
+    if (index == 0) {
+        covered = 0;
+        untagged = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (all(id.xy < size)) split(id.xy);
+    GroupMemoryBarrierWithGroupSync();
+    if (index == 0 && untagged) steps.InterlockedAdd(untagged_at(), untagged);
+    [branch] if (track && index < 36 && sums[index]) {
+        const int2 at = int2(group.xy * 4) + int2(index % 6, index / 6) - 1;
+        if (all(at >= 0)) InterlockedAdd(hud_now[at], sums[index]);
+    }
+    [branch] if (track && index < 4) {
+        const uint own = place(group.xy * 2 + uint2(index & 1, index >> 1));
+        things.Store4(own, uint4(covered >> index & 1 ? own : kNone, covered >> index & 16 ? 0 : 1, 0, 0));
+        things.Store3(own + 16, uint3(0, 0, 0));
+    }
+}
+
+float2 unpack(uint v) { return float2(v & 0xffff, v >> 16) / 60000; }
+
+// The first cell of the thing that a cell belongs to, as far as it is known.
+uint first_of(uint own)
+{
+    uint next = things.Load(own);
+    [allow_uav_condition] for (uint k = cells().x * cells().y; k && next != own; --k) {
+        const uint after = things.Load(next);
+        if (after != next) things.InterlockedMin(own, after);  // a shorter way for the others
+        own = next;
+        next = after;
+    }
+    return own;
+}
+void join(uint a, uint b)
+{
+    [allow_uav_condition] for (int k = 0; k < 64; ++k) {
+        a = first_of(a);
+        b = first_of(b);
+        if (a == b) return;
+        const uint low = min(a, b), high = max(a, b);
+        uint was;
+        things.InterlockedMin(high, low, was);
+        if (was == high) return;
+        a = low;  // another cell was faster: join what it chose as well
+        b = was;
+    }
+}
+
+// How far the HUD around a cell is from the frame before's, moved by `shift` quarter pixels. Each takes half of what is
+// left of a whole step, so that both are blurred alike in between.
+float mismatch(int2 corner, float2 shift)
+{
+    const int2 whole = int2(round(shift));
+    const float2 f = 0.5 * (shift - whole), w = abs(f);
+    const int2 d = f < 0 ? -1 : 1;
+    float apart = 0;
+    [loop] for (int y = 0; y < 6; ++y) [loop] for (int x = 0; x < 6; ++x) {
+        const int2 p = corner + int2(x, y), q = p + whole;
+        float2 a = unpack(hud_now[p]), b = unpack(hud_before[q]);
+        [branch] if (any(w > 0.01)) {
+            a = lerp(lerp(a, unpack(hud_now[p - int2(d.x, 0)]), w.x),
+                     lerp(unpack(hud_now[p - int2(0, d.y)]), unpack(hud_now[p - d]), w.x), w.y);
+            b = lerp(lerp(b, unpack(hud_before[q + int2(d.x, 0)]), w.x),
+                     lerp(unpack(hud_before[q + int2(0, d.y)]), unpack(hud_before[q + d]), w.x), w.y);
+        }
+        apart += dot(abs(a - b), 1);
+    }
+    return apart;
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void field(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= cells())) return;
+    const int2 cell = id.xy, corner = cell * 2 - 2;
+    float prior = world[cell];
+    if (!((hud_now[cell * 2] | hud_now[cell * 2 + int2(1, 0)] | hud_now[cell * 2 + int2(0, 1)] | hud_now[cell * 2 + 1]) & 0xffff)) {
+        // Nothing here now. A part of the fixed HUD can come back.
+        evidence[cell] = 0;
+        world_next[cell] = clamp(prior, -0.3, 0);
+        return;
+    }
+    float found = 0, weight = 0;
+    [branch] if (known) {
+        // (positions in quarter pixels)
+        const float2 whole = float2(size) / 4, centre = float2(cell * 2 + 1);
+        const float4 from = mul(float4(centre / whole * float2(2, -2) + float2(-1, 1), distant, 1), to_prior);
+        [branch] if (from.w > 1e-6) {
+            const float2 far_away = (from.xy / from.w * float2(0.5, -0.5) + 0.5) * whole - centre;
+            // Something nearer lies further along this line, once the camera itself moved.
+            const float4 nearer = distant > 0.5 ? -to_prior[2] : to_prior[2];
+            const float2 way = (nearer.xy - from.xy / from.w * nearer.w) * float2(0.5, -0.5) * whole;
+            const float reach = length(way) / max(from.w + nearer.w, 1e-3);
+            const int steps_there = reach > 0.1 ? 20 : 0;
+            const float still = mismatch(corner, 0);
+            float moved = mismatch(corner, far_away);
+            float2 shift = far_away;
+            [loop] for (int k = 1; k <= steps_there; ++k) {
+                const float2 at = far_away + normalize(way) * min(0.4 * k, reach);
+                const float m = mismatch(corner, at);
+                if (m < moved) { moved = m; shift = at; }
+            }
+            // The inside of a plain sign looks the same either way. Its outline decides for it (spread).
+            const float e = still - moved;
+            if (abs(e) > 0.1 + 0.3 * (still + moved)) {
+                weight = min(4 * abs(e), 16);
+                found = weight * sign(e);
+                things.Store(place(cell) + 8, asuint(e));
+            }
+            prior = 0.5 * (prior + world[int2(floor((centre + shift) / 2))]);
+            // Something that was in neither place is new. What was fixed here before says nothing about it.
+            float ink = 0;
+            [loop] for (int y = 0; y < 6; ++y) [loop] for (int x = 0; x < 6; ++x)
+                ink += dot(unpack(hud_now[corner + int2(x, y)]) + unpack(hud_before[corner + int2(x, y)]), 1);
+            if (min(still, moved) > 0.7 * ink) prior = 1;
+        }
+    }
+    // Without any evidence yet it stays in the scene.
+    found += 0.5 * prior + 0.02;
+    weight += 0.5 * abs(prior) + 0.02;
+    evidence[cell] = f32tof16(found) | f32tof16(weight) << 16;
+    world_next[cell] = found / weight;
+    const uint2 own = things.Load2(place(cell));
+    [branch] if (own.x != kNone) {
+        [unroll] for (int k = 0; k < 4; ++k) {
+            const int2 beside = cell + int2(k < 3 ? k - 1 : -1, k < 3 ? -1 : 0);
+            [branch] if (all(beside >= 0) && beside.x < int(cells().x)) {
+                const uint2 there = things.Load2(place(beside));
+                [branch] if (there.x != kNone && there.y == own.y) join(place(cell), place(beside));
+            }
+        }
+    }
+}
+
+// A popup is one thing, although its cells do not agree: scenery shines through its glass, and its liquid edges bend what
+// is behind them (Atomic Heart). Judged on their own they would tear it apart, part of it sliding with the scene. Whatever
+// is far larger than any sign in the world follows all of its cells together. Smaller things touch without belonging
+// together, a ring and the crosshair: those stay with spread.
+// First what the game tagged (turn 0). Then what its tag leaves out (1): fainter glass, a popup that fades, a veil over the
+// picture. The tagged HUD it lies against has a say in that. Last the smaller tagged things on it (2), a line of letters
+// or a loot ring, each on its own evidence.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void gather(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= cells())) return;
+    const uint own = place(id.xy);
+    const uint3 cell = things.Load3(own);
+    if (cell.x == kNone || cell.y != (turn & 1)) return;
+    const uint first = first_of(own);
+    things.Store(own, first);
+    float e = asfloat(cell.z);
+    float2 votes = max(float2(-e, e), 0);  // for the screen, for the world
+    [branch] if (turn) {
+        bool touches = false;
+        [unroll] for (int k = 0; k < 4; ++k) {
+            const int2 beside = int2(id.xy) + kSides[k];
+            const uint3 there = all(beside >= 0) && all(beside < int2(cells())) ? things.Load3(place(beside)) : kNone;
+            if (there.x == kNone || there.y == cell.y) continue;
+            e = asfloat(there.z);
+            votes += clamp(float2(-e, e), 0, 72);  // (no cell of its own can say more)
+            touches = touches || abs(e) == kDecided;
+        }
+        if (touches) things.InterlockedOr(first + 12, kTouches);
+        if (turn == 2) return;  // (its sums are there already)
+    }
+    things.InterlockedAdd(first + 12, 1);
+    things.InterlockedAdd(first + 16, uint(votes.x * 64));
+    things.InterlockedAdd(first + 20, uint(votes.y * 64));
+    things.InterlockedAdd(first + 24, asuint(int(round(world[id.xy] * 64))));
+}
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void settle(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= cells())) return;
+    const uint own = place(id.xy);
+    const uint2 cell = things.Load2(own);
+    if (cell.x == kNone || cell.y != (turn & 1)) return;
+    const uint4 thing = things.Load4(cell.x + 12);
+    const bool large = (thing.x & ~kTouches) >= max(200, cells().x * cells().y / 200), touches = thing.x & kTouches;
+    const float votes = float(thing.z) - float(thing.y);
+    // A small thing on top is settled once there is something to tell by, as one, but by itself: what it was before and
+    // what it lies on say nothing about it.
+    if (turn == 2 ? large || !touches || votes == 0 : !large && !touches) return;
+    // A large one stays what it was until enough speaks against that. A new one holds its place.
+    const float answer = votes + (turn == 2 ? 0 : 0.5 * float(asint(thing.w))) > 0 ? 1 : -1;
+    things.Store(own + 8, asuint(kDecided * answer));
+    world_next[id.xy] = answer;
+    // Without evidence spread leaves it alone, and it has no part in what its neighbours become.
+    evidence[id.xy] = turn == 1 ? 0 : f32tof16(kDecided * answer) | f32tof16(kDecided) << 16;
+}
+
+// Parts that touch share their evidence, the nearest counts most.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void spread(uint3 id : SV_DispatchThreadID)
+{
+    if (any(id.xy >= cells())) return;
+    const int2 at = id.xy;
+    const uint own = evidence[at];
+    float value;
+    [branch] if (!own) {
+        value = turn ? world[at] : world_next[at];
+    } else {
+        float sum = f16tof32(own), weight = f16tof32(own >> 16);
+        [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x) {
+            const int2 p = at + int2(x, y);
+            if ((x || y) && all(p >= 0) && evidence[p]) {
+                sum += turn ? world[p] : world_next[p];
+                weight += 1;
+            }
+        }
+        value = clamp(sum / weight, -1, 1);
+    }
+    if (turn) world_next[at] = value;
+    else world[at] = value;
+}
+
+// What the scene keeps. DLSS-G gets it as the game tagged it.
+void leave(int2 at)
+{
+    layer_out[at] = 0;
+    const float4 tag = ui.Load(int3(at, 0));
+    if (paired) repaired[at] = separate_alpha ? tag.rrrr : tag;
+}
+
+// Leaves the signs in the world to the scene, and what the tag leaves out once it covers a quarter of the picture: an
+// effect over the picture, no UI. Takes a copy of the HUD out of the HUD-less picture. It shows as the same step on
+// opposite sides: the scenery's own slope has opposite signs there.
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void mend(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint index : SV_GroupIndex)
+{
+    if (track && index < 16) hud_before[group.xy * 4 + uint2(index % 4, index / 4)] = 0;
+    if (any(id.xy >= size)) return;
+    const int2 at = id.xy;
+    [branch] if (track && world[at / 8] > 0) {
+        leave(at);  // DLSS-G moves these well by itself
+        return;
+    }
+    [branch] if (!paired) return;
+    bool missed;
+    float tag;
+    const float opaque = opacity(at, missed, tag);
+    [branch] if (missed && tag <= 0.01 && steps.Load(untagged_at()) * 4 > size.x * size.y) {
+        leave(at);
+        return;
+    }
+    if (opaque < 0.8) return;
+    const int2 tiles = int2(size + 31) / 32, own = at / 32;
+    int4 sum[2] = {int4(0, 0, 0, 0), int4(0, 0, 0, 0)};
+    [loop] for (int y = max(own.y - 1, 0); y <= min(own.y + 1, tiles.y - 1); ++y)
+        [loop] for (int x = max(own.x - 1, 0); x <= min(own.x + 1, tiles.x - 1); ++x) {
+            const uint tile = 32 * (y * tiles.x + x);
+            sum[0] += int4(steps.Load4(tile));
+            sum[1] += int4(steps.Load4(tile + 16));
+        }
+    if (min(sum[0].w, sum[1].w) < 16) return;
+    const float3 a = float3(sum[0].rgb) / (1023.0 * sum[0].w), b = float3(sum[1].rgb) / (1023.0 * sum[1].w);
+    const float3 step = a * b > 0 ? 2 * a * b / (a + b) : 0;  // the slope cancels out, and one side alone is no proof
+    if (max(abs(step.r), max(abs(step.g), abs(step.b))) < 0.008) return;
+    // The copy can be a little narrower than what hides it. Stay within the colours around.
+    float3 low = 1, high = 0;
+    [loop] for (int k = 0; k < 4; ++k)
+        [loop] for (int i = 1; i <= 24; ++i) {
+            const int2 out_there = at + 2 * i * kSides[k];
+            if (!inside(out_there)) break;
+            if (opacity(out_there) < 0.02) {
+                [unroll] for (int j = 2; j <= 8; j += 2) {
+                    if (!inside(out_there + j * kSides[k])) break;
+                    const float3 c = scene.Load(int3(out_there + j * kSides[k], 0)).rgb;
+                    low = min(low, c);
+                    high = max(high, c);
+                }
+                break;
+            }
+        }
+    const float4 h = scene.Load(int3(at, 0));
+    float3 clean = h.rgb - step;
+    if (all(low <= high)) clean = clamp(clean, low, high);
+    background[at] = float4(saturate(clean), h.a);
 }
 )hlsl";
 
@@ -46,20 +442,23 @@ cbuffer Params : register(b0) {
     uint2 size; uint2 base;
     uint2 mv_size; uint2 mv_base;
     float2 mv_scale;
+    uint grid, every;  // which of the two copies of the vectors are wanted
 };
 Texture2D<float> src : register(t0);
 Texture2D<float2> motion : register(t1);
 RWTexture2D<float> dst : register(u0);
 RWByteAddressBuffer samples : register(u1);
+RWTexture2D<float2> vectors : register(u2);  // current to previous, in UVs, for each pixel of dst
 [RootSignature(RS)]
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= size.x || id.y >= size.y) return;
     dst[id.xy] = src.Load(int3(id.xy + base, 0));
+    [branch] if (every) vectors[id.xy] = motion.Load(int3(mv_base + uint2((id.xy + 0.5) / size * mv_size), 0)) * mv_scale;
     // Consume the borrowed DLSS vectors on this list while the game still owns
-    // the inputs. Only a sparse grid of current-to-previous UVs leaves this pass.
-    [branch] if (mv_size.x && id.x < 16 && id.y < 10) {
+    // the inputs. A sparse grid of current-to-previous UVs is enough for the camera.
+    [branch] if (grid && id.x < 16 && id.y < 10) {
         float2 uv = (id.xy + 0.5) / float2(16, 10);
         float2 delta = motion.Load(int3(mv_base + uint2(uv * mv_size), 0)) * mv_scale;
         float depth = src.Load(int3(base + uint2(uv * size), 0));
@@ -171,7 +570,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             float3 ink = frame.Load(p).rgb - (1 - a) * hudless.Load(p).rgb;
             ui[id.xy] = a > 0 ? float4(ink, a) : 0;
         }
-        if (a > 0.01) InterlockedAdd(g_count, 1);
+        // Only what the game tagged can be a menu, not the faint UI that the DLSS-G input pass added.
+        const bool added = mode == 5 && a < 0.49 && min(v.r, min(v.g, v.b)) > a + 0.01;
+        if (a > 0.01 && !added) InterlockedAdd(g_count, 1);
     }
     else if (all(id.xy < size))
     {
@@ -227,19 +628,126 @@ void main(uint3 id : SV_DispatchThreadID)
 
 // First-person cameras: what is nearer than `limit` (game units) stays where it is (the hands, the weapon), from the
 // warp's own depth (its projection: near_o, far_o, standard Z). (After chasmlol's reflex2-framewarp-reshade, MIT.)
-constexpr const char* kNearMask = R2W_CS_RS R"hlsl(
-cbuffer Params : register(b0) { uint2 size; float near_o; float far_o; float limit; uint3 unused; };
+// The depth has the render resolution: grown by `radius` pixels, it covers the edges the upscaler drew past it.
+// The depth is the rendered frame's. A generated picture shows a swaying weapon on its way there, so its mask comes from
+// where kNearSplit found each held pixel to be by then: a sliver left out of the mask would jump with the scenery.
+#define R2W_NEAR_SPLIT "#define PROVEN 10\n#define SETTLED 60\n"  // frames
+
+constexpr const char* kNearMask = R2W_CS_RS R2W_NEAR_SPLIT R"hlsl(
+cbuffer Params : register(b0) { uint2 size; float near_o; float far_o; float limit; int radius; uint place; uint unused; };
 Texture2D<float> depth : register(t0);
+Texture2D<float> scenery : register(t1);   // kNearSplit: 1 where something near goes past with the scene
+ByteAddressBuffer proof : register(t2);    // and whether that can be believed
+Texture2D<uint> paths : register(t3);      // kNearSplit: a bit for each generated picture (`place`) with something held here
 RWTexture2D<float> mask : register(u0);
 [RootSignature(RS)]
 [numthreads(16, 16, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= size.x || id.y >= size.y) return;
-    const float d = depth.Load(int3(id.xy, 0));
-    const float k = 1.0 - d * (far_o - near_o) / far_o;
-    const float w = k > 1e-6 ? near_o / k : far_o;
-    mask[id.xy] = w < limit ? 1.0 : 0.0;
+    const bool split = int(proof.Load(0)) >= PROVEN;
+    float held = 0;
+    [unroll] for (int y = -1; y <= 1; ++y)
+        [unroll] for (int x = -1; x <= 1; ++x) {
+            const int3 p = int3(clamp(int2(id.xy) + int2(x, y) * radius, int2(0, 0), int2(size) - 1), 0);
+            [branch] if (place) {
+                if (paths.Load(int3(p.xy >> 1, 0)) & place) held = 1;
+            } else {
+                const float k = 1.0 - depth.Load(p) * (far_o - near_o) / far_o;
+                const float w = k > 1e-6 ? near_o / k : far_o;
+                [branch] if (w < limit && !(split && scenery.Load(p) > 0.5)) held = 1;
+            }
+        }
+    mask[id.xy] = held;
+}
+)hlsl";
+
+// First person: distance alone cannot tell the weapon from a wall right in front of the player. Their motion can. The
+// weapon stays where it is on the screen while the camera turns or walks, scenery goes past as its depth demands.
+// Runs twice for each game frame. First (`begin`) it counts the votes of the frame before, so that everything after it
+// goes by the same score. Then it looks at each pixel: what one was found to be stays until there is new evidence there.
+// Also marks where what is held will be in each of the frame's generated pictures: along its motion vector.
+constexpr const char* kNearSplit = R2W_CS_RS R2W_NEAR_SPLIT R"hlsl(
+cbuffer Params : register(b0) {
+    uint2 size; float near_o; float far_o;
+    float limit; float lin_a; float lin_b; uint turn;
+    row_major float4x4 to_previous;
+    uint2 source;  // the size of the vectors
+    uint pictures;  // of the frame, with its own (0: none generated)
+    uint begin;     // only counts the votes and empties `paths`
+};
+Texture2D<float> depth : register(t0);
+Texture2D<float2> vectors : register(t1);
+RWTexture2D<float> scenery : register(u0);
+// The score. Then, of this frame and the one before by turns: the votes for held, for scenery and for something that
+// moves by itself, and how far the first and the last kind moved (1/16 px, all of them together).
+RWByteAddressBuffer proof : register(u1);
+RWTexture2D<uint> paths : register(u2);  // half the size
+[RootSignature(RS)]
+[numthreads(16, 16, 1)]
+void main(uint3 id : SV_DispatchThreadID)
+{
+    const uint now = turn ? 20 : 4, last = turn ? 4 : 20;
+    [branch] if (begin) {
+        if (all(id.xy < (size + 1) / 2)) paths[id.xy] = 0;
+        [branch] if (!any(id.xy)) {
+            // A game whose vectors leave the weapon's own motion out would send it off with the scene. Wait until something
+            // near was seen to stay with the camera in enough frames, more than there were with scenery alone. A weapon
+            // that swings as fast as the view turns is no proof, but not scenery alone either.
+            const uint3 votes = proof.Load3(last);
+            const uint enough = size.x * size.y / 6400;  // a 400th of the picture: one pixel in 16 votes
+            int score = int(proof.Load(0));
+            [branch] if (score < SETTLED) {
+                // At SETTLED the decision stays until the frame textures are recreated: mixed evidence must not make the picture flicker.
+                if (votes.x > enough) score = score + 1 == PROVEN ? 2 * PROVEN : score + 1;
+                else if (votes.y > enough && votes.z <= enough) score = score == PROVEN ? 0 : max(score - 1, -20);
+                proof.Store(0, uint(score));
+            }
+            proof.Store4(last, uint4(0, 0, 0, 0));
+        }
+        return;
+    }
+    if (any(id.xy >= size)) return;
+    const float k = 1.0 - depth.Load(int3(id.xy, 0)) * (far_o - near_o) / far_o;
+    const float z = k > 1e-6 ? near_o / k : far_o;
+    if (z >= 1.5 * limit) return;
+    const float2 uv = (id.xy + 0.5) / size;
+    float2 delta = vectors.Load(int3(uv * source, 0));
+    const bool known = all(abs(delta) <= 1);
+    if (!known) delta = 0;
+    const float2 actual = delta * size;
+    bool past = scenery[id.xy] > 0.5;
+    const float4 from = mul(float4(uv * float2(2, -2) + float2(-1, 1), lin_a + lin_b / z, 1), to_previous);
+    [branch] if (known && from.w > 1e-6) {
+        const float2 expected = (from.xy / from.w * float2(0.5, -0.5) + 0.5 - uv) * size;
+        const float speed = length(expected), off = length(actual - expected);
+        const bool goes = speed > 1.5 && off < 0.35 * speed + 0.3;
+        const bool stays = off > max(0.6 * speed, 2.0);  // with the camera, or by itself
+        if (goes || stays) {
+            past = goes;
+            scenery[id.xy] = goes ? 1 : 0;
+        }
+        if (z < limit && !any(id.xy & 3)) {
+            if (goes && speed > 4) proof.InterlockedAdd(now + 4, 1);
+            else if (stays) {
+                proof.InterlockedAdd(now + (speed > 4 && length(actual) < 0.5 * speed ? 0 : 8), 1);
+                proof.InterlockedAdd(now + 12, uint(length(actual) * 16));
+            }
+        }
+    }
+    // One pixel in four: `paths` has half the size, and the mask grows it.
+    const bool proven = int(proof.Load(0)) >= PROVEN;
+    [branch] if (pictures > 1 && z < limit && !any(id.xy & 1) && !(past && proven)) {
+        const int2 end = int2((size + 1) / 2);
+        // An arm cut off by the edge of the screen goes on behind it. Where it comes further into the picture, so does that part.
+        const int2 edge = int2(id.x + 2 >= size.x, id.y + 2 >= size.y) - int2(id.x < 2, id.y < 2);
+        const float2 travel = proven ? actual : float2(0, 0);
+        [loop] for (uint i = 1; i < pictures; ++i) {
+            int2 q = int2(floor((id.xy + 0.5 + travel * (float(pictures - i) / pictures)) * 0.5));
+            const uint steps = any(edge) ? 32 : 1;
+            [loop] for (uint n = 0; n < steps && all(q >= 0) && all(q < end); ++n, q += edge) InterlockedOr(paths[q], 1u << (i - 1));
+        }
+    }
 }
 )hlsl";
 
@@ -736,7 +1244,25 @@ Composed ps_compose(V i)
         // Recover the background from the current picture, not the pose of
         // the rendered frame. Near opaque letters division amplifies 8-bit
         // quantization, so use the clean scene to fill just those holes.
-        const float3 scene = ui.Load(p).rgb;
+        // In a turn that scene shows another view than a generated picture: take it from where its camera saw this
+        // direction. The warp would otherwise move a patch of the wrong scenery out from behind the HUD.
+        int3 at = p;
+        [branch] if (mask_flags & 128) {
+            const float2 ndc = i.pos.xy / size * float2(2, -2) + float2(-1, 1);
+            const float4 to = mul(float4(ndc, 0.99999, 1.0), from_drawn);
+            if (to.w > 1e-6) {
+                const float2 q = (to.xy / to.w * float2(0.5, -0.5) + 0.5) * size;
+                if (all(q >= 0) && all(q < size)) at.xy = int2(q);
+            }
+        }
+        const float3 scene = ui.Load(at).rgb;
+        // UI missing from the game's tag (see the DLSS-G input pass): a generated picture has it wrong or not at all.
+        // Show the same layer over the clean scene in every picture of the group.
+        [branch] if (a < 0.49 && min(layer.r, min(layer.g, layer.b)) > a + 0.01) {
+            split.color.rgb = scene;
+            split.ui = float4(1 - layer.rgb, a);
+            return split;
+        }
         float t = 1 - a;
         float3 background = scene;
         [branch] if (a < 0.98) {
